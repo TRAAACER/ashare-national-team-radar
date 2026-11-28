@@ -119,19 +119,22 @@ def main() -> None:
         import webview  # noqa: F401
         from src.config import WEB_DIR, load_watchlist
         from src.analyzer import NationalTeamAnalyzer
+        from src.fetchers.market import smoke_test_mini_racer_klc
 
         cfg = load_watchlist()
         assert len(cfg.get("etfs", [])) >= 30, "watchlist.yaml missing ETFs"
         echarts_file = WEB_DIR / "vendor" / "echarts.min.js"
         assert echarts_file.exists() and echarts_file.stat().st_size > 500_000, f"Missing echarts: {echarts_file}"
+        mr_ok, mr_msg = smoke_test_mini_racer_klc(try_live=True)
+        assert mr_ok, f"py_mini_racer klc_kl.js smoke test failed: {mr_msg}"
         with tempfile.TemporaryDirectory() as td:
             tmp_db = Database(db_path=Path(td) / "selftest.db")
             _ = NationalTeamAnalyzer(tmp_db)
             _ = create_app(tmp_db, SyncService(tmp_db))
         if args.self_test_out:
-            Path(args.self_test_out).write_text("SELF_TEST_OK\n", encoding="utf-8")
+            Path(args.self_test_out).write_text(f"SELF_TEST_OK ({mr_msg})\n", encoding="utf-8")
         if sys.stdout is not None:
-            print("SELF_TEST_OK")
+            print(f"SELF_TEST_OK ({mr_msg})")
         return
 
     # 快捷开关 Win11 每日定时巡检任务（供便携版 .bat 双击调用）

@@ -1,4 +1,4 @@
-"""核心同步调度器：首次1年历史回填 + 开机自检完整日历补漏 + 跨进程租约互斥 + 分通道 Outbox 重试."""
+"""核心同步调度器 v4.0：默认5年历史回填(1250日/上限1300) + 官方NAV与双锚点(Top10+cyrjg)自动追更 + 跨进程租约互斥 + 分通道 Outbox 重试."""
 
 from __future__ import annotations
 
@@ -12,9 +12,14 @@ from typing import Any
 from src.analyzer import NationalTeamAnalyzer
 from src.config import load_watchlist
 from src.db import Database
-from src.fetchers.holdings_ann import fetch_all_etf_top_holders, fetch_cninfo_announcements
+from src.fetchers.holdings_ann import (
+    fetch_all_etf_holder_structure,
+    fetch_all_etf_top_holders,
+    fetch_cninfo_announcements,
+)
 from src.fetchers.market import (
     fetch_all_etf_daily,
+    fetch_all_etf_nav,
     fetch_all_tail_metrics,
     fetch_benchmark_daily,
 )
@@ -156,18 +161,22 @@ class SyncService:
                 }
             )
 
-        # 3. 检查 4月初/9月初定期报告底牌是否滞后于法定披露期（仅作柔和 info 提示，不天天弹错误窗）
+        # 3. 检查 4月初/9月初双锚点定期报告底牌（实名 Top-10 或 cyrjg 持有人结构）是否滞后于法定披露期
         exp_rd = expected_latest_report_date(dt)
-        latest_h = self.db.get_latest_holdings()
-        db_max_rd = max((h["report_date"] for h in latest_h), default="")
+        latest_hr = self.db.get_latest_holdings_raw()
+        latest_h_legacy = self.db.get_latest_holdings() if not latest_hr else []
+        latest_struct = self.db.get_latest_holder_structure()
+        top10_max_rd = max((h["report_date"] for h in (latest_hr or latest_h_legacy)), default="")
+        struct_max_rd = max((s["report_date"] for s in latest_struct.values()), default="")
+        db_max_rd = max(top10_max_rd, struct_max_rd)
         if db_max_rd and db_max_rd < exp_rd:
             issues.append(
                 {
                     "code": "HOLDINGS_SOURCE_LAG",
                     "severity": "info",
-                    "title": f"东财底牌尚未同步 {exp_rd} 定期报告",
-                    "detail": f"当前最新实名底牌为 {db_max_rd}（系统每 3 天会自动重试拉取 {exp_rd} 报告，无需手动操作）。",
-                    "action_hint": "东财数据中心若已同步新报告，程序将在下次巡检自动更新并重算；此前算法已启用时效衰减确保安全。",
+                    "title": f"双锚点底牌尚未同步 {exp_rd} 定期报告",
+                    "detail": f"当前最新锚点期为 {db_max_rd}（系统每 3 天会自动重试拉取 {exp_rd} 实名 Top-10 与 cyrjg 机构结构，无需手动操作）。",
+                    "action_hint": "东财数据中心若已同步新报告，程序将在下次巡检自动更新并重算。",
                 }
             )
 
@@ -193,20 +202,23 @@ class SyncService:
         force: bool = False,
     ) -> tuple[bool, bool, str]:
         """
-        全自动定期报告底牌更新器（彻底免除用户 4 月初/9 月初手动记着点强制更新）：
-          - 首次无底牌或 force=True：立即抓取；
+        v4.0 全自动双锚点定期报告更新器（实名 Top-10 max_periods=12 + cyrjg 持有人结构）：
+          - 首次无底牌/缺 cyrjg 或 force=True：立即抓取；
           - 当法定应已公开的新年报/半年报尚未入库（db_max_rd < expected_latest_report_date）：每 3 天自动重试一次；
           - 平时每 7 天例行检查一次；
-          - 一旦发现更新的报告期（new_max_rd > old_max_rd），返回 new_period_landed=True 触发全量历史重算！
+          - 一旦任一锚点发现更新报告期，返回 new_period_landed=True 触发全量历史重算！
         返回 (did_fetch, new_period_landed, latest_rd)
         """
-        existing_holdings = self.db.get_latest_holdings()
-        old_max_rd = max((h["report_date"] for h in existing_holdings), default="")
+        existing_raw = self.db.get_latest_holdings_raw()
+        existing_struct = self.db.get_latest_holder_structure()
+        old_top10_rd = max((h["report_date"] for h in existing_raw), default="")
+        old_struct_rd = max((s["report_date"] for s in existing_struct.values()), default="")
+        old_max_rd = max(old_top10_rd, old_struct_rd)
         exp_rd = expected_latest_report_date(now)
 
         last_check_str = str(settings.get("holdings_last_check_at") or "").strip()
-        if not last_check_str and existing_holdings:
-            last_check_str = str(existing_holdings[0].get("updated_at") or "")
+        if not last_check_str and existing_raw:
+            last_check_str = str(existing_raw[0].get("fetched_at") or "")
         days_since_check = 999
         if last_check_str:
             try:
@@ -214,25 +226,62 @@ class SyncService:
             except Exception:
                 days_since_check = 999
 
-        need_new_report = bool(old_max_rd) and (old_max_rd < exp_rd)
+        need_new_report = (not old_max_rd) or (old_max_rd < exp_rd)
         should_fetch = (
             force
-            or not existing_holdings
+            or not existing_raw
+            or not existing_struct
             or (need_new_report and days_since_check >= 3)
             or (days_since_check >= 7)
         )
         if not should_fetch:
             return False, False, old_max_rd
 
-        self._set_progress("holdings", 87, "正在自动检查宽基 ETF 最新定期报告（年报/半年报）实名底牌...")
+        self._set_progress("holdings", 87, "正在自动检查宽基 ETF 定期报告双锚点（前十大实名 + cyrjg 机构结构）...")
         latest_etf_rows = self.db.get_etf_daily_by_date(latest_market_date)
         latest_closes = {r["code"]: r["close"] for r in latest_etf_rows if r.get("close")}
-        holders = fetch_all_etf_top_holders(etfs, entities_cfg, latest_closes)
+
+        # 获取每只 ETF 首个交易日与期末交易所份额供上市公告书 PIT 与 cyrjg 对账
+        first_trade_map: dict[str, str] = {}
+        ex_shares_map: dict[str, dict[str, float]] = {}
+        try:
+            with self.db.connect() as conn:
+                first_trade_map = dict(
+                    conn.execute("SELECT code, MIN(trade_date) FROM etf_daily GROUP BY code").fetchall()
+                )
+                for row_s in conn.execute(
+                    "SELECT code, trade_date, total_shares FROM etf_daily WHERE total_shares IS NOT NULL"
+                ).fetchall():
+                    ex_shares_map.setdefault(row_s["code"], {})[row_s["trade_date"]] = float(row_s["total_shares"])
+        except Exception:
+            pass
+
+        holders = fetch_all_etf_top_holders(
+            etfs,
+            entities_cfg,
+            latest_closes,
+            max_periods=12,
+            first_trade_map=first_trade_map,
+        )
         if holders:
-            self.db.upsert_holdings(holders)
+            self.db.replace_holdings_raw_snapshots(holders)
+
+        struct_rows = fetch_all_etf_holder_structure(
+            etfs,
+            min_rd="2020-12-31",
+            exchange_shares_map=ex_shares_map,
+        )
+        if struct_rows:
+            self.db.upsert_holder_structure(struct_rows)
+
         self.db.update_settings({"holdings_last_check_at": now.strftime("%Y-%m-%d %H:%M:%S")})
-        new_max_rd = max((h["report_date"] for h in self.db.get_latest_holdings()), default=old_max_rd)
-        new_period_landed = bool(new_max_rd and old_max_rd and new_max_rd > old_max_rd)
+        new_top10_rd = max((h["report_date"] for h in self.db.get_latest_holdings_raw()), default=old_top10_rd)
+        new_struct_rd = max((s["report_date"] for s in self.db.get_latest_holder_structure().values()), default=old_struct_rd)
+        new_max_rd = max(new_top10_rd, new_struct_rd)
+        new_period_landed = bool(
+            (new_max_rd and old_max_rd and new_max_rd > old_max_rd)
+            or (not existing_struct and bool(struct_rows))
+        )
         return True, new_period_landed, new_max_rd
 
     def _dispatch_health_alert(self, settings: dict[str, Any], now: datetime) -> bool:
@@ -336,8 +385,8 @@ class SyncService:
             run_id = self.db.start_sync_run(trigger, f"trigger={trigger}, force={force}")
 
             settings = self.db.get_settings()
-            raw_bf = settings.get("backfill_days", 250)
-            backfill_days = max(30, min(360, int(raw_bf)))
+            raw_bf = settings.get("backfill_days", 1250)
+            backfill_days = max(30, min(1300, int(raw_bf)))
 
             etfs = self.cfg.get("etfs", [])
             benchmarks = self.cfg.get("benchmarks", [])
@@ -350,9 +399,9 @@ class SyncService:
             now = datetime.now()
             today_str = now.strftime("%Y-%m-%d")
 
-            # Step 1: 始终拉取完整目标窗口的 8 大基准指数（成本极低，彻底消灭长期关机日历断层）
-            full_window_days = max(backfill_days + 45, 300)
-            self._set_progress("benchmarks", 5, "正在获取 8 大宽基基准指数与完整交易日历...")
+            # Step 1: 始终拉取完整目标窗口的全部基准指数（含 000010 上证180，60日预热缓冲）
+            full_window_days = max(backfill_days + 70, 320)
+            self._set_progress("benchmarks", 5, f"正在获取 {len(benchmarks)} 条宽基基准指数与完整交易日历...")
             for bm in benchmarks:
                 if self._stop_requested.is_set():
                     raise RuntimeError("用户关闭窗口，已中止同步")
@@ -456,15 +505,33 @@ class SyncService:
             if self._stop_requested.is_set():
                 raise RuntimeError("用户关闭窗口，已中止同步")
 
-            # Step 3: 拉取近期 5 分钟 K 线（仅接受完整全天，过滤半日与截断首日）
-            self._set_progress("tail", 40, "正在计算近期完整交易日尾盘 30 分钟脉冲特征...")
+            # Step 2.5: 同步官方日频净值 NAV 与复权日增长率（用于精确 NAV 估值与精确拆合份判定）
+            self._set_progress("nav", 38, "正在同步 31 只宽基 ETF 官方日频单位净值 (NAV)...")
+            nav_start = hs300_dates[0] if (is_initial_backfill or force) else (
+                hs300_dates[max(0, len(hs300_dates) - market_days - 5)]
+            )
+
+            def _nav_prog(done: int, total: int, text: str) -> None:
+                pct = 38 + int(done / max(1, total) * 4)
+                self._set_progress("nav", pct, text)
+
+            nav_rows = fetch_all_etf_nav(etfs, start_date=nav_start, progress_cb=_nav_prog)
+            if nav_rows:
+                # 仅 UPDATE 已存在的有效交易日 OHLCV 行，绝不为非交易周末（如 12-31/06-30）、上市前募集期或全天停牌日插入 close=NULL 幽灵行
+                self.db.patch_etf_daily_rows(nav_rows)
+
+            if self._stop_requested.is_set():
+                raise RuntimeError("用户关闭窗口，已中止同步")
+
+            # Step 3: 拉取近期 5 分钟 K 线（严格完整日门槛 bars>=47 & 09:35~14:55）
+            self._set_progress("tail", 42, "正在计算近期完整交易日尾盘 30 分钟脉冲特征...")
 
             def _tail_prog(done: int, total: int, text: str) -> None:
-                pct = 40 + int(done / max(1, total) * 12)
+                pct = 42 + int(done / max(1, total) * 10)
                 self._set_progress("tail", pct, text)
 
             tail_rows = fetch_all_tail_metrics(etfs, progress_cb=_tail_prog)
-            self.db.upsert_etf_daily_rows(tail_rows)
+            self.db.patch_etf_daily_rows(tail_rows)
 
             # Step 4: 精准补齐上交所 + 深交所官方日频份额
             if is_initial_backfill or force:
@@ -486,7 +553,7 @@ class SyncService:
                     self._set_progress("sse_shares", pct, text)
 
                 sse_rows = fetch_sse_shares_for_dates(share_dates, sh_codes, progress_cb=_sse_prog)
-                self.db.upsert_etf_daily_rows(sse_rows)
+                self.db.patch_etf_daily_rows(sse_rows)
 
                 self._set_progress("szse_shares", 78, f"正在抓取深交所 {share_dates[0]} ~ {share_dates[-1]} ETF 份额...")
 
@@ -497,7 +564,7 @@ class SyncService:
                 szse_rows = fetch_szse_shares_range(
                     share_dates[0], share_dates[-1], sz_codes, progress_cb=_szse_prog
                 )
-                self.db.upsert_etf_daily_rows(szse_rows)
+                self.db.patch_etf_daily_rows(szse_rows)
 
                 # 安全兜底：仅当深交所快照自带明确有效日期且与 latest_market_date 一致时才采纳
                 szse_dates_got = {r["trade_date"] for r in szse_rows}
@@ -506,7 +573,7 @@ class SyncService:
                 ):
                     snap = fetch_szse_latest_snapshot(sz_codes, latest_market_date)
                     if snap:
-                        self.db.upsert_etf_daily_rows(snap)
+                        self.db.patch_etf_daily_rows(snap)
 
             # Step 5: 全自动多报告期定期报告实名底牌（首次、4月初/9月初新报告自动每3天重试、平时7天或强制刷新）
             self._sync_holdings_if_needed(
@@ -646,7 +713,7 @@ class SyncService:
 
     def _sync_announcements(self, settings: dict[str, Any], is_initial: bool) -> list[dict[str, Any]]:
         try:
-            items = fetch_cninfo_announcements(lookback_days=730)
+            items = fetch_cninfo_announcements(lookback_days=1900 if is_initial else 730)
             newly_inserted = self.db.upsert_announcements(items)
             if newly_inserted:
                 if is_initial:
@@ -724,16 +791,21 @@ class SyncService:
             else:
                 alert_flow_yi = fallback_alert_yi
 
-            lamps = log.get("lamps") or []
-            active_lamps = sum(1 for l in lamps if l.get("state") in ("buy", "sell"))
-            net_flow = log.get("total_net_flow_yi")
-            conf = log.get("nt_confidence") or 0.0
+            nt_mid = log.get("nt_est_mid_yi")
+            nt_low = log.get("nt_est_low_yi")
+            nt_high = log.get("nt_est_high_yi")
             verdict = log.get("verdict_code") or "QUIET"
 
+            # v4.0 §3.4 统一告警门控：仅 VERIFIED 日且（STRONG_BUY/STRONG_SELL/ROTATION 或 |F_hat| >= alert_flow_yi 且不跨零）
+            # 绝不允许量能热度投票覆盖估算金额方向！
+            not_cross_zero = (
+                nt_low is not None
+                and nt_high is not None
+                and not (float(nt_low) < 0.0 < float(nt_high))
+            )
             is_anomaly = (
                 verdict in ("STRONG_BUY", "STRONG_SELL", "ROTATION")
-                or (net_flow is not None and abs(net_flow) >= alert_flow_yi)
-                or (conf >= alert_score_min and active_lamps >= alert_lamps_min)
+                or (nt_mid is not None and abs(float(nt_mid)) >= alert_flow_yi and not_cross_zero)
             )
             should_notify = is_anomaly or daily_summary_on
             if should_notify:
@@ -760,6 +832,7 @@ class SyncService:
                     "verdict": log["verdict_label"],
                     "total_net_flow_yi": log["total_net_flow_yi"],
                     "nt_est_low_yi": log["nt_est_low_yi"],
+                    "nt_est_mid_yi": log["nt_est_mid_yi"],
                     "nt_est_high_yi": log["nt_est_high_yi"],
                     "confidence": log["nt_confidence"],
                     "group_blocks": log.get("group_flows") or [],
@@ -772,8 +845,9 @@ class SyncService:
         title = f"【开机补录异动汇总】近 {len(alerts_to_send)} 个交易日监测到国家队信号"
         lines = []
         for _, log in alerts_to_send:
-            nf = f"{log['total_net_flow_yi']:+.1f}亿" if log.get("total_net_flow_yi") is not None else "盘面初判"
-            lines.append(f"- {log['trade_date']} {log['verdict_label']}（全池 {nf}，信号强度 {log.get('nt_confidence', 0):.0f}）")
+            nt_m = log.get("nt_est_mid_yi")
+            nt_txt = f"{nt_m:+.1f}亿" if nt_m is not None else "待核实"
+            lines.append(f"- {log['trade_date']} {log['verdict_label']}（国家队估算 {nt_txt}，信号强度 {log.get('nt_confidence', 0):.0f}）")
         body = "\n".join(lines)
         ok_ch = self._deliver_via_outbox(
             dedup_keys=[(dk, lg["trade_date"], lg["data_stage"]) for dk, lg in alerts_to_send],
@@ -787,6 +861,7 @@ class SyncService:
                 "verdict_label": f"近 {len(alerts_to_send)} 日异动汇总",
                 "total_net_flow_yi": latest_log.get("total_net_flow_yi"),
                 "nt_est_low_yi": latest_log.get("nt_est_low_yi"),
+                "nt_est_mid_yi": latest_log.get("nt_est_mid_yi"),
                 "nt_est_high_yi": latest_log.get("nt_est_high_yi"),
                 "confidence": latest_log.get("nt_confidence"),
                 "group_blocks": latest_log.get("group_flows") or [],

@@ -57,12 +57,13 @@ class SettingsUpdateRequest(BaseModel):
     custom_webhook_enabled: bool | None = None
     custom_webhook_url: str | None = None
     auto_calibrate_thresholds: bool | None = None
+    scale_bs_pct: float | None = Field(default=None, ge=0.40, le=1.00)
     alert_flow_yi: float | None = Field(default=None, ge=10.0, le=2000.0)
     alert_score_min: float | None = Field(default=None, ge=0.0, le=100.0)
     alert_active_lamps_min: int | None = Field(default=None, ge=1, le=5)
     auto_start_enabled: bool | None = None
     auto_schedule_time: str | None = None
-    backfill_days: int | None = Field(default=None, ge=30, le=360)
+    backfill_days: int | None = Field(default=None, ge=30, le=1300)
     server_port: int | None = Field(default=None, ge=1024, le=65535)
 
     @field_validator("auto_schedule_time")
@@ -95,7 +96,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="2.0.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.0.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -123,13 +124,14 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
     @app.get("/api/dashboard")
     def api_dashboard(
-        days: int = Query(default=60, ge=5, le=300),
+        days: int = Query(default=60, ge=5, le=1300),
         trade_date: str | None = Query(default=None),
         benchmark: str = Query(default="000300"),
         flow_scope: str = Query(default="ALL"),
     ) -> dict[str, Any]:
         cfg = load_watchlist()
-        benchmarks_meta = cfg.get("benchmarks", [])
+        benchmarks_all = cfg.get("benchmarks", [])
+        benchmarks_meta = [b for b in benchmarks_all if b.get("dashboard_visible", True)]
         bm_meta_map = {b["code"]: b for b in benchmarks_meta}
         if benchmark not in bm_meta_map:
             benchmark = "000300"
@@ -141,7 +143,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         effective_scope = "ALL" if (flow_scope != "GROUP" or not sel_group_id or sel_group_id == "SOE") else "GROUP"
 
         latest = db.get_daily_log(trade_date) if trade_date else db.get_latest_daily_log()
-        all_logs = db.get_daily_logs(limit=300)
+        all_logs = db.get_daily_logs(limit=1500)
         chronological = list(reversed(all_logs))
         trend_slice = chronological[-days:] if len(chronological) > days else chronological
 
@@ -209,6 +211,20 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             }
 
         etf_details = db.get_etf_daily_by_date(latest["trade_date"]) if latest else []
+        if latest and etf_details:
+            inv_by_code = db.get_inventory_by_date(latest["trade_date"])
+            for r in etf_details:
+                iv = inv_by_code.get(r["code"])
+                if iv:
+                    r["h_est_yi"] = iv.get("h_est_yi")
+                    r["h_low_yi"] = iv.get("h_low_yi")
+                    r["h_high_yi"] = iv.get("h_high_yi")
+                    r["nt_dF_yi"] = iv.get("nt_dF_yi")
+                    r["nt_dF_low_yi"] = iv.get("nt_dF_low_yi")
+                    r["nt_dF_high_yi"] = iv.get("nt_dF_high_yi")
+                    r["anchor_status"] = iv.get("anchor_status")
+                    r["ctl_residual_pct"] = iv.get("ctl_residual_pct")
+
         available_dates = [x["trade_date"] for x in all_logs]
         latest_benchmarks = db.get_benchmarks_by_date(latest["trade_date"]) if latest else {}
 
@@ -221,12 +237,13 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             "benchmark_selected": bm_info,
             "benchmarks_meta": benchmarks_meta,
             "flow_scope": effective_scope,
-            "available_dates": available_dates[:260],
+            "available_dates": available_dates[:1500],
             "window_stats": {
                 "d5": _window_sum(5),
                 "d20": _window_sum(20),
                 "d60": _window_sum(60),
                 "d250": _window_sum(250),
+                "d1250": _window_sum(1250),
             },
             "groups_meta": cfg.get("groups", []),
             "etf_total_count": len(etfs_cfg),
@@ -242,9 +259,16 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         end_date: str | None = Query(default=None),
         keyword: str | None = Query(default=None),
         only_with_note: bool = Query(default=False),
-        limit: int = Query(default=300, ge=1, le=500),
+        limit: int = Query(default=100, ge=1, le=1500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
+        total = db.count_daily_logs(
+            verdict_filter=verdict,
+            start_date=start_date or None,
+            end_date=end_date or None,
+            keyword=keyword or None,
+            only_with_note=only_with_note,
+        )
         items = db.get_daily_logs(
             limit=limit,
             offset=offset,
@@ -254,7 +278,13 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             keyword=keyword or None,
             only_with_note=only_with_note,
         )
-        return {"total": len(items), "items": items}
+        return {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(items)) < total,
+            "items": items,
+        }
 
     @app.get("/api/logs/export")
     def api_export_logs(
@@ -266,7 +296,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         only_with_note: bool = Query(default=False),
     ) -> Response:
         items = db.get_daily_logs(
-            limit=500,
+            limit=2000,
             verdict_filter=verdict,
             start_date=start_date or None,
             end_date=end_date or None,
@@ -285,6 +315,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "定性结论",
                     "异常信号强度",
                     "全池净申赎(亿元)",
+                    "疑似国家队估算中心(亿)",
                     "疑似国家队估算下限(亿)",
                     "疑似国家队估算上限(亿)",
                     "跨宽基调仓路径",
@@ -303,6 +334,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                         _csv_safe_text(it.get("verdict_label", "")),
                         it.get("nt_confidence", ""),
                         it.get("total_net_flow_yi", ""),
+                        it.get("nt_est_mid_yi", ""),
                         it.get("nt_est_low_yi", ""),
                         it.get("nt_est_high_yi", ""),
                         _csv_safe_text(it.get("rotation_desc", "")),
@@ -320,7 +352,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志",
+            "# A股国家队动向每日监控日志 (v4.0)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
@@ -328,13 +360,13 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         for it in items:
             nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
             nt_rng = (
-                f"{it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f} 亿"
-                if it.get("nt_est_low_yi") is not None
+                f"{it['nt_est_mid_yi']:+.1f} 亿 [9情景 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}]"
+                if it.get("nt_est_mid_yi") is not None and it.get("nt_est_low_yi") is not None
                 else "待披露"
             )
             hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
             lines.append(f"## {it['trade_date']} · {it.get('verdict_label', '')}（信号强度 {it.get('nt_confidence', 0):.0f}）")
-            lines.append(f"- **状态**：`{it['data_stage']}` ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **疑似国家队**：{nt_rng}")
+            lines.append(f"- **状态**：`{it['data_stage']}` ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
             if it.get("rotation_desc"):
                 lines.append(f"- **调仓路径**：{it['rotation_desc']}")
             lines.append(f"- **自动摘要**：{it.get('auto_summary', '')}")
@@ -354,6 +386,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         if not log:
             raise HTTPException(status_code=404, detail=f"未找到 {trade_date} 的日志")
         etfs = db.get_etf_daily_by_date(trade_date)
+        inv_by_code = db.get_inventory_by_date(trade_date)
+        for r in etfs:
+            iv = inv_by_code.get(r["code"])
+            if iv:
+                r["h_est_yi"] = iv.get("h_est_yi")
+                r["h_low_yi"] = iv.get("h_low_yi")
+                r["h_high_yi"] = iv.get("h_high_yi")
+                r["nt_dF_yi"] = iv.get("nt_dF_yi")
+                r["anchor_status"] = iv.get("anchor_status")
         return {"log": log, "etf_details": etfs}
 
     @app.put("/api/logs/{trade_date}/note")
@@ -365,46 +406,126 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
     @app.get("/api/holdings")
     def api_holdings() -> dict[str, Any]:
-        rows = db.get_latest_holdings()
-        all_rows = db.get_all_holdings()
-        all_periods = sorted({r["report_date"] for r in all_rows}, reverse=True)
-        nt_rows = [r for r in rows if r.get("entity_label")]
-        by_entity: dict[str, dict[str, Any]] = {}
-        by_etf: dict[str, dict[str, Any]] = {}
-        total_est_yi = 0.0
-        report_dates = sorted({r["report_date"] for r in rows}, reverse=True)
-        fetched_dates = sorted({r.get("updated_at") or "" for r in rows if r.get("updated_at")}, reverse=True)
+        cfg = load_watchlist()
+        etfs_cfg = cfg.get("etfs", [])
+        etf_cfg_map = {e["code"]: e for e in etfs_cfg}
 
+        latest_log = db.get_latest_daily_log()
+        latest_etf_rows = db.get_etf_daily_by_date(latest_log["trade_date"]) if latest_log else []
+        latest_px_map: dict[str, float] = {}
+        latest_sh_map: dict[str, float] = {}
+        for r in latest_etf_rows:
+            px = r.get("nav") or r.get("close")
+            if px and float(px) > 0:
+                latest_px_map[r["code"]] = float(px)
+            if r.get("total_shares") and float(r["total_shares"]) > 0:
+                latest_sh_map[r["code"]] = float(r["total_shares"]) / 1e8
+
+        raw_latest = db.get_latest_holdings_raw()
+        raw_all = db.get_all_holdings_raw()
+        struct_latest = db.get_latest_holder_structure()
+        inv_latest = db.get_latest_inventory_by_code()
+
+        # 兼容旧库未迁移时回退读取 etf_holdings
+        if not raw_latest:
+            legacy_latest = db.get_latest_holdings()
+            raw_latest = [
+                {
+                    "code": r["code"],
+                    "etf_name": r.get("etf_name", r["code"]),
+                    "report_date": r["report_date"],
+                    "holder_rank": idx + 1,
+                    "holder_name": r["holder_name"],
+                    "holder_type": "",
+                    "hold_shares": r.get("hold_shares"),
+                    "hold_ratio": r.get("hold_ratio"),
+                    "entity_tier": "A_HUIJIN" if ("汇金" in (r.get("entity_label") or "")) else ("B_POLICY" if r.get("entity_label") else ""),
+                    "entity_label": r.get("entity_label") or "",
+                    "published_at": r.get("published_at") or "",
+                    "fetched_at": r.get("updated_at") or "",
+                }
+                for idx, r in enumerate(legacy_latest)
+            ]
+            raw_all = raw_latest
+
+        all_periods = sorted({r["report_date"] for r in raw_all}, reverse=True)
+        report_dates = sorted({r["report_date"] for r in raw_latest}, reverse=True)
+        fetched_dates = sorted({r.get("fetched_at") or "" for r in raw_latest if r.get("fetched_at")}, reverse=True)
         latest_rd = report_dates[0] if report_dates else None
+        struct_rds = sorted({s["report_date"] for s in struct_latest.values()}, reverse=True)
+        latest_struct_rd = struct_rds[0] if struct_rds else None
+
         anchor_age_days: int | None = None
-        if latest_rd:
+        ref_rd = max(latest_rd or "", latest_struct_rd or "")
+        if ref_rd:
             try:
-                anchor_age_days = max(0, (datetime.now() - datetime.strptime(latest_rd, "%Y-%m-%d")).days)
+                anchor_age_days = max(0, (datetime.now() - datetime.strptime(ref_rd, "%Y-%m-%d")).days)
             except Exception:
                 anchor_age_days = None
 
-        for r in nt_rows:
-            val = float(r.get("est_value_yi") or 0.0)
-            total_est_yi += val
-            el = r["entity_label"]
+        tier_labels = {
+            "A_HUIJIN": "Tier A · 中央汇金",
+            "B_POLICY": "Tier B · 政策国家队",
+            "B_CANDIDATE": "观察候选 · 北京诚旸",
+            "C_LONGTERM": "Tier C · 社保养老",
+        }
+
+        by_entity: dict[str, dict[str, Any]] = {}
+        by_etf: dict[str, dict[str, Any]] = {}
+        candidate_holders: list[dict[str, Any]] = []
+        longterm_holders: list[dict[str, Any]] = []
+        tier_val_sum: dict[str, float] = {"A_HUIJIN": 0.0, "B_POLICY": 0.0, "B_CANDIDATE": 0.0, "C_LONGTERM": 0.0}
+        total_est_yi = 0.0
+
+        # 按 ETF 整理最新一期全量前十大行
+        raw_by_code: dict[str, list[dict[str, Any]]] = {}
+        for r in raw_latest:
+            raw_by_code.setdefault(r["code"], []).append(r)
+
+        for r in raw_latest:
+            tier = str(r.get("entity_tier") or "")
+            if not tier:
+                continue
+            code = r["code"]
+            sh = float(r["hold_shares"]) if r.get("hold_shares") is not None else 0.0
+            px = latest_px_map.get(code, 0.0)
+            est_val = round(sh * px / 1e8, 2) if (sh > 0 and px > 0) else 0.0
+            item_out = {
+                **r,
+                "est_value_yi": est_val,
+                "entity_category": tier_labels.get(tier, tier),
+            }
+            if tier in tier_val_sum:
+                tier_val_sum[tier] = round(tier_val_sum[tier] + est_val, 2)
+
+            if tier == "B_CANDIDATE":
+                candidate_holders.append(item_out)
+                continue
+            if tier == "C_LONGTERM":
+                longterm_holders.append(item_out)
+                continue
+
+            # 仅 Tier A + Tier B 计入主估算国家队实名汇总
+            total_est_yi += est_val
+            el = r.get("entity_label") or tier_labels.get(tier, tier)
             ent = by_entity.setdefault(
                 el,
                 {
                     "entity_label": el,
-                    "entity_category": r.get("entity_category", ""),
+                    "entity_tier": tier,
+                    "entity_category": tier_labels.get(tier, ""),
                     "etf_count": 0,
                     "est_value_yi": 0.0,
                 },
             )
             ent["etf_count"] += 1
-            ent["est_value_yi"] = round(ent["est_value_yi"] + val, 2)
+            ent["est_value_yi"] = round(ent["est_value_yi"] + est_val, 2)
 
-            code = r["code"]
             ef = by_etf.setdefault(
                 code,
                 {
                     "code": code,
-                    "etf_name": r.get("etf_name", code),
+                    "etf_name": r.get("etf_name") or etf_cfg_map.get(code, {}).get("name", code),
                     "report_date": r["report_date"],
                     "nt_ratio_sum": 0.0,
                     "nt_value_yi": 0.0,
@@ -412,19 +533,105 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 },
             )
             ef["nt_ratio_sum"] = round(ef["nt_ratio_sum"] + float(r.get("hold_ratio") or 0.0), 2)
-            ef["nt_value_yi"] = round(ef["nt_value_yi"] + val, 2)
-            ef["holders"].append(r)
+            ef["nt_value_yi"] = round(ef["nt_value_yi"] + est_val, 2)
+            ef["holders"].append(item_out)
+
+        # 构建 31 只宽基 ETF 完整双锚底牌 + 实时库存视图
+        dual_anchor_etfs: list[dict[str, Any]] = []
+        for e in etfs_cfg:
+            code = e["code"]
+            r_list = raw_by_code.get(code, [])
+            named_rd = r_list[0]["report_date"] if r_list else None
+            ab_rows = [x for x in r_list if x.get("entity_tier") in ("A_HUIJIN", "B_POLICY")]
+            cand_rows = [x for x in r_list if x.get("entity_tier") == "B_CANDIDATE"]
+            c_rows = [x for x in r_list if x.get("entity_tier") == "C_LONGTERM"]
+            px = latest_px_map.get(code, 0.0)
+            ab_ratio = round(sum(float(x.get("hold_ratio") or 0.0) for x in ab_rows), 2)
+            ab_sh_yi = round(sum(float(x.get("hold_shares") or 0.0) for x in ab_rows) / 1e8, 2)
+            ab_val_yi = round(ab_sh_yi * px, 2) if px > 0 else 0.0
+
+            st = struct_latest.get(code)
+            iv = inv_latest.get(code)
+            dual_anchor_etfs.append(
+                {
+                    "code": code,
+                    "etf_name": e["name"],
+                    "group_id": e["group"],
+                    "huijin_core": bool(e.get("huijin_core")),
+                    "named_report_date": named_rd,
+                    "nt_ab_ratio": ab_ratio,
+                    "nt_ab_shares_yi": ab_sh_yi,
+                    "nt_ab_value_yi": ab_val_yi,
+                    "holders_ab": [
+                        {
+                            "entity_tier": x.get("entity_tier"),
+                            "entity_label": x.get("entity_label"),
+                            "holder_name": x.get("holder_name"),
+                            "hold_ratio": x.get("hold_ratio"),
+                            "hold_shares_yi": round(float(x["hold_shares"]) / 1e8, 2) if x.get("hold_shares") else None,
+                        }
+                        for x in ab_rows
+                    ],
+                    "holders_candidate": [
+                        {
+                            "entity_tier": "B_CANDIDATE",
+                            "entity_label": x.get("entity_label") or "北京诚旸投资(观察)",
+                            "holder_name": x.get("holder_name"),
+                            "hold_ratio": x.get("hold_ratio"),
+                            "hold_shares_yi": round(float(x["hold_shares"]) / 1e8, 2) if x.get("hold_shares") else None,
+                        }
+                        for x in cand_rows
+                    ],
+                    "holders_longterm": [
+                        {
+                            "entity_tier": "C_LONGTERM",
+                            "entity_label": x.get("entity_label") or "社保/基本养老",
+                            "holder_name": x.get("holder_name"),
+                            "hold_ratio": x.get("hold_ratio"),
+                        }
+                        for x in c_rows
+                    ],
+                    "struct_report_date": st["report_date"] if st else None,
+                    "inst_pct": st.get("inst_pct") if st else None,
+                    "indiv_pct": st.get("indiv_pct") if st else None,
+                    "internal_pct": st.get("internal_pct") if st else None,
+                    "inst_includes_internal": st.get("inst_includes_internal") if st else None,
+                    "wide_inst_yi": round(float(st["wide_inst_shares"]) / 1e8, 2) if (st and st.get("wide_inst_shares") is not None) else None,
+                    "direct_inst_yi": round(float(st["direct_inst_shares"]) / 1e8, 2) if (st and st.get("direct_inst_shares") is not None) else None,
+                    "reconciled_ok": st.get("reconciled_ok") if st else None,
+                    "inv_date": iv.get("trade_date") if iv else None,
+                    "anchor_status": iv.get("anchor_status") if iv else None,
+                    "w_prior": iv.get("w_prior") if iv else None,
+                    "h_est_yi": round(float(iv["h_est_yi"]), 2) if (iv and iv.get("h_est_yi") is not None) else None,
+                    "h_low_yi": round(float(iv["h_low_yi"]), 2) if (iv and iv.get("h_low_yi") is not None) else None,
+                    "h_high_yi": round(float(iv["h_high_yi"]), 2) if (iv and iv.get("h_high_yi") is not None) else None,
+                    "total_shares_yi": round(latest_sh_map[code], 2) if code in latest_sh_map else None,
+                }
+            )
+        dual_anchor_etfs.sort(
+            key=lambda x: (
+                -(x["h_est_yi"] or 0.0),
+                -(x["nt_ab_value_yi"] or 0.0),
+                x["code"],
+            )
+        )
 
         return {
             "latest_report_date": latest_rd,
+            "latest_struct_report_date": latest_struct_rd,
+            "struct_covered_etfs": len(struct_latest),
             "last_fetched_at": fetched_dates[0] if fetched_dates else None,
             "anchor_age_days": anchor_age_days,
             "period_count": len(all_periods),
             "available_periods": all_periods,
             "total_nt_value_yi": round(total_est_yi, 2),
             "covered_etfs": len(by_etf),
+            "by_tier_summary": tier_val_sum,
             "by_entity": sorted(by_entity.values(), key=lambda x: x["est_value_yi"], reverse=True),
             "by_etf": sorted(by_etf.values(), key=lambda x: x["nt_value_yi"], reverse=True),
+            "candidate_holders": sorted(candidate_holders, key=lambda x: float(x.get("hold_ratio") or 0.0), reverse=True),
+            "longterm_holders": sorted(longterm_holders, key=lambda x: float(x.get("hold_ratio") or 0.0), reverse=True),
+            "dual_anchor_etfs": dual_anchor_etfs,
             "weight_overrides": db.get_nt_weight_overrides(),
         }
 
@@ -449,25 +656,41 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         autostart_msg = ""
         cur_settings = db.get_settings()
         old_auto = bool(cur_settings.get("auto_calibrate_thresholds", True))
+        old_bs = round(float(cur_settings.get("scale_bs_pct", 0.65)), 2)
+        old_alert_flow = float(cur_settings.get("alert_flow_yi", 150.0))
         if "auto_start_enabled" in payload or "auto_schedule_time" in payload:
+            ai_cur = get_autostart_info()
             target_enabled = bool(
-                payload["auto_start_enabled"] if "auto_start_enabled" in payload else is_autostart_enabled()
+                payload["auto_start_enabled"] if "auto_start_enabled" in payload else ai_cur["enabled"]
             )
             target_time = normalize_schedule_time(
                 payload.get("auto_schedule_time") or cur_settings.get("auto_schedule_time"),
                 "22:30",
             )
-            ok, msg = set_autostart(target_enabled, schedule_time=target_time)
-            autostart_msg = msg
-            if not ok:
-                payload["auto_start_enabled"] = is_autostart_enabled()
+            # 仅在开关状态或巡检时间实际变化时才调用 schtasks，避免保存标尺/Webhook 时反复拉起系统计划任务命令
+            need_sched_update = (target_enabled != ai_cur["enabled"]) or (
+                target_enabled and target_time != ai_cur.get("schedule_time")
+            )
+            if need_sched_update:
+                ok, msg = set_autostart(target_enabled, schedule_time=target_time)
+                autostart_msg = msg
+                if not ok:
+                    payload["auto_start_enabled"] = is_autostart_enabled()
         saved = db.update_settings(payload)
         ai = get_autostart_info()
         saved["auto_start_enabled"] = ai["enabled"]
         saved["auto_schedule_time"] = ai["schedule_time"] if ai["enabled"] else normalize_schedule_time(saved.get("auto_schedule_time"), "22:30")
         saved["autostart_info"] = ai
         recompute_msg = ""
-        if "auto_calibrate_thresholds" in payload and bool(payload["auto_calibrate_thresholds"]) != old_auto:
+        new_auto = bool(saved.get("auto_calibrate_thresholds", True))
+        auto_changed = "auto_calibrate_thresholds" in payload and new_auto != old_auto
+        bs_changed = "scale_bs_pct" in payload and abs(round(float(payload["scale_bs_pct"]), 2) - old_bs) >= 0.01
+        manual_flow_changed = (
+            (not new_auto)
+            and "alert_flow_yi" in payload
+            and abs(float(payload["alert_flow_yi"]) - old_alert_flow) >= 0.1
+        )
+        if auto_changed or bs_changed or manual_flow_changed:
             dates = sorted(db.get_log_stages().keys())
             if dates:
                 rec_res = sync_service.recompute_with_lock(min_log_date=dates[0])

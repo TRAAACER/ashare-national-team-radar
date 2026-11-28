@@ -132,10 +132,15 @@ class Database:
                     amount REAL,
                     amount_is_estimated INTEGER DEFAULT 0,
                     nav REAL,
+                    acc_nav REAL,
+                    nav_pct_chg REAL,
+                    fhsp TEXT DEFAULT '',
                     total_shares REAL,
                     share_delta REAL,
                     net_flow_yi REAL,
                     flow_status TEXT DEFAULT '',
+                    split_factor REAL DEFAULT 1.0,
+                    eff_ratio REAL,
                     amount_ma20 REAL,
                     amount_ratio REAL,
                     tail_amount REAL,
@@ -231,6 +236,63 @@ class Database:
                     PRIMARY KEY (code, report_date, holder_name)
                 );
 
+                CREATE TABLE IF NOT EXISTS etf_holdings_raw (
+                    code TEXT NOT NULL,
+                    etf_name TEXT,
+                    report_date TEXT NOT NULL,
+                    holder_rank INTEGER NOT NULL,
+                    holder_name TEXT NOT NULL,
+                    holder_type TEXT DEFAULT '',
+                    hold_shares REAL,
+                    hold_ratio REAL,
+                    entity_tier TEXT DEFAULT '',
+                    entity_label TEXT DEFAULT '',
+                    published_at TEXT NOT NULL,
+                    source TEXT DEFAULT 'eastmoney_top10',
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (code, report_date, holder_rank)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_hr_code_rd ON etf_holdings_raw(code, report_date);
+
+                CREATE TABLE IF NOT EXISTS etf_holder_structure (
+                    code TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
+                    inst_pct REAL,
+                    indiv_pct REAL,
+                    internal_pct REAL,
+                    total_shares_yi REAL,
+                    inst_includes_internal INTEGER DEFAULT -1,
+                    wide_inst_shares REAL,
+                    direct_inst_shares REAL,
+                    reconciled_ok INTEGER DEFAULT 1,
+                    published_at TEXT NOT NULL,
+                    source TEXT DEFAULT 'eastmoney_cyrjg',
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (code, report_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS etf_inventory_daily (
+                    trade_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    anchor_status TEXT NOT NULL,
+                    anchor_report_date TEXT,
+                    w_prior REAL,
+                    h_est_yi REAL,
+                    h_low_yi REAL,
+                    h_high_yi REAL,
+                    inventory_revision_yi REAL DEFAULT 0.0,
+                    nt_dH_yi REAL,
+                    nt_dF_yi REAL,
+                    nt_dF_low_yi REAL,
+                    nt_dF_high_yi REAL,
+                    m4_dF_yi REAL,
+                    ctl_residual_pct REAL,
+                    PRIMARY KEY (trade_date, code)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_inv_code_date ON etf_inventory_daily(code, trade_date);
+
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value_json TEXT,
@@ -285,10 +347,39 @@ class Database:
             self._ensure_column(conn, "etf_daily", "amount_is_estimated", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "etf_daily", "flow_status", "TEXT DEFAULT ''")
             self._ensure_column(conn, "etf_daily", "tail_ma5", "REAL")
+            self._ensure_column(conn, "etf_daily", "acc_nav", "REAL")
+            self._ensure_column(conn, "etf_daily", "nav_pct_chg", "REAL")
+            self._ensure_column(conn, "etf_daily", "fhsp", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "etf_daily", "split_factor", "REAL DEFAULT 1.0")
+            self._ensure_column(conn, "etf_daily", "eff_ratio", "REAL")
             self._ensure_column(conn, "daily_logs", "scale_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "daily_logs", "meta_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "announcements", "event_category", "TEXT DEFAULT '主体股权事件'")
             self._ensure_column(conn, "etf_holdings", "published_at", "TEXT DEFAULT ''")
+
+            # v4.0 首次升级一次性检查：旧库若仍为旧默认值 backfill_days == 250，则一次性升为 1250（后续完全尊重用户手动调整）
+            mig_row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = '_v4_backfill_migrated'"
+            ).fetchone()
+            if mig_row is None:
+                bf_row = conn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = 'backfill_days'"
+                ).fetchone()
+                now_s = _now_str()
+                if bf_row is not None:
+                    try:
+                        old_bf = json.loads(bf_row["value_json"])
+                        if old_bf == 250:
+                            conn.execute(
+                                "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'backfill_days'",
+                                (json.dumps(1250), now_s),
+                            )
+                    except Exception:
+                        pass
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('_v4_backfill_migrated', 'true', ?)",
+                    (now_s,),
+                )
 
             # 把旧库 daily_logs 中已有的个人批注/标签同步迁移到独立 user_notes 表
             conn.execute(
@@ -395,8 +486,11 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
             for r in rows:
+                k = r["key"]
+                if not k or str(k).startswith("_"):
+                    continue
                 try:
-                    settings[r["key"]] = json.loads(r["value_json"])
+                    settings[k] = json.loads(r["value_json"])
                 except Exception:
                     pass
         return settings
@@ -477,9 +571,9 @@ class Database:
 
     def upsert_etf_daily_rows(self, rows: list[dict[str, Any]]) -> None:
         """
-        原始行情/份额/尾盘字段补丁写入：仅覆盖非 None 的原始字段，避免行情写入抹掉已拉到的份额或尾盘数据。
-        派生字段（share_delta/net_flow_yi/amount_ma20/amount_ratio/flow_status/tail_ma5）请统一走
-        update_etf_derived_rows 或 publish_analysis_results，确保可显式写回 NULL。
+        原始行情/净值/份额/尾盘字段补丁写入：仅覆盖非 None 的原始字段，避免行情写入抹掉已拉到的净值、份额或尾盘数据。
+        派生字段（share_delta/net_flow_yi/amount_ma20/amount_ratio/flow_status/split_factor/eff_ratio/tail_ma5）
+        请统一走 update_etf_derived_rows 或 publish_analysis_results，确保可显式写回 NULL。
         """
         if not rows:
             return
@@ -490,11 +584,12 @@ class Database:
                 INSERT INTO etf_daily (
                     trade_date, code, name, exchange, group_id,
                     open, high, low, close, pct_chg, volume, amount, amount_is_estimated,
-                    nav, total_shares, share_delta, net_flow_yi, flow_status,
+                    nav, acc_nav, nav_pct_chg, fhsp, total_shares, share_delta, net_flow_yi,
+                    flow_status, split_factor, eff_ratio,
                     amount_ma20, amount_ratio, tail_amount, tail_share, tail_ma5, tail_ratio,
                     share_source, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(trade_date, code) DO UPDATE SET
                     name = COALESCE(excluded.name, etf_daily.name),
                     exchange = COALESCE(excluded.exchange, etf_daily.exchange),
@@ -505,9 +600,32 @@ class Database:
                     close = COALESCE(excluded.close, etf_daily.close),
                     pct_chg = COALESCE(excluded.pct_chg, etf_daily.pct_chg),
                     volume = COALESCE(excluded.volume, etf_daily.volume),
-                    amount = COALESCE(excluded.amount, etf_daily.amount),
-                    amount_is_estimated = COALESCE(excluded.amount_is_estimated, etf_daily.amount_is_estimated),
+                    amount = CASE
+                        WHEN etf_daily.amount IS NOT NULL AND etf_daily.amount > 0
+                             AND COALESCE(etf_daily.amount_is_estimated, 1) = 0
+                             AND excluded.amount_is_estimated = 1
+                             AND (
+                                 excluded.volume IS NULL
+                                 OR ABS(excluded.volume - COALESCE(etf_daily.volume, 0)) <= MAX(1.0, COALESCE(etf_daily.volume, 0) * 0.05)
+                             )
+                        THEN etf_daily.amount
+                        ELSE COALESCE(excluded.amount, etf_daily.amount)
+                    END,
+                    amount_is_estimated = CASE
+                        WHEN etf_daily.amount IS NOT NULL AND etf_daily.amount > 0
+                             AND COALESCE(etf_daily.amount_is_estimated, 1) = 0
+                             AND excluded.amount_is_estimated = 1
+                             AND (
+                                 excluded.volume IS NULL
+                                 OR ABS(excluded.volume - COALESCE(etf_daily.volume, 0)) <= MAX(1.0, COALESCE(etf_daily.volume, 0) * 0.05)
+                             )
+                        THEN 0
+                        ELSE COALESCE(excluded.amount_is_estimated, etf_daily.amount_is_estimated)
+                    END,
                     nav = COALESCE(excluded.nav, etf_daily.nav),
+                    acc_nav = COALESCE(excluded.acc_nav, etf_daily.acc_nav),
+                    nav_pct_chg = COALESCE(excluded.nav_pct_chg, etf_daily.nav_pct_chg),
+                    fhsp = COALESCE(excluded.fhsp, etf_daily.fhsp),
                     total_shares = COALESCE(excluded.total_shares, etf_daily.total_shares),
                     tail_amount = COALESCE(excluded.tail_amount, etf_daily.tail_amount),
                     tail_share = COALESCE(excluded.tail_share, etf_daily.tail_share),
@@ -531,10 +649,15 @@ class Database:
                         r.get("amount"),
                         (int(bool(r["amount_is_estimated"])) if "amount_is_estimated" in r and r["amount_is_estimated"] is not None else None),
                         r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp") if "fhsp" in r else None,
                         r.get("total_shares"),
                         r.get("share_delta"),
                         r.get("net_flow_yi"),
                         r.get("flow_status", ""),
+                        r.get("split_factor", 1.0),
+                        r.get("eff_ratio"),
                         r.get("amount_ma20"),
                         r.get("amount_ratio"),
                         r.get("tail_amount"),
@@ -547,6 +670,51 @@ class Database:
                     for r in rows
                 ],
             )
+
+    def patch_etf_daily_rows(self, rows: list[dict[str, Any]]) -> int:
+        """
+        仅更新 etf_daily 中已存在的有效交易日行情行（close > 0）：
+        供官方 NAV、尾盘 5m 特征与沪深官方份额补充使用，绝不为非交易周末（如 12-31/06-30）、
+        上市前募集期或全天停牌日插入 close=NULL 的幽灵行。
+        """
+        if not rows:
+            return 0
+        now = _now_str()
+        with self.connect() as conn:
+            cur = conn.executemany(
+                """
+                UPDATE etf_daily SET
+                    nav = COALESCE(?, nav),
+                    acc_nav = COALESCE(?, acc_nav),
+                    nav_pct_chg = COALESCE(?, nav_pct_chg),
+                    fhsp = COALESCE(?, fhsp),
+                    total_shares = COALESCE(?, total_shares),
+                    tail_amount = COALESCE(?, tail_amount),
+                    tail_share = COALESCE(?, tail_share),
+                    tail_ratio = COALESCE(?, tail_ratio),
+                    share_source = COALESCE(?, share_source),
+                    updated_at = ?
+                WHERE trade_date = ? AND code = ? AND close IS NOT NULL AND close > 0
+                """,
+                [
+                    (
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp") if "fhsp" in r else None,
+                        r.get("total_shares"),
+                        r.get("tail_amount"),
+                        r.get("tail_share"),
+                        r.get("tail_ratio"),
+                        r.get("share_source"),
+                        now,
+                        r["trade_date"],
+                        r["code"],
+                    )
+                    for r in rows
+                ],
+            )
+            return int(cur.rowcount or 0)
 
     def _apply_derived_updates(self, conn: sqlite3.Connection, rows: list[dict[str, Any]], now: str) -> None:
         """显式写回派生字段（允许 None 覆写为 NULL），绝不用 COALESCE 保留过期脏值."""
@@ -561,6 +729,8 @@ class Database:
                 share_delta = ?,
                 net_flow_yi = ?,
                 flow_status = ?,
+                split_factor = ?,
+                eff_ratio = ?,
                 tail_ma5 = ?,
                 tail_ratio = ?,
                 updated_at = ?
@@ -574,11 +744,63 @@ class Database:
                     r.get("share_delta"),
                     r.get("net_flow_yi"),
                     r.get("flow_status") or "",
+                    r.get("split_factor") if r.get("split_factor") is not None else 1.0,
+                    r.get("eff_ratio"),
                     r.get("tail_ma5"),
                     r.get("tail_ratio"),
                     now,
                     r["trade_date"],
                     r["code"],
+                )
+                for r in rows
+            ],
+        )
+
+    @staticmethod
+    def _apply_inventory_updates(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
+        """原子写入逐 ETF 逐日库存状态、修订差额与情景归因."""
+        if not rows:
+            return
+        conn.executemany(
+            """
+            INSERT INTO etf_inventory_daily (
+                trade_date, code, anchor_status, anchor_report_date, w_prior,
+                h_est_yi, h_low_yi, h_high_yi, inventory_revision_yi,
+                nt_dH_yi, nt_dF_yi, nt_dF_low_yi, nt_dF_high_yi, m4_dF_yi, ctl_residual_pct
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_date, code) DO UPDATE SET
+                anchor_status = excluded.anchor_status,
+                anchor_report_date = excluded.anchor_report_date,
+                w_prior = excluded.w_prior,
+                h_est_yi = excluded.h_est_yi,
+                h_low_yi = excluded.h_low_yi,
+                h_high_yi = excluded.h_high_yi,
+                inventory_revision_yi = excluded.inventory_revision_yi,
+                nt_dH_yi = excluded.nt_dH_yi,
+                nt_dF_yi = excluded.nt_dF_yi,
+                nt_dF_low_yi = excluded.nt_dF_low_yi,
+                nt_dF_high_yi = excluded.nt_dF_high_yi,
+                m4_dF_yi = excluded.m4_dF_yi,
+                ctl_residual_pct = excluded.ctl_residual_pct
+            """,
+            [
+                (
+                    r["trade_date"],
+                    r["code"],
+                    r.get("anchor_status") or "NO_REPORT",
+                    r.get("anchor_report_date"),
+                    r.get("w_prior"),
+                    r.get("h_est_yi"),
+                    r.get("h_low_yi"),
+                    r.get("h_high_yi"),
+                    r.get("inventory_revision_yi", 0.0),
+                    r.get("nt_dH_yi"),
+                    r.get("nt_dF_yi"),
+                    r.get("nt_dF_low_yi"),
+                    r.get("nt_dF_high_yi"),
+                    r.get("m4_dF_yi"),
+                    r.get("ctl_residual_pct"),
                 )
                 for r in rows
             ],
@@ -686,14 +908,17 @@ class Database:
         derived_rows: list[dict[str, Any]],
         daily_logs: list[dict[str, Any]],
         min_log_date: str | None = None,
+        inventory_rows: list[dict[str, Any]] | None = None,
     ) -> int:
         """
-        在单次原子短事务中统一发布派生资金流与每日日志，杜绝读到“新明细+旧日志”撕裂状态；
+        在单次原子短事务中统一发布派生资金流、逐日库存状态与每日日志，杜绝读到“新明细+旧日志”撕裂状态；
         清理窗口外旧日志时，同时保护含个人备注或含个人标签的记录（并保留独立 user_notes 表）。
         """
         now = _now_str()
         with self.connect(immediate=True) as conn:
             self._apply_derived_updates(conn, derived_rows, now)
+            if inventory_rows:
+                self._apply_inventory_updates(conn, inventory_rows)
             if min_log_date:
                 # 先备份任何尚未进入 user_notes 的记录
                 conn.execute(
@@ -798,6 +1023,61 @@ class Database:
         d["user_tags_list"] = [t.strip() for t in raw_tags.split(",") if t.strip()]
         return d
 
+    @staticmethod
+    def _build_daily_logs_where(
+        verdict_filter: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        keyword: str | None = None,
+        only_with_note: bool = False,
+    ) -> tuple[str, list[Any]]:
+        where = "WHERE 1=1"
+        params: list[Any] = []
+        if verdict_filter and verdict_filter != "ALL":
+            if verdict_filter == "BUY":
+                where += " AND verdict_code IN ('STRONG_BUY', 'MODERATE_BUY', 'PRELIM_RESCUE')"
+            elif verdict_filter == "SELL":
+                where += " AND verdict_code IN ('STRONG_SELL', 'MODERATE_SELL', 'PRELIM_SELL')"
+            elif verdict_filter == "ANOMALY":
+                where += " AND verdict_code != 'QUIET'"
+            elif verdict_filter == "ROTATION":
+                where += " AND (verdict_code = 'ROTATION' OR TRIM(COALESCE(rotation_desc, '')) != '')"
+            else:
+                where += " AND verdict_code = ?"
+                params.append(verdict_filter)
+        if start_date:
+            where += " AND trade_date >= ?"
+            params.append(start_date)
+        if end_date:
+            where += " AND trade_date <= ?"
+            params.append(end_date)
+        if keyword:
+            like = f"%{keyword}%"
+            where += " AND (auto_summary LIKE ? OR user_note LIKE ? OR user_tags LIKE ? OR verdict_label LIKE ? OR rotation_desc LIKE ? OR trade_date LIKE ?)"
+            params.extend([like, like, like, like, like, like])
+        if only_with_note:
+            where += " AND (TRIM(COALESCE(user_note, '')) != '' OR TRIM(COALESCE(user_tags, '')) != '')"
+        return where, params
+
+    def count_daily_logs(
+        self,
+        verdict_filter: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        keyword: str | None = None,
+        only_with_note: bool = False,
+    ) -> int:
+        where, params = self._build_daily_logs_where(
+            verdict_filter=verdict_filter,
+            start_date=start_date,
+            end_date=end_date,
+            keyword=keyword,
+            only_with_note=only_with_note,
+        )
+        with self.connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM daily_logs {where}", params).fetchone()
+            return int(row["cnt"]) if row else 0
+
     def get_daily_logs(
         self,
         limit: int = 300,
@@ -808,33 +1088,14 @@ class Database:
         keyword: str | None = None,
         only_with_note: bool = False,
     ) -> list[dict[str, Any]]:
-        query = "SELECT * FROM daily_logs WHERE 1=1"
-        params: list[Any] = []
-        if verdict_filter and verdict_filter != "ALL":
-            if verdict_filter == "BUY":
-                query += " AND verdict_code IN ('STRONG_BUY', 'MODERATE_BUY', 'PRELIM_RESCUE')"
-            elif verdict_filter == "SELL":
-                query += " AND verdict_code IN ('STRONG_SELL', 'MODERATE_SELL', 'PRELIM_SELL')"
-            elif verdict_filter == "ANOMALY":
-                query += " AND verdict_code != 'QUIET'"
-            elif verdict_filter == "ROTATION":
-                query += " AND (verdict_code = 'ROTATION' OR TRIM(COALESCE(rotation_desc, '')) != '')"
-            else:
-                query += " AND verdict_code = ?"
-                params.append(verdict_filter)
-        if start_date:
-            query += " AND trade_date >= ?"
-            params.append(start_date)
-        if end_date:
-            query += " AND trade_date <= ?"
-            params.append(end_date)
-        if keyword:
-            like = f"%{keyword}%"
-            query += " AND (auto_summary LIKE ? OR user_note LIKE ? OR user_tags LIKE ? OR verdict_label LIKE ? OR rotation_desc LIKE ? OR trade_date LIKE ?)"
-            params.extend([like, like, like, like, like, like])
-        if only_with_note:
-            query += " AND (TRIM(COALESCE(user_note, '')) != '' OR TRIM(COALESCE(user_tags, '')) != '')"
-        query += " ORDER BY trade_date DESC LIMIT ? OFFSET ?"
+        where, params = self._build_daily_logs_where(
+            verdict_filter=verdict_filter,
+            start_date=start_date,
+            end_date=end_date,
+            keyword=keyword,
+            only_with_note=only_with_note,
+        )
+        query = f"SELECT * FROM daily_logs {where} ORDER BY trade_date DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
@@ -1005,9 +1266,13 @@ class Database:
 
     def get_holdings_timeline(self) -> dict[str, list[dict[str, Any]]]:
         """
-        按 ETF 汇总每一份定期报告的实名国家队合计占比与中央汇金单独占比（不做人为 15% 地板修饰），
+        按 ETF 汇总每一份定期报告的实名国家队（Tier A + B）合计占比与中央汇金单独占比（不做人为 15% 地板修饰），
         并附带法定可用日 published_at 供历史时点一致性查询。
+        优先读取 v4.0 规范表 etf_holdings_raw；若尚未写入则回退兼容旧表 etf_holdings。
         """
+        raw_rows = self.get_all_holdings_raw()
+        if raw_rows:
+            return self.get_holdings_raw_timeline()
         rows = self.get_all_holdings()
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
         for r in rows:
@@ -1022,39 +1287,359 @@ class Database:
                     "nt_ratio": 0.0,
                     "huijin_ratio": 0.0,
                     "nt_shares": 0.0,
+                    "H_ab_yi": 0.0,
+                    "r_ab": 0.0,
+                    "H_a_yi": 0.0,
+                    "r_a": 0.0,
+                    "n_rows": 0,
+                    "h10_yi": None,
                     "has_nt_match": False,
+                    "has_match_ab": False,
+                    "status": "INCOMPLETE",
                     "updated_at": r.get("updated_at") or "",
                 }
                 grouped[key] = rec
+            rec["n_rows"] += 1
             if r.get("entity_label") and r.get("hold_ratio") is not None:
                 ratio = float(r["hold_ratio"]) / 100.0
                 rec["nt_ratio"] += ratio
+                rec["r_ab"] += ratio
                 rec["has_nt_match"] = True
+                rec["has_match_ab"] = True
                 if r.get("hold_shares"):
-                    rec["nt_shares"] += float(r["hold_shares"])
+                    sh = float(r["hold_shares"])
+                    rec["nt_shares"] += sh
+                    rec["H_ab_yi"] += sh / 1e8
                 cat = r.get("entity_category") or ""
                 lbl = r.get("entity_label") or ""
                 if cat in ("核心主力", "汇金通道") or "汇金" in lbl:
                     rec["huijin_ratio"] += ratio
+                    rec["r_a"] += ratio
+                    if r.get("hold_shares"):
+                        rec["H_a_yi"] += float(r["hold_shares"]) / 1e8
 
         by_code: dict[str, list[dict[str, Any]]] = {}
         for rec in grouped.values():
             rec["nt_ratio"] = round(min(0.98, rec["nt_ratio"]), 4)
+            rec["r_ab"] = rec["nt_ratio"]
             rec["huijin_ratio"] = round(min(0.98, rec["huijin_ratio"]), 4)
+            rec["r_a"] = rec["huijin_ratio"]
+            rec["status"] = "MATCHED" if rec["has_match_ab"] else ("COMPLETE_NO_MATCH" if rec["n_rows"] >= 10 else "INCOMPLETE")
             by_code.setdefault(rec["code"], []).append(rec)
         for lst in by_code.values():
-            lst.sort(key=lambda x: x["report_date"])
+            lst.sort(key=lambda x: (x["report_date"], x["published_at"]))
         return by_code
 
     def get_nt_weight_overrides(self) -> dict[str, float]:
-        """返回最新一期定期报告的原始实名国家队合计持股比例（0~0.98，不做 15% 地板失真修饰）."""
+        """返回最新一期定期报告的原始实名国家队（Tier A+B）合计持股比例（0~0.98，不做 15% 地板失真修饰）."""
+        raw_latest = self.get_latest_holdings_raw()
+        if raw_latest:
+            sums: dict[str, float] = {}
+            for r in raw_latest:
+                if r.get("entity_tier") in ("A_HUIJIN", "B_POLICY") and r.get("hold_ratio") is not None:
+                    code = r["code"]
+                    sums[code] = sums.get(code, 0.0) + float(r["hold_ratio"]) / 100.0
+            return {k: round(min(0.98, v), 4) for k, v in sums.items() if v > 0}
         rows = self.get_latest_holdings()
-        sums: dict[str, float] = {}
+        sums = {}
         for r in rows:
             if r.get("entity_label") and r.get("hold_ratio") is not None:
                 code = r["code"]
                 sums[code] = sums.get(code, 0.0) + float(r["hold_ratio"]) / 100.0
         return {k: round(min(0.98, v), 4) for k, v in sums.items() if v > 0}
+
+    # ---------- v4.0 Holdings Raw (Rank-Keyed, Snapshot Replace) ----------
+    def replace_holdings_raw_snapshots(self, items: list[dict[str, Any]]) -> int:
+        """
+        按 (code, report_date) 整份快照原子替换写入 etf_holdings_raw（单事务内先删旧快照再插新快照，
+        防止修订残留旧行，且主键含 holder_rank 完整保留同名持有人如双中国人寿）。
+        """
+        if not items:
+            return 0
+        now = _now_str()
+        by_snap: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for it in items:
+            key = (str(it["code"]), str(it["report_date"]))
+            by_snap.setdefault(key, []).append(it)
+
+        inserted = 0
+        with self.connect(immediate=True) as conn:
+            for (code, rd), snap_rows in by_snap.items():
+                conn.execute(
+                    "DELETE FROM etf_holdings_raw WHERE code = ? AND report_date = ?",
+                    (code, rd),
+                )
+                params = []
+                used_ranks: set[int] = set()
+                fallback_rank = 100
+                for it in snap_rows:
+                    raw_rank = it.get("holder_rank")
+                    rank_val: int | None = None
+                    if raw_rank is not None:
+                        try:
+                            rv = int(raw_rank)
+                            if rv > 0 and rv not in used_ranks:
+                                rank_val = rv
+                        except (TypeError, ValueError):
+                            rank_val = None
+                    if rank_val is None:
+                        fallback_rank += 1
+                        while fallback_rank in used_ranks:
+                            fallback_rank += 1
+                        rank_val = fallback_rank
+                    used_ranks.add(rank_val)
+                    pub = str(it.get("published_at") or "").strip() or _statutory_published_at(rd)
+                    params.append(
+                        (
+                            code,
+                            it.get("etf_name", ""),
+                            rd,
+                            rank_val,
+                            str(it["holder_name"]).strip(),
+                            str(it.get("holder_type") or "").strip(),
+                            it.get("hold_shares"),
+                            it.get("hold_ratio"),
+                            str(it.get("entity_tier") or "").strip(),
+                            str(it.get("entity_label") or "").strip(),
+                            pub,
+                            str(it.get("source") or "eastmoney_top10"),
+                            str(it.get("fetched_at") or now),
+                        )
+                    )
+                conn.executemany(
+                    """
+                    INSERT INTO etf_holdings_raw (
+                        code, etf_name, report_date, holder_rank, holder_name, holder_type,
+                        hold_shares, hold_ratio, entity_tier, entity_label,
+                        published_at, source, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                inserted += len(params)
+        return inserted
+
+    def get_all_holdings_raw(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM etf_holdings_raw ORDER BY code ASC, report_date ASC, holder_rank ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_latest_holdings_raw(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT h.*
+                FROM etf_holdings_raw h
+                INNER JOIN (
+                    SELECT code, MAX(report_date) AS max_rd
+                    FROM etf_holdings_raw
+                    GROUP BY code
+                ) m ON h.code = m.code AND h.report_date = m.max_rd
+                ORDER BY h.code ASC, h.holder_rank ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_holdings_raw_timeline(self, first_trade_map: dict[str, str] | None = None) -> dict[str, list[dict[str, Any]]]:
+        """
+        汇总 etf_holdings_raw 的全部报告期快照（含 Tier A+B 主锚点、B_CANDIDATE 观察、C_LONGTERM 长线与第10名份数 h10_yi）。
+        非标准报告日（上市交易公告书）若有 first_trade_map 则按 max(report_date, first_trade) 判定 PIT 可用日。
+        """
+        rows = self.get_all_holdings_raw()
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            code = r["code"]
+            rd = r["report_date"]
+            key = (code, rd)
+            rec = grouped.get(key)
+            if rec is None:
+                is_std = len(rd) >= 10 and rd[5:10] in ("06-30", "12-31")
+                raw_pub = str(r.get("published_at") or "").strip()
+                if is_std:
+                    pub = raw_pub or _statutory_published_at(rd)
+                else:
+                    ft = (first_trade_map or {}).get(code, "")
+                    pub = max(rd, ft) if ft else (raw_pub or rd)
+                rec = {
+                    "code": code,
+                    "report_date": rd,
+                    "published_at": pub,
+                    "is_std": is_std,
+                    "n_rows": 0,
+                    "H_ab_yi": 0.0,
+                    "r_ab": 0.0,
+                    "H_a_yi": 0.0,
+                    "r_a": 0.0,
+                    "H_cand_yi": 0.0,
+                    "r_cand": 0.0,
+                    "H_c_yi": 0.0,
+                    "r_c": 0.0,
+                    "nt_shares": 0.0,
+                    "nt_ratio": 0.0,
+                    "huijin_ratio": 0.0,
+                    "h10_yi": None,
+                    "has_match_ab": False,
+                    "has_nt_match": False,
+                    "status": "INCOMPLETE",
+                    "updated_at": r.get("fetched_at") or "",
+                }
+                grouped[key] = rec
+            rec["n_rows"] += 1
+            sh = float(r["hold_shares"]) if r.get("hold_shares") is not None else 0.0
+            rt = float(r["hold_ratio"]) / 100.0 if r.get("hold_ratio") is not None else 0.0
+            if r.get("holder_rank") == 10 and r.get("hold_shares") is not None:
+                rec["h10_yi"] = sh / 1e8
+            tier = str(r.get("entity_tier") or "")
+            if tier in ("A_HUIJIN", "B_POLICY"):
+                rec["H_ab_yi"] += sh / 1e8
+                rec["r_ab"] += rt
+                rec["nt_shares"] += sh
+                rec["nt_ratio"] += rt
+                rec["has_match_ab"] = True
+                rec["has_nt_match"] = True
+                if tier == "A_HUIJIN":
+                    rec["H_a_yi"] += sh / 1e8
+                    rec["r_a"] += rt
+                    rec["huijin_ratio"] += rt
+            elif tier == "B_CANDIDATE":
+                rec["H_cand_yi"] += sh / 1e8
+                rec["r_cand"] += rt
+            elif tier == "C_LONGTERM":
+                rec["H_c_yi"] += sh / 1e8
+                rec["r_c"] += rt
+
+        by_code: dict[str, list[dict[str, Any]]] = {}
+        for rec in grouped.values():
+            rec["r_ab"] = round(min(0.98, rec["r_ab"]), 6)
+            rec["nt_ratio"] = round(min(0.98, rec["nt_ratio"]), 4)
+            rec["r_a"] = round(min(0.98, rec["r_a"]), 6)
+            rec["huijin_ratio"] = round(min(0.98, rec["huijin_ratio"]), 4)
+            rec["status"] = "MATCHED" if rec["has_match_ab"] else ("COMPLETE_NO_MATCH" if rec["n_rows"] >= 10 else "INCOMPLETE")
+            by_code.setdefault(rec["code"], []).append(rec)
+        for lst in by_code.values():
+            lst.sort(key=lambda x: (x["report_date"], x["published_at"]))
+        return by_code
+
+    # ---------- v4.0 Holder Structure (cyrjg Second Anchor) ----------
+    def upsert_holder_structure(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        now = _now_str()
+        with self.connect(immediate=True) as conn:
+            conn.executemany(
+                """
+                INSERT INTO etf_holder_structure (
+                    code, report_date, inst_pct, indiv_pct, internal_pct, total_shares_yi,
+                    inst_includes_internal, wide_inst_shares, direct_inst_shares, reconciled_ok,
+                    published_at, source, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code, report_date) DO UPDATE SET
+                    inst_pct = excluded.inst_pct,
+                    indiv_pct = excluded.indiv_pct,
+                    internal_pct = excluded.internal_pct,
+                    total_shares_yi = excluded.total_shares_yi,
+                    inst_includes_internal = excluded.inst_includes_internal,
+                    wide_inst_shares = excluded.wide_inst_shares,
+                    direct_inst_shares = excluded.direct_inst_shares,
+                    reconciled_ok = excluded.reconciled_ok,
+                    published_at = excluded.published_at,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
+                """,
+                [
+                    (
+                        str(it["code"]),
+                        str(it["report_date"]),
+                        it.get("inst_pct"),
+                        it.get("indiv_pct"),
+                        it.get("internal_pct"),
+                        it.get("total_shares_yi"),
+                        int(it["inst_includes_internal"]) if it.get("inst_includes_internal") is not None else -1,
+                        it.get("wide_inst_shares"),
+                        it.get("direct_inst_shares"),
+                        int(it.get("reconciled_ok", 1)),
+                        str(it.get("published_at") or _statutory_published_at(str(it["report_date"]))),
+                        str(it.get("source") or "eastmoney_cyrjg"),
+                        str(it.get("fetched_at") or now),
+                    )
+                    for it in items
+                ],
+            )
+        return len(items)
+
+    def get_all_holder_structure(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM etf_holder_structure ORDER BY code ASC, report_date ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_latest_holder_structure(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*
+                FROM etf_holder_structure s
+                INNER JOIN (
+                    SELECT code, MAX(report_date) AS max_rd
+                    FROM etf_holder_structure
+                    GROUP BY code
+                ) m ON s.code = m.code AND s.report_date = m.max_rd
+                ORDER BY s.code ASC
+                """
+            ).fetchall()
+            return {r["code"]: dict(r) for r in rows}
+
+    def get_holder_structure_timeline(self) -> dict[str, list[dict[str, Any]]]:
+        rows = self.get_all_holder_structure()
+        by_code: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            item = dict(r)
+            item["wide_inst_yi"] = (float(r["wide_inst_shares"]) / 1e8) if r.get("wide_inst_shares") is not None else None
+            item["direct_inst_yi"] = (float(r["direct_inst_shares"]) / 1e8) if r.get("direct_inst_shares") is not None else None
+            by_code.setdefault(r["code"], []).append(item)
+        for lst in by_code.values():
+            lst.sort(key=lambda x: (x["report_date"], x["published_at"]))
+        return by_code
+
+    # ---------- v4.0 ETF Inventory Daily ----------
+    def get_latest_inventory_by_code(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT i.*
+                FROM etf_inventory_daily i
+                INNER JOIN (
+                    SELECT code, MAX(trade_date) AS max_td
+                    FROM etf_inventory_daily
+                    GROUP BY code
+                ) m ON i.code = m.code AND i.trade_date = m.max_td
+                """
+            ).fetchall()
+            return {r["code"]: dict(r) for r in rows}
+
+    def get_inventory_by_date(self, trade_date: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM etf_inventory_daily WHERE trade_date = ?",
+                (trade_date,),
+            ).fetchall()
+            return {r["code"]: dict(r) for r in rows}
+
+    def get_all_inventory(self, start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM etf_inventory_daily WHERE 1=1"
+        params: list[Any] = []
+        if start_date:
+            query += " AND trade_date >= ?"
+            params.append(start_date)
+        if end_date:
+            query += " AND trade_date <= ?"
+            params.append(end_date)
+        query += " ORDER BY trade_date ASC, code ASC"
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
 
     # ---------- Notifications Outbox & History ----------
     def claim_notification_channel(

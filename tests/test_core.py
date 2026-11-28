@@ -93,15 +93,13 @@ def _seed_synthetic_db(tmp_path: Path) -> Database:
             }
         )
 
-    # 2026-11-20: 跨宽基调仓日（HS300大幅赎回 -72亿，A500/ZZ1000大幅申购 +71.5亿，净额近中性）
+    # 2026-11-20: 跨宽基调仓日（汇金重仓 HS300 大幅赎回 -56亿，ZZ1000 大幅申购 +55亿，净额近中性 -1亿）
     for code, ex, gid, px, sh in etf_defs:
         prev_sh = sh + (13e8 if gid == "HS300" else (6e8 if gid == "SZ50" else 3e8))
         if gid == "HS300":
-            delta = -4.5e8  # 每只约 -18亿，4只约 -72亿
-        elif gid == "A500":
-            delta = 22.0e8  # 每只约 +22亿，2只约 +44亿
+            delta = -3.5e8  # 每只约 -14亿，4只约 -56亿
         elif gid == "ZZ1000":
-            delta = 5.5e8   # 每只约 +13.75亿，2只约 +27.5亿
+            delta = 11.0e8  # 每只约 +27.5亿，2只约 +55亿
         else:
             delta = 0.0
         rows.append(
@@ -124,7 +122,7 @@ def _seed_synthetic_db(tmp_path: Path) -> Database:
 
     # 2026-11-23: 模拟 510300 发生 1拆2（份额翻倍、价格减半，总规模不变）-> 必须防误判！
     for code, ex, gid, px, sh in etf_defs:
-        prev_sh = sh + (8.5e8 if gid == "HS300" else (6e8 if gid == "SZ50" else (25e8 if gid == "A500" else 8.5e8)))
+        prev_sh = sh + (9.5e8 if gid == "HS300" else (6e8 if gid == "SZ50" else (14e8 if gid == "ZZ1000" else 3e8)))
         if code == "510300":
             new_sh = prev_sh * 2.0
             new_px = px / 2.0
@@ -150,6 +148,27 @@ def _seed_synthetic_db(tmp_path: Path) -> Database:
         )
 
     db.upsert_etf_daily_rows(rows)
+
+    # v4.0 严格废除零匹配静态回退：为合成核心宽基写入合法 PIT 实名底牌（2025-12-31 年报，2026-03-31 公开）
+    holdings_raw = []
+    for code, _ex, gid, _px, sh in etf_defs:
+        if gid in ("HS300", "SZ50", "ZZ1000"):
+            holdings_raw.append(
+                {
+                    "code": code,
+                    "etf_name": code,
+                    "report_date": "2025-12-31",
+                    "published_at": "2026-03-31",
+                    "holder_rank": 1,
+                    "holder_name": "中央汇金资产管理有限责任公司",
+                    "holder_type": "机构",
+                    "hold_shares": sh * 0.80,
+                    "hold_ratio": 80.0,
+                    "entity_tier": "A_HUIJIN",
+                    "entity_label": "中央汇金资产/单一资管",
+                }
+            )
+    db.replace_holdings_raw_snapshots(holdings_raw)
     return db
 
 
@@ -444,11 +463,13 @@ def test_p0_4_long_offline_sync_window_and_accurate_counts(tmp_path: Path) -> No
     with (
         patch("src.sync_service.fetch_benchmark_daily", side_effect=fake_bm),
         patch("src.sync_service.fetch_all_etf_daily", side_effect=fake_etf_daily),
+        patch("src.sync_service.fetch_all_etf_nav", return_value=[]),
         patch("src.sync_service.fetch_all_tail_metrics", return_value=[]),
         patch("src.sync_service.fetch_sse_shares_for_dates", return_value=[]),
         patch("src.sync_service.fetch_szse_shares_range", return_value=[]),
         patch("src.sync_service.fetch_szse_latest_snapshot", return_value=[]),
         patch("src.sync_service.fetch_all_etf_top_holders", return_value=[]),
+        patch("src.sync_service.fetch_all_etf_holder_structure", return_value=[]),
         patch("src.sync_service.fetch_cninfo_announcements", return_value=[]),
     ):
         res = svc.run_smart_sync(trigger="boot", force=False)
@@ -577,29 +598,26 @@ def test_p0_7_and_p0_8_dashboard_strict_benchmark_and_vendor_asset(tmp_path: Pat
 
 
 def test_p1_2_adaptive_scale_smooth_ramp_no_cliff() -> None:
+    """v4.0 无内生性 t-1 A_prev 双锚标尺：权重 clip((n-20)/160, 0, 0.25) 随样本数 20->60 平滑过渡至 0.25."""
     ratios = [0.0020 + (i % 5) * 0.0005 for i in range(80)]
-    prev_str = None
     weights = {}
     thresholds_by_n = {}
-    for n in (14, 15, 24, 25, 26, 60):
+    for n in (19, 20, 24, 25, 26, 40, 60):
         sc = _compute_adaptive_thresholds(
             auto_enabled=True,
             static_cfg={},
-            pool_aum_yi=12000.0,
-            core_aum_yi=8000.0,
-            hist_pool_ratios=ratios[:n],
-            hist_core_ratios=ratios[:n],
+            aum_prev_yi=12000.0,
+            hist_nt_ratios=ratios[:n],
+            b_s_pct=0.65,
         )
         weights[n] = sc["hist_weight"]
-        thresholds_by_n[n] = sc["strong_flow_yi"]
-        prev_str = sc["strong_flow_yi"]
+        thresholds_by_n[n] = sc["T_s"]
 
-    assert prev_str is not None
-    assert weights[14] == 0.0 and weights[15] == 0.0
-    assert 0.15 < weights[24] < weights[25] < weights[26] < weights[60] == 0.50
-    # 第 24 天到第 25 天必须平滑过渡，不允许出现旧版 20% 断崖跳变
+    assert weights[19] == 0.0 and weights[20] == 0.0
+    assert 0.0 < weights[24] < weights[25] < weights[26] < weights[40] < weights[60] == 0.25
+    # 第 24 天到第 25 天必须平滑过渡，不允许出现断崖跳变
     jump_pct = abs(thresholds_by_n[25] - thresholds_by_n[24]) / thresholds_by_n[24]
-    assert jump_pct < 0.03
+    assert jump_pct < 0.02
 
 
 def test_p1_3_tail_parser_rejects_half_day_and_truncated_day() -> None:
@@ -636,7 +654,7 @@ def test_p1_3_tail_parser_rejects_half_day_and_truncated_day() -> None:
 
 def test_p1_4_and_p1_6_decoupled_rotation_tags_retention_csv_and_https_pushplus(tmp_path: Path) -> None:
     db = _seed_synthetic_db(tmp_path)
-    # 新增 2026-11-24：大额净买入（HS300 +180亿）同时伴随 A500 大额赎回（-65亿），净额 +115亿
+    # 新增 2026-11-24：大额净买入（HS300 +180亿）同时伴随汇金重仓 ZZ1000 大额赎回（-65亿），净额 +115亿
     # 必须保持 BUY 主结论，绝不能被误判为中性 ROTATION，同时保留 rotation_desc 标注调仓！
     db.upsert_benchmark_rows(
         [{"trade_date": "2026-11-24", "code": "000300", "name": "沪深300", "close": 3950, "pct_chg": -0.5}]
@@ -649,7 +667,7 @@ def test_p1_4_and_p1_6_decoupled_rotation_tags_retention_csv_and_https_pushplus(
         if r["group_id"] == "HS300":
             # 每只买 +45亿（4只合计 +180亿）
             delta_sh = (45.0 * 1e8) / px
-        elif r["group_id"] == "A500":
+        elif r["group_id"] == "ZZ1000":
             # 每只卖 -32.5亿（2只合计 -65亿）
             delta_sh = (-32.5 * 1e8) / px
         else:
@@ -776,23 +794,30 @@ def test_prelim_low_surge_not_mislabeled_as_sell_and_verified_only_alerts(tmp_pa
         mock_disp.assert_not_called()
 
 
-def test_pigeonhole_inventory_floor_only_on_downward_breach(tmp_path: Path) -> None:
-    """鸽笼库存底线：砸穿实名持仓新低时托起下限，反弹后区间内普通卖出不误触发."""
-    helper = {
-        "510300": {
-            "dates": ["2025-12-31", "2026-01-15", "2026-01-20", "2026-06-30", "2026-10-15", "2026-10-20"],
-            "shares": [880e8, 760e8, 600e8, 200e8, 420e8, 390e8],
-            "cum_abs": [0, 120e8, 280e8, 680e8, 900e8, 930e8],
-        }
-    }
-    fn = NationalTeamAnalyzer._pigeonhole_forced_sell_fraction
-    # 1. 仍在 H_0=735亿 之上（880 -> 760）：非国家队筹码可解释，不触发
-    assert fn("510300", "2025-12-31", 735e8, "2026-01-15", 760e8, -120e8, helper) == 0.0
-    # 2. 从 760 砸穿 735 至 600（净赎回 160亿份，其中 135亿份跌破 H_0）：forced_frac = 135/160 = 0.84375
-    f_breach = fn("510300", "2025-12-31", 735e8, "2026-01-20", 600e8, -160e8, helper)
-    assert abs(f_breach - (135.0 / 160.0)) < 1e-4
-    # 3. 此前已跌到过 200亿，下半年反弹到 420 后小卖到 390：eff_cap = min(735, 200) = 200 < 390，绝不误触发！
-    assert fn("510300", "2025-12-31", 735e8, "2026-10-20", 390e8, -30e8, helper) == 0.0
+def test_v4_pigeonhole_removed_and_conservation_counterexample() -> None:
+    """v4.0 P0：确认旧版单日鸽笼强制卖出已彻底移除，并在反例场景下由守恒库存递推取代."""
+    from src.analyzer import V4_LOCKED_BASE_SPEC, step_v4_dH
+
+    assert not hasattr(NationalTeamAnalyzer, "_pigeonhole_forced_sell_fraction")
+    # 数学反例：报告期实名 H_0=70，之后国家队提前卖剩 H_{t-1}=10、散户买到 S_{t-1}=75；
+    # 当日总份额从 75 砸到 65（D=-10，跌破旧版 H_0=70）。旧版鸽笼会强制把 50% 归因为国家队卖出，
+    # 而 v4.0 守恒库存核根据当前实际库存占比 p=10/75=13.3% 温和归因，且严格满足 0 <= H_t <= S_t！
+    dH = step_v4_dH(
+        D=-10.0,
+        S_prev=75.0,
+        S_now=65.0,
+        H_prev=10.0,
+        w_prior=0.70,
+        q_ctl=None,
+        n_ctl=0,
+        eff_E=0.20,
+        amt_est=0,
+        pos_prev=0.50,
+        z_ret=0.0,
+        spec=V4_LOCKED_BASE_SPEC,
+    )
+    assert -3.5 < dH < 0.0  # 远低于旧版鸽笼强制 50%+ 的失真归因
+    assert 0.0 <= 10.0 + dH <= 65.0
 
 
 def test_auto_holdings_cadence_health_monitor_and_schedule_validation(tmp_path: Path) -> None:

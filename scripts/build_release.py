@@ -26,7 +26,7 @@ USAGE_TXT = """================================================================
 1. 请先将整个压缩包完整解压到一个固定英文/中文目录（例如 D:\\GJDJK），
    切勿在压缩包预览窗口里直接双击运行！
 2. 双击「GJDJK.exe」即可打开独立桌面看板（无需安装 Python）：
-   - 首次运行会自动回填近 1 年历史行情与沪深官方份额（约 1~2 分钟）；
+   - 首次运行会自动回填近 5 年（1,250 个交易日）历史行情、官方净值与沪深官方份额（约 2 分钟）；
    - 点击右上角 × 关闭窗口即彻底退出，零后台常驻、不占内存。
 3. 推荐开启每晚 22:30 自动盘后巡检（二选一）：
    - 方式 A：双击本目录的「开启晚间自动巡检.bat」；
@@ -56,7 +56,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def build_release(version: str) -> Path:
-    ver = version.strip() or "v3.1.1"
+    ver = version.strip() or "v4.0.0"
     ico_path = ensure_ico_file()
 
     dist_dir = ROOT_DIR / "dist"
@@ -90,6 +90,8 @@ def build_release(version: str) -> Path:
         f"{ROOT_DIR / 'web'};web",
         "--collect-data",
         "akshare",
+        "--collect-all",
+        "py_mini_racer",
         "--collect-all",
         "webview",
         "--collect-data",
@@ -201,6 +203,6 @@ def build_release(version: str) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v3.1.1", help="Release tag version, e.g. v3.1.1")
+    parser.add_argument("--version", default="v4.0.0", help="Release tag version, e.g. v4.0.0")
     args = parser.parse_args()
     build_release(args.version)

@@ -41,8 +41,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 自定义通用 Webhook（POST JSON）
     "custom_webhook_enabled": False,
     "custom_webhook_url": "",
-    # 告警阈值与自动校准开关
-    "auto_calibrate_thresholds": True,  # True=按总规模与近120日分位自动动态校准，False=固定使用下方手动数值
+    # 告警阈值与双锚标尺灵敏度（v4.0 锁定默认 b_s = 0.65%，可切 0.60% / 0.65% / 0.70%）
+    "auto_calibrate_thresholds": True,  # True=按 t-1 总规模与近120日稳健MAD双锚自动校准，False=固定使用下方手动数值
+    "scale_bs_pct": 0.65,               # 双锚强信号灵敏度档位（百分比）：0.60 | 0.65(默认) | 0.70
     "alert_flow_yi": 150.0,
     "alert_score_min": 72,
     "alert_active_lamps_min": 3,
@@ -50,7 +51,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_start_enabled": True,
     "auto_schedule_time": "22:30",
     "holdings_last_check_at": "",
-    "backfill_days": 250,
+    "backfill_days": 1250,
     "server_port": 18688,
 }
 

@@ -29,6 +29,7 @@ def show_large_alert_dialog(
     trade_date: str = "",
     total_net_flow_yi: float | None = None,
     nt_est_low_yi: float | None = None,
+    nt_est_mid_yi: float | None = None,
     nt_est_high_yi: float | None = None,
     confidence: float | None = None,
     group_blocks: list[dict[str, Any]] | None = None,
@@ -45,6 +46,7 @@ def show_large_alert_dialog(
         "trade_date": trade_date,
         "total_net_flow_yi": total_net_flow_yi,
         "nt_est_low_yi": nt_est_low_yi,
+        "nt_est_mid_yi": nt_est_mid_yi,
         "nt_est_high_yi": nt_est_high_yi,
         "confidence": confidence,
         "group_blocks": group_blocks or [],
@@ -85,6 +87,8 @@ def _theme_for_verdict(code: str) -> tuple[str, str, str]:
         return "#16A34A", "#F0FDF4", "#BBF7D0"
     if code in ("ROTATION", "ANNOUNCEMENT", "PRELIM_WATCH"):
         return "#2563EB", "#EFF6FF", "#BFDBFE"
+    if code in ("UNCERTAIN", "SHARES_PARTIAL"):
+        return "#D97706", "#FFFBEB", "#FDE68A"
     return "#334155", "#F1F5F9", "#CBD5E1"
 
 
@@ -94,9 +98,18 @@ def _fmt_signed(v: float | None) -> str:
     return f"{'+' if v > 0 else ''}{v:.1f} 亿"
 
 
-def _fmt_nt_range(low: float | None, high: float | None, total_net: float | None = None) -> str:
+def _fmt_nt_range(
+    low: float | None,
+    high: float | None,
+    total_net: float | None = None,
+    mid: float | None = None,
+) -> str:
     if low is None or high is None:
         return "待份额披露"
+    if mid is not None:
+        if low < -0.05 and high > 0.05:
+            return f"分歧 {mid:+.1f}亿 [{low:+.1f}~{high:+.1f}]"
+        return f"{mid:+.1f}亿 [情景 {low:+.1f}~{high:+.1f}]"
     if low < -0.05 and high > 0.05:
         return f"分歧 {low:+.1f} ~ {high:+.1f} 亿"
     if high <= 0.05 and low < -0.05:
@@ -129,8 +142,9 @@ def _render_alert_html(p: dict[str, Any]) -> str:
 
     net_val = p.get("total_net_flow_yi")
     nt_low = p.get("nt_est_low_yi")
+    nt_mid = p.get("nt_est_mid_yi")
     nt_high = p.get("nt_est_high_yi")
-    nt_str = _fmt_nt_range(nt_low, nt_high, net_val)
+    nt_str = _fmt_nt_range(nt_low, nt_high, net_val, mid=nt_mid)
     net_str = _fmt_signed(net_val)
     net_color = "#DC2626" if (net_val or 0) > 0.05 else ("#16A34A" if (net_val or 0) < -0.05 else "#0F172A")
     nt_dir = _nt_direction(nt_low, nt_high)
@@ -152,16 +166,24 @@ def _render_alert_html(p: dict[str, Any]) -> str:
         """
 
     blocks = p.get("group_blocks") or []
-    active_blocks = [b for b in blocks if b.get("net_flow_yi") is not None and abs(b["net_flow_yi"]) >= 3.0]
-    active_blocks.sort(key=lambda x: abs(x.get("net_flow_yi") or 0), reverse=True)
+    active_blocks = [
+        b for b in blocks
+        if (b.get("nt_est_mid_yi") is not None and abs(b["nt_est_mid_yi"]) >= 2.0)
+        or (b.get("net_flow_yi") is not None and abs(b["net_flow_yi"]) >= 3.0)
+    ]
+    active_blocks.sort(
+        key=lambda x: abs(x["nt_est_mid_yi"]) if x.get("nt_est_mid_yi") is not None else abs(x.get("net_flow_yi") or 0),
+        reverse=True,
+    )
     blocks_html = ""
     if active_blocks:
         chips = []
         for b in active_blocks[:6]:
-            nf = b["net_flow_yi"]
+            nf = b.get("net_flow_yi")
+            b_mid = b.get("nt_est_mid_yi")
             b_dir = _nt_direction(b.get("nt_est_low_yi"), b.get("nt_est_high_yi"))
             c_cls = b_dir if b_dir in ("buy", "sell") else ""
-            b_nt = _fmt_nt_range(b.get("nt_est_low_yi"), b.get("nt_est_high_yi"), nf)
+            b_nt = _fmt_nt_range(b.get("nt_est_low_yi"), b.get("nt_est_high_yi"), nf, mid=b_mid)
             chips.append(
                 f'<div class="bchip {c_cls}">'
                 f'<div class="bchip-name">{html.escape(b.get("group_name", ""))}</div>'
