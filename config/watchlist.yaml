@@ -1,4 +1,4 @@
-# 国家队动向监控 (GJDJK) 核心配置 v4.0
+# 国家队动向监控 (GJDJK) 核心配置 v4.1
 # 覆盖 8 大主宽基基准指数 + 上证180精确基准(000010)、沪深双所 31 只核心宽基与国新央企 ETF、分级清洁国家队实体白名单
 
 benchmarks:
@@ -363,6 +363,139 @@ etfs:
     huijin_core: false
     base_nt_weight: 0.60
 
+# v4.1 精选同精确指数对照池（复用交易所全市场份额回包零额外请求 + pingzhongdata 官方 NAV）
+# 仅作同指数对照残差与风格基线，绝不计入主估算 31 只宽基全池与国家队金额；
+# insurer_risk: true 标明商业险资大户集中标的，在纯净同指数对照充足时动态剔除/降权
+control_etfs:
+  # HS300 (000300)
+  - code: "515390"
+    name: "华安沪深300ETF"
+    exchange: "SH"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "华安"
+    insurer_risk: false
+  - code: "515310"
+    name: "汇添富沪深300ETF"
+    exchange: "SH"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "汇添富"
+    insurer_risk: false
+  - code: "159330"
+    name: "东财沪深300ETF"
+    exchange: "SZ"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "东财"
+    insurer_risk: false
+  - code: "510390"
+    name: "平安沪深300ETF"
+    exchange: "SH"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "平安"
+    insurer_risk: false
+  - code: "159300"
+    name: "富国沪深300ETF"
+    exchange: "SZ"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "富国"
+    insurer_risk: true
+  - code: "561930"
+    name: "招商沪深300ETF"
+    exchange: "SH"
+    group: "HS300"
+    exact_index: "000300"
+    issuer: "招商"
+    insurer_risk: true
+
+  # KC50 (000688)
+  - code: "588090"
+    name: "华泰柏瑞科创50ETF"
+    exchange: "SH"
+    group: "KC50"
+    exact_index: "000688"
+    issuer: "华泰柏瑞"
+    insurer_risk: false
+  - code: "588060"
+    name: "广发科创50ETF"
+    exchange: "SH"
+    group: "KC50"
+    exact_index: "000688"
+    issuer: "广发"
+    insurer_risk: true
+  - code: "588180"
+    name: "国联安科创50ETF"
+    exchange: "SH"
+    group: "KC50"
+    exact_index: "000688"
+    issuer: "国联安"
+    insurer_risk: true
+
+  # ZZ500 (000905)
+  - code: "510580"
+    name: "易方达中证500ETF"
+    exchange: "SH"
+    group: "ZZ500"
+    exact_index: "000905"
+    issuer: "易方达"
+    insurer_risk: false
+  - code: "159982"
+    name: "鹏华中证500ETF"
+    exchange: "SZ"
+    group: "ZZ500"
+    exact_index: "000905"
+    issuer: "鹏华"
+    insurer_risk: false
+  - code: "159337"
+    name: "东财中证500ETF"
+    exchange: "SZ"
+    group: "ZZ500"
+    exact_index: "000905"
+    issuer: "东财"
+    insurer_risk: false
+  - code: "159500"
+    name: "富国中证500ETF"
+    exchange: "SZ"
+    group: "ZZ500"
+    exact_index: "000905"
+    issuer: "富国"
+    insurer_risk: false
+
+  # ZZ1000 (000852)
+  - code: "560110"
+    name: "汇添富中证1000ETF"
+    exchange: "SH"
+    group: "ZZ1000"
+    exact_index: "000852"
+    issuer: "汇添富"
+    insurer_risk: false
+
+  # SZ50 (000016) & CYB (399006) & A500 (000510)
+  - code: "510710"
+    name: "博时上证50ETF"
+    exchange: "SH"
+    group: "SZ50"
+    exact_index: "000016"
+    issuer: "博时"
+    insurer_risk: false
+  - code: "159948"
+    name: "南方创业板ETF"
+    exchange: "SZ"
+    group: "CYB"
+    exact_index: "399006"
+    issuer: "南方"
+    insurer_risk: false
+  - code: "159351"
+    name: "嘉实中证A500ETF"
+    exchange: "SZ"
+    group: "A500"
+    exact_index: "000510"
+    issuer: "嘉实"
+    insurer_risk: true
+
 # v4.0 分级清洁实体白名单：
 # - A_HUIJIN + B_POLICY 计入主估算国家队实名锚点
 # - B_CANDIDATE（北京诚旸投资）与 C_LONGTERM（社保/养老）仅独立展示归档，不计入主估算 A+B
@@ -435,7 +568,7 @@ national_team_entities:
     weight_boost: 0.80
   - pattern: "北京诚旸投资"
     tier: "B_CANDIDATE"
-    label: "北京诚旸投资(观察)"
+    label: "北京诚旸投资（诚通旗下平台·私募产品资金权属待核）"
     category: "观察候选"
     weight_boost: 0.0
   - pattern: "全国社保基金"
@@ -480,5 +613,3 @@ thresholds:
   tail_ratio_high: 1.80
   # 开机大号弹窗与 Webhook 告警触发阈值（不乱响、一响即大事）
   alert_flow_yi: 150.0
-  alert_score_min: 72
-  alert_active_lamps_min: 3

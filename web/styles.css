@@ -769,6 +769,8 @@ body {
 /* 表格 */
 .table-card { margin-bottom: 18px; }
 .table-wrap { overflow-x: auto; }
+.table-wrap-scroll { max-height: 360px; overflow-y: auto; }
+.table-wrap-scroll .data-table thead th { position: sticky; top: 0; z-index: 1; }
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -1370,3 +1372,90 @@ body {
   color: var(--text-muted);
   display: block;
 }
+
+/* v4.1 五级证据徽章、Layer 2 提示条与池外雷达卡片 */
+.evidence-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+.evidence-pill.official { background: #FEF2F2; color: #B91C1C; border-color: #FCA5A5; }
+.evidence-pill.high { background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE; }
+.evidence-pill.candidate { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
+.evidence-pill.aged { background: #FFFBEB; color: #B45309; border-color: #FDE68A; }
+.evidence-pill.conflict { background: #FEF2F2; color: #991B1B; border: 1px dashed #EF4444; }
+
+.direction-meta-strip {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 10px;
+  margin-bottom: 8px;
+}
+
+.official-callout,
+.new-channel-callout,
+.conflict-callout {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+  line-height: 1.45;
+}
+.official-callout { background: #FEF2F2; border: 1px solid #FECACA; color: #991B1B; }
+.new-channel-callout { background: #F5F3FF; border: 1px solid #DDD6FE; color: #5B21B6; }
+.conflict-callout { background: #FFFBEB; border: 1px dashed #F59E0B; color: #92400E; }
+
+.callout-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.callout-tag.official { background: #DC2626; color: #FFFFFF; }
+.callout-tag.candidate { background: #7C3AED; color: #FFFFFF; }
+.callout-tag.conflict { background: #D97706; color: #FFFFFF; }
+
+.radar-card {
+  margin-bottom: 16px;
+  border-left: 3px solid #7C3AED;
+}
+.radar-note {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: #F5F3FF;
+  color: #6D28D9;
+}
+.radar-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.radar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.radar-chip.buy { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
+.radar-chip.sell { background: #F0FDF4; border-color: #BBF7D0; color: #166534; }

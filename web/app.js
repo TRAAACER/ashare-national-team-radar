@@ -1,4 +1,4 @@
-/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.0 */
+/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.1 */
 
 const state = {
   currentView: "overview",
@@ -81,9 +81,13 @@ function fmtPct(val) {
   return `${sign}${Number(val).toFixed(2)}%`;
 }
 
-function ntIntervalDirection(low, high) {
+function ntIntervalDirection(low, high, verdictCode = null) {
   if (low === null || high === null || low === undefined || high === undefined) return "flat";
-  if (low < -0.05 && high > 0.05) return "mixed";
+  if (verdictCode === "UNCERTAIN") return "mixed";
+  // 绝不把平静小额跨零日标为分歧（仅当单侧跨零幅度显著 >= 12亿 或后端明确判 UNCERTAIN 时才标 mixed）
+  if (low < -0.05 && high > 0.05) {
+    return Math.max(Math.abs(low), Math.abs(high)) >= 12.0 ? "mixed" : "flat";
+  }
   if (low >= -0.05 && high > 0.05) return "buy";
   if (high <= 0.05 && low < -0.05) return "sell";
   return "flat";
@@ -95,19 +99,22 @@ function ntDirColorClass(dir) {
   return "text-muted";
 }
 
-function fmtNtRange(low, high) {
+function fmtNtRange(low, high, verdictCode = null) {
   if (low === null || high === null || low === undefined || high === undefined) {
     return "份额待披露";
   }
-  const dir = ntIntervalDirection(low, high);
+  const dir = ntIntervalDirection(low, high, verdictCode);
   if (dir === "mixed") {
-    return `方向分歧 ${low.toFixed(1)} ~ +${high.toFixed(1)}亿`;
+    return `情景分歧 ${low.toFixed(1)} ~ +${high.toFixed(1)}亿`;
   }
   if (dir === "sell") {
     return `净卖 ${Math.abs(Math.min(0, high)).toFixed(1)} ~ ${Math.abs(low).toFixed(1)}亿`;
   }
   if (dir === "buy") {
     return `净买 ${Math.max(0, low).toFixed(1)} ~ ${high.toFixed(1)}亿`;
+  }
+  if (low < -0.05 && high > 0.05) {
+    return `窄幅 ${low.toFixed(1)} ~ +${high.toFixed(1)}亿`;
   }
   return "基本未动 (0.0亿)";
 }
@@ -296,14 +303,15 @@ async function loadDashboard() {
 
     // 动态同步配置中的标的池数量（消灭硬编码漂移）
     if (data.etf_total_count && data.core_pool_count) {
-      $("overview-subtitle").textContent = `沪深双所 ${data.etf_total_count} 只宽基 ETF 份额净申赎 + ${data.core_pool_count} 只汇金核心池五维共振识别`;
+      const asOfNote = data.as_of_date && state.selectedDate ? ` · 统计截止 ${data.as_of_date}` : "";
+      $("overview-subtitle").textContent = `沪深双所 ${data.etf_total_count} 只宽基 ETF 份额净申赎 + ${data.core_pool_count} 只汇金核心池双层共振识别${asOfNote}`;
       $("etf-table-desc").textContent = `覆盖沪深双所 ${data.etf_total_count} 只主力宽基与国新央企 ETF（官方 NAV 估值与真实交易所成交额，*表示降级估算额）`;
     }
 
     renderDateSelector(data.available_dates || [], data.latest?.trade_date);
     renderHero(data.latest);
     renderGroupBlocks(data.latest?.group_flows || []);
-    renderWindowStats(data.window_stats);
+    renderWindowStats(data.window_stats, data.as_of_date);
     renderLamps(data.latest?.lamps || []);
     // 图表独立容错，避免图表组件异常阻断下方 ETF 明细表渲染
     try {
@@ -316,6 +324,7 @@ async function loadDashboard() {
     } catch (ce) {
       console.error("Groups chart render error:", ce);
     }
+    renderOutOfPoolRadar(data.out_of_pool_radar || null);
     renderGroupPills(data.groups_meta || []);
     renderEtfTable(data.etf_details || [], data.groups_meta || []);
   } catch (e) {
@@ -394,14 +403,52 @@ function renderHero(latest) {
   if (!latest) {
     $("hero-verdict-pill").textContent = "首次数据回填中";
     $("hero-verdict-pill").className = "verdict-pill prelim";
+    if ($("hero-evidence-pill")) $("hero-evidence-pill").classList.add("hidden");
+    if ($("hero-direction-strip")) $("hero-direction-strip").classList.add("hidden");
     $("hero-summary").textContent = "系统正在自动拉取近 5 年（1,250 个交易日）核心宽基 ETF 行情、官方净值与交易所份额，请留意顶部进度条，完成后将自动呈现全景视图。";
     renderTailBadge(null);
     return;
   }
   const vCls = verdictStyleClass(latest.verdict_code);
   const pill = $("hero-verdict-pill");
-  pill.textContent = latest.verdict_label || "平静观望";
+  pill.textContent = latest.verdict_label || "未见显著可识别信号";
   pill.className = `verdict-pill ${vCls}`;
+
+  // ② 国家队五级证据等级徽章（已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突）
+  const dl = latest.meta?.direction_layer || null;
+  const evBadge = dl?.evidence_badge || latest.meta?.evidence_badge || null;
+  const evEl = $("hero-evidence-pill");
+  if (evEl) {
+    if (evBadge && evBadge.label) {
+      evEl.classList.remove("hidden");
+      evEl.textContent = evBadge.label;
+      evEl.className = `evidence-pill ${evBadge.tone || "high"}`;
+      evEl.title = evBadge.desc || "国家队证据等级徽章";
+    } else {
+      evEl.classList.add("hidden");
+    }
+  }
+
+  // Layer 2 方向定性与辅助证据条（未截断对照残差 R_ff + 12核同步脉冲 + 5/20日持续性）
+  const dirStrip = $("hero-direction-strip");
+  if (dirStrip) {
+    if (dl && latest.data_stage === "VERIFIED") {
+      const parts = [`Layer 2 定性：${dl.direction_label || latest.verdict_label || "--"}`];
+      if (dl.r_ff && dl.r_ff.available && dl.r_ff.r_ff_pct !== null && dl.r_ff.r_ff_pct !== undefined) {
+        parts.push(`未截断对照 R_ff ${dl.r_ff.r_ff_pct >= 0 ? "+" : ""}${Number(dl.r_ff.r_ff_pct).toFixed(2)}%`);
+      }
+      if (dl.core_sync) {
+        parts.push(`12核同步 买${dl.core_sync.buy_count}/卖${dl.core_sync.sell_count}`);
+      }
+      if (dl.multiscale) {
+        parts.push(`5日 ${fmtSignedYi(dl.multiscale.cum5_yi, 1)} · 20日 ${fmtSignedYi(dl.multiscale.cum20_yi, 1)}`);
+      }
+      dirStrip.textContent = parts.join(" ｜ ");
+      dirStrip.classList.remove("hidden");
+    } else {
+      dirStrip.classList.add("hidden");
+    }
+  }
 
   const sb = stageBadge(latest.data_stage, latest.meta);
   const stEl = $("hero-stage-pill");
@@ -410,6 +457,51 @@ function renderHero(latest) {
 
   $("hero-date-tag").textContent = `${latest.trade_date} ${getWeekday(latest.trade_date)}`;
   $("hero-summary").textContent = latest.auto_summary || "";
+
+  // 官方已执行 ETF 事件短窗提示
+  const offBox = $("hero-official-callout");
+  const offEvents = dl?.official_events_active || latest.meta?.official_events_active || [];
+  if (offBox) {
+    if (offEvents.length) {
+      offBox.classList.remove("hidden");
+      $("hero-official-text").textContent = offEvents
+        .slice(0, 2)
+        .map((e) => `[${e.publish_date}] ${e.entity || "官方"}：${e.title}`)
+        .join("；");
+    } else {
+      offBox.classList.add("hidden");
+    }
+  }
+
+  // <5% 低基数新通道候选（并列提示，不改 Conservative Layer 1 主估算）
+  const ncBox = $("hero-new-channel-callout");
+  const ncList = dl?.new_channel_candidates || latest.meta?.new_channel_candidates || [];
+  if (ncBox) {
+    if (ncList.length) {
+      ncBox.classList.remove("hidden");
+      $("hero-new-channel-text").textContent = ncList
+        .slice(0, 2)
+        .map(
+          (c) =>
+            `${c.group_id}(${c.exact_index}) ${c.issuer_count}家发行人同步净申购 +${Number(c.raw_flow_yi).toFixed(1)}亿 → 候选并列估算 +${Number(c.est_new_channel_yi).toFixed(1)}亿（${c.trigger_reason}）`
+        )
+        .join("；");
+    } else {
+      ncBox.classList.add("hidden");
+    }
+  }
+
+  // 证据冲突提示（R_ff 反号 / E < 15% 散户混战否决 / 大额跨零）
+  const cfBox = $("hero-conflict-callout");
+  const cfReasons = dl?.conflict_reasons || [];
+  if (cfBox) {
+    if (cfReasons.length) {
+      cfBox.classList.remove("hidden");
+      $("hero-conflict-text").textContent = cfReasons.join("；");
+    } else {
+      cfBox.classList.add("hidden");
+    }
+  }
 
   const rotBox = $("hero-rotation-callout");
   if (latest.rotation_desc) {
@@ -457,28 +549,40 @@ function renderHero(latest) {
   const poolEl = $("metric-pool-flow");
   poolEl.textContent = latest.total_net_flow_yi !== null ? fmtSignedYi(latest.total_net_flow_yi, 2) : "待份额披露";
   poolEl.className = `metric-value ${flowColorClass(latest.total_net_flow_yi)}`;
+  const compPct = latest.meta?.completeness_pct;
+  const qualTxt = compPct !== null && compPct !== undefined ? ` · 覆盖 ${compPct}%` : "";
   $("metric-pool-split").textContent =
     latest.gross_inflow_yi !== null
-      ? `宽基流入 +${latest.gross_inflow_yi.toFixed(1)}亿 ｜ 流出 -${latest.gross_outflow_yi.toFixed(1)}亿`
+      ? `宽基流入 +${latest.gross_inflow_yi.toFixed(1)}亿 ｜ 流出 -${latest.gross_outflow_yi.toFixed(1)}亿${qualTxt}`
       : "交易所每日盘后更新份额后自动计算";
 
   const ntEl = $("metric-nt-range");
-  const ntDir =
-    latest.verdict_code === "UNCERTAIN"
-      ? "mixed"
-      : ntIntervalDirection(latest.nt_est_low_yi, latest.nt_est_high_yi);
+  const ntDir = ntIntervalDirection(latest.nt_est_low_yi, latest.nt_est_high_yi, latest.verdict_code);
   if (latest.nt_est_mid_yi !== null && latest.nt_est_mid_yi !== undefined) {
     ntEl.textContent =
-      ntDir === "mixed"
-        ? `分歧 ${fmtSignedYi(latest.nt_est_mid_yi, 1)}`
+      latest.verdict_code === "UNCERTAIN"
+        ? `情景分歧 ${fmtSignedYi(latest.nt_est_mid_yi, 1)}`
         : fmtSignedYi(latest.nt_est_mid_yi, 1);
   } else {
-    ntEl.textContent = fmtNtRange(latest.nt_est_low_yi, latest.nt_est_high_yi);
+    ntEl.textContent = fmtNtRange(latest.nt_est_low_yi, latest.nt_est_high_yi, latest.verdict_code);
   }
-  ntEl.className = `metric-value ${ntDirColorClass(ntDir)}`;
-  const anchorRd = latest.meta?.anchor_report_date;
-  const anchorAge = latest.meta?.anchor_age_days;
-  const anchorNote = anchorRd ? `｜锚点 ${anchorRd}${anchorAge !== null && anchorAge !== undefined ? `(${anchorAge}天)` : ""}` : "";
+  const midColorCls =
+    latest.verdict_code === "UNCERTAIN"
+      ? "text-muted"
+      : ntDir !== "flat"
+      ? ntDirColorClass(ntDir)
+      : flowColorClass(latest.nt_est_mid_yi);
+  ntEl.className = `metric-value ${midColorCls}`;
+
+  // 双时钟显式展示：实名锚时钟 + 结构锚时钟
+  const namedRd = latest.meta?.named_anchor_report_date || latest.meta?.anchor_report_date;
+  const namedAge = latest.meta?.named_anchor_age_days ?? latest.meta?.anchor_age_days;
+  const structRd = latest.meta?.struct_anchor_report_date;
+  const structAge = latest.meta?.struct_anchor_age_days;
+  const clockParts = [];
+  if (namedRd) clockParts.push(`实名锚 ${namedRd}${namedAge !== null && namedAge !== undefined ? `(${namedAge}天)` : ""}`);
+  if (structRd) clockParts.push(`结构锚 ${structRd}${structAge !== null && structAge !== undefined ? `(${structAge}天)` : ""}`);
+  const anchorNote = clockParts.length ? `｜${clockParts.join(" · ")}` : "";
   const scenTxt =
     latest.nt_est_low_yi !== null && latest.nt_est_high_yi !== null
       ? `9情景 ${latest.nt_est_low_yi >= 0 ? "+" : ""}${Number(latest.nt_est_low_yi).toFixed(1)} ~ ${latest.nt_est_high_yi >= 0 ? "+" : ""}${Number(latest.nt_est_high_yi).toFixed(1)}亿`
@@ -492,6 +596,31 @@ function renderHero(latest) {
   ring.style.strokeDasharray = String(circumference);
   ring.style.strokeDashoffset = String(circumference * (1 - score / 100));
   ring.style.stroke = vCls === "buy" ? "#DC2626" : vCls === "sell" ? "#16A34A" : vCls === "rotation" ? "#2563EB" : vCls === "prelim" ? "#D97706" : "#64748B";
+}
+
+function renderOutOfPoolRadar(radarData) {
+  const card = $("out-of-pool-radar-card");
+  const list = $("out-of-pool-radar-list");
+  if (!card || !list) return;
+  const items = radarData?.items || [];
+  if (!items.length) {
+    card.classList.add("hidden");
+    list.innerHTML = "";
+    return;
+  }
+  card.classList.remove("hidden");
+  if ($("out-of-pool-radar-desc") && radarData.trade_date) {
+    $("out-of-pool-radar-desc").textContent = `截至 ${radarData.trade_date} 沪深全市场池外宽基 ETF 份额大幅异动（零额外请求旁路观察，绝不计入国家队估算金额）`;
+  }
+  list.innerHTML = items
+    .map((m) => {
+      const dSh = m.delta_shares_yi;
+      const cls = dSh > 0 ? "buy" : dSh < 0 ? "sell" : "";
+      const relTxt = m.rel_pct !== null && m.rel_pct !== undefined ? ` (${m.rel_pct > 0 ? "+" : ""}${Number(m.rel_pct).toFixed(1)}%)` : "";
+      const dTxt = dSh !== null && dSh !== undefined ? `${dSh > 0 ? "+" : ""}${Number(dSh).toFixed(2)}亿份` : "--";
+      return `<span class="radar-chip ${cls}" title="总份额 ${m.total_shares_yi ?? "--"}亿份 · ${escapeHtml(m.exchange || "")}">${escapeHtml(m.code)} ${escapeHtml(m.name || "")} <strong>${escapeHtml(dTxt)}</strong>${escapeHtml(relTxt)}</span>`;
+    })
+    .join("");
 }
 
 function renderTailBadge(tailBadge) {
@@ -509,7 +638,7 @@ function renderTailBadge(tailBadge) {
   el.title = tailBadge.detail || "12只汇金核心池独立尾盘30分脉冲扩展角标（0%权重，不改主分）";
 }
 
-function renderWindowStats(ws) {
+function renderWindowStats(ws, asOfDate = null) {
   if (!ws) return;
   const map = [
     ["d5", "ws-5"],
@@ -518,13 +647,14 @@ function renderWindowStats(ws) {
     ["d250", "ws-250"],
     ["d1250", "ws-1250"],
   ];
+  const cutoffNote = asOfDate && state.selectedDate ? ` · 截${asOfDate.slice(5)}` : "";
   for (const [k, prefix] of map) {
     const item = ws[k];
     const valEl = $(`${prefix}-net`);
     if (!item || !valEl) continue;
     valEl.textContent = fmtSignedYi(item.nt_mid_yi, 1);
     valEl.className = `stat-val ${flowColorClass(item.nt_mid_yi)}`;
-    $(`${prefix}-sub`).textContent = `全池 ${fmtSignedYi(item.net_flow_yi, 1)} · 买${item.buy_days}/卖${item.sell_days}/调${item.rotation_days}天`;
+    $(`${prefix}-sub`).textContent = `全池 ${fmtSignedYi(item.net_flow_yi, 1)} · 买${item.buy_days}/卖${item.sell_days}/调${item.rotation_days}天${cutoffNote}`;
   }
 }
 
@@ -1146,20 +1276,37 @@ async function saveDrawerNote() {
 async function loadHoldingsAndAnnouncements() {
   try {
     const [hData, aData] = await Promise.all([apiGet("/api/holdings"), apiGet("/api/announcements")]);
-    $("h-report-date").textContent = hData.latest_report_date || "待同步";
-    const ageTxt = hData.anchor_age_days !== null && hData.anchor_age_days !== undefined ? `锚点已距今 ${hData.anchor_age_days} 天` : "";
+    // 双时钟独立呈现：实名锚时钟 vs 结构锚时钟
+    $("h-report-date").textContent = hData.named_anchor_report_date || hData.latest_report_date || "待同步";
+    const namedAge = hData.named_anchor_age_days ?? hData.anchor_age_days;
+    const namedAgeTxt = namedAge !== null && namedAge !== undefined ? `实名锚龄 ${namedAge} 天` : "";
     const fetchTxt = hData.last_fetched_at ? `最近刷新 ${hData.last_fetched_at.slice(0, 16)}` : "";
     const perTxt = hData.period_count ? `已存 ${hData.period_count} 期历史` : "";
-    $("h-report-meta").textContent = [ageTxt, perTxt, fetchTxt].filter(Boolean).join(" · ") || "来源：东财基金前十大持有人数据";
+    $("h-report-meta").textContent = [namedAgeTxt, perTxt, fetchTxt].filter(Boolean).join(" · ") || "来源：东财基金前十大持有人数据";
 
     if ($("h-struct-date")) {
-      $("h-struct-date").textContent = hData.latest_struct_report_date || "待同步";
+      $("h-struct-date").textContent = hData.struct_anchor_report_date || hData.latest_struct_report_date || "待同步";
     }
     if ($("h-struct-meta")) {
       const scnt = hData.struct_covered_etfs || 0;
-      $("h-struct-meta").textContent = scnt
-        ? `已覆盖 ${scnt} 只宽基 · 2026H1+ 机构/联接结构上界`
+      const structAge = hData.struct_anchor_age_days;
+      const structAgeTxt = structAge !== null && structAge !== undefined ? `结构锚龄 ${structAge} 天` : "";
+      const sParts = [];
+      if (structAgeTxt) sParts.push(structAgeTxt);
+      if (scnt) sParts.push(`已覆盖 ${scnt} 只宽基`);
+      $("h-struct-meta").textContent = sParts.length
+        ? `${sParts.join(" · ")} · 机构/联接结构上界`
         : "2026H1+ 后实名官方第二锚点";
+    }
+
+    // 季频总申赎与抵消率 K/C 摘要
+    if ($("holdings-gross-summary") && hData.gross_flows_summary && hData.gross_flows_summary.covered_etfs > 0) {
+      const gf = hData.gross_flows_summary;
+      const kcTxt = gf.aggregate_offset_kc !== null && gf.aggregate_offset_kc !== undefined
+        ? `${(gf.aggregate_offset_kc * 100).toFixed(1)}%`
+        : "--";
+      $("holdings-gross-summary").textContent =
+        `最新季频总申赎(${gf.latest_period || "--"}，覆盖 ${gf.covered_etfs} 只)：总申购 ${gf.total_purchase_yi}亿份 / 总赎回 ${gf.total_redemption_yi}亿份 · 聚合抵消率 K/C = ${kcTxt}（K/C 越高表示期内双向对冲换手越大）`;
     }
 
     $("h-total-val").textContent = hData.total_nt_value_yi ? `${hData.total_nt_value_yi.toLocaleString()} 亿` : "--";
@@ -1198,11 +1345,79 @@ async function loadHoldingsAndAnnouncements() {
     } catch (ce) {
       console.error("Entities chart render error:", ce);
     }
+    renderFeederQuarterly(hData.feeder_quarterly || [], hData.dual_anchor_etfs || []);
     renderHoldingsTable(hData.dual_anchor_etfs || hData.by_etf || []);
     renderAnnouncements(aData.items || []);
   } catch (e) {
     showToast("加载底牌与公告失败：" + e.message);
   }
+}
+
+function renderFeederQuarterly(items, dualEtfs) {
+  const card = $("feeder-quarterly-card");
+  const tbody = $("feeder-quarterly-body");
+  if (!card || !tbody) return;
+  if (!items || !items.length) {
+    card.classList.add("hidden");
+    tbody.innerHTML = "";
+    return;
+  }
+  card.classList.remove("hidden");
+  const nameMap = Object.fromEntries((dualEtfs || []).map((e) => [e.code, e.etf_name || ""]));
+  const distinctCodes = new Set(items.map((x) => x.code));
+  const latestPd = items.map((x) => x.event_date || "").sort().reverse()[0] || "--";
+  if ($("feeder-quarterly-desc")) {
+    $("feeder-quarterly-desc").textContent =
+      `已归档 ${items.length} 条季频联接持仓记录，覆盖 ${distinctCodes.size} 只宽基 ETF（最新报告期 ${latestPd}；含目标 ETF 季报守恒精确份额与联接季报去重基金投资额，绝不作汇金正触发）`;
+  }
+  const sorted = [...items].sort((a, b) => {
+    const dCmp = String(b.event_date || "").localeCompare(String(a.event_date || ""));
+    if (dCmp !== 0) return dCmp;
+    const pa = a.payload || {};
+    const pb = b.payload || {};
+    const va = Number(pa.closing_shares_yi ?? pa.fund_investment_yi ?? 0);
+    const vb = Number(pb.closing_shares_yi ?? pb.fund_investment_yi ?? 0);
+    if (vb !== va) return vb - va;
+    return String(a.code || "").localeCompare(String(b.code || ""));
+  });
+  tbody.innerHTML = sorted
+    .map((ev) => {
+      const p = ev.payload || {};
+      const isExact = ev.source === "target_etf_quarterly";
+      const srcBadge = isExact
+        ? `<span class="group-chip" style="background:#EFF6FF;color:#1D4ED8;">目标ETF季报·守恒</span>`
+        : `<span class="group-chip" style="background:#F5F3FF;color:#6D28D9;">联接季报·去重</span>`;
+      const clsList = Array.isArray(p.dedup_share_classes) && p.dedup_share_classes.length
+        ? ` (${p.dedup_share_classes.join("/")})`
+        : "";
+      const holderLbl = `${p.investor_type || "联接基金"}${clsList}`;
+      const holdTxt =
+        p.closing_shares_yi !== null && p.closing_shares_yi !== undefined
+          ? `<strong>${Number(p.closing_shares_yi).toFixed(2)} 亿份</strong>`
+          : p.fund_investment_yi !== null && p.fund_investment_yi !== undefined
+          ? `<strong>${Number(p.fund_investment_yi).toFixed(2)} 亿元</strong>`
+          : "--";
+      const ratioTxt =
+        p.closing_ratio_pct !== null && p.closing_ratio_pct !== undefined
+          ? `${Number(p.closing_ratio_pct).toFixed(2)}%`
+          : "--";
+      const flowTxt =
+        isExact && (p.purchase_shares_yi !== undefined || p.redemption_shares_yi !== undefined)
+          ? `申 ${p.purchase_shares_yi !== null && p.purchase_shares_yi !== undefined ? Number(p.purchase_shares_yi).toFixed(2) : "--"} / 赎 ${p.redemption_shares_yi !== null && p.redemption_shares_yi !== undefined ? Number(p.redemption_shares_yi).toFixed(2) : "--"}`
+          : "--";
+      return `
+        <tr>
+          <td class="code-cell">${escapeHtml(ev.code)}<span class="code-sub">${escapeHtml(nameMap[ev.code] || "")}</span></td>
+          <td>${escapeHtml(ev.event_date || "--")}</td>
+          <td>${srcBadge}</td>
+          <td style="white-space:normal;">${escapeHtml(holderLbl)}</td>
+          <td class="num">${holdTxt}</td>
+          <td class="num">${ratioTxt}</td>
+          <td class="num">${escapeHtml(flowTxt)}</td>
+        </tr>
+      `;
+    })
+    .join("");
 }
 
 function renderEntitiesChart(entities) {
@@ -1250,7 +1465,7 @@ function renderEntitiesChart(entities) {
 function renderHoldingsTable(dualEtfs) {
   const tbody = $("holdings-table-body");
   if (!dualEtfs.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">尚未同步定期报告底牌，请点击右上角刷新</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">尚未同步定期报告底牌，请点击右上角刷新</td></tr>`;
     return;
   }
   tbody.innerHTML = dualEtfs
@@ -1276,7 +1491,16 @@ function renderHoldingsTable(dualEtfs) {
         structCell = `<strong class="text-blue">直 ${dTxt}</strong><span class="struct-sub">宽 ${wTxt}${incTag ? ` · ${incTag}` : ""} (${escapeHtml(ef.struct_report_date)})</span>`;
       }
 
-      // 列4：实时守恒库存 H_t [L ~ U]
+      // 列4：eastmoney_gmbd 季频总申购/总赎回与抵消率 K/C
+      let grossCell = `<span class="text-muted">--</span>`;
+      if (ef.gross_flow_period) {
+        const pTxt = ef.gross_purchase_yi !== null && ef.gross_purchase_yi !== undefined ? `${Number(ef.gross_purchase_yi).toFixed(1)}` : "--";
+        const rTxt = ef.gross_redemption_yi !== null && ef.gross_redemption_yi !== undefined ? `${Number(ef.gross_redemption_yi).toFixed(1)}` : "--";
+        const kcTxt = ef.gross_offset_kc !== null && ef.gross_offset_kc !== undefined ? `K/C ${(Number(ef.gross_offset_kc) * 100).toFixed(0)}%` : "K/C --";
+        grossCell = `<strong>${kcTxt}</strong><span class="struct-sub">申 ${pTxt} / 赎 ${rTxt}亿份 (${escapeHtml(ef.gross_flow_period)})</span>`;
+      }
+
+      // 列5：实时守恒库存 H_t [L ~ U]
       let invCell = `<span class="text-muted">--</span>`;
       if (ef.h_est_yi !== null && ef.h_est_yi !== undefined) {
         const pctTxt = ef.total_shares_yi > 0 ? ` (${((ef.h_est_yi / ef.total_shares_yi) * 100).toFixed(1)}%)` : "";
@@ -1289,7 +1513,7 @@ function renderHoldingsTable(dualEtfs) {
         invCell = `<strong>${Number(ef.h_est_yi).toFixed(2)}亿份${pctTxt}</strong><span class="inv-bar-sub">[${Number(ef.h_low_yi ?? 0).toFixed(2)} ~ ${Number(ef.h_high_yi ?? 0).toFixed(2)}]${stTag}</span>`;
       }
 
-      // 列5：分层持有人明细（A / B / 观察候选 / C）
+      // 列6：分层持有人明细（A / B / 观察候选 / C）
       const abTags = (ef.holders_ab || ef.holders || []).map((h) => {
         const cls = h.entity_tier === "A_HUIJIN" ? "tier-a" : "tier-b";
         const rTxt = h.hold_ratio ? ` ${Number(h.hold_ratio).toFixed(1)}%` : "";
@@ -1298,7 +1522,7 @@ function renderHoldingsTable(dualEtfs) {
       });
       const candTags = (ef.holders_candidate || []).map((h) => {
         const rTxt = h.hold_ratio ? ` ${Number(h.hold_ratio).toFixed(1)}%` : "";
-        return `<span class="holder-tag tier-cand" title="观察候选层：不计入主估算 (${escapeHtml(h.holder_name || "")})">[观察] ${escapeHtml(h.entity_label || "北京诚旸")}${rTxt}</span>`;
+        return `<span class="holder-tag tier-cand" title="观察候选层：不计入主估算 (${escapeHtml(h.holder_name || "")})">[观察] ${escapeHtml(h.entity_label || "北京诚旸投资（诚通旗下平台·私募产品资金权属待核）")}${rTxt}</span>`;
       });
       const cTags = (ef.holders_longterm || []).map((h) => {
         const rTxt = h.hold_ratio ? ` ${Number(h.hold_ratio).toFixed(1)}%` : "";
@@ -1311,6 +1535,7 @@ function renderHoldingsTable(dualEtfs) {
           <td class="code-cell">${escapeHtml(ef.code)}<span class="code-sub">${escapeHtml(ef.etf_name)}</span>${coreBadge}</td>
           <td class="num">${namedCell}</td>
           <td class="num">${structCell}</td>
+          <td class="num">${grossCell}</td>
           <td class="num">${invCell}</td>
           <td style="white-space:normal;"><div class="holder-tags">${allTags}</div></td>
         </tr>
@@ -1322,28 +1547,37 @@ function renderHoldingsTable(dualEtfs) {
 function renderAnnouncements(items) {
   const list = $("ann-list");
   if (!items.length) {
-    list.innerHTML = `<div class="empty-state">近 5 年未检索到符合严格条件的国家队公告</div>`;
+    list.innerHTML = `<div class="empty-state">近 5 年未检索到符合严格条件的官方主体事件</div>`;
     return;
   }
   list.innerHTML = items
     .map((a) => {
       const cat = a.event_category || "主体股权/要约事件";
-      const isSellCat = cat.includes("减持") || cat.includes("退出");
-      const isEtfCat = !isSellCat && (cat.includes("ETF") || cat.includes("增持"));
+      const isSellCat = cat.includes("减持") || cat.includes("退出") || a.action === "减持";
+      const isExecEtf = Number(a.is_executed_etf || 0) === 1;
+      const isEtfCat = !isSellCat && (isExecEtf || cat.includes("ETF"));
       const catStyle = isSellCat
         ? "background:#F0FDF4;color:#16A34A;"
         : isEtfCat
         ? "background:#FEF2F2;color:#DC2626;"
         : "background:#F1F5F9;color:#475569;";
+      const structPill = a.asset_scope && a.action && a.stage
+        ? `<span class="group-chip" style="background:${isExecEtf ? "#FEF3C7;color:#B45309;" : "#F8FAFC;color:#64748B;"}">${escapeHtml(a.asset_scope)} · ${escapeHtml(a.action)} · ${escapeHtml(a.stage)}</span>`
+        : "";
+      const execBadge = isExecEtf
+        ? `<span class="group-chip" style="background:#DC2626;color:#FFFFFF;">短窗激活</span>`
+        : "";
       return `
       <div class="ann-item">
         <div>
           <a href="${escapeHtml(a.url || "#")}" target="_blank" rel="noopener">${escapeHtml(a.title)}</a>
           <div class="ann-meta">
+            ${execBadge}
             <span class="group-chip" style="${catStyle}">${escapeHtml(cat)}</span>
+            ${structPill}
             <span class="group-chip" style="background:#EFF6FF;color:#1D4ED8;">${escapeHtml(a.matched_keyword)}</span>
             <span>${escapeHtml(a.publish_date)}</span>
-            <span>${escapeHtml(a.org_name || "")}</span>
+            <span>${escapeHtml(a.org_name || a.source || "")}</span>
           </div>
         </div>
       </div>
@@ -1364,8 +1598,6 @@ function readSettingsForm() {
     auto_calibrate_thresholds: $("set-auto-calibrate").checked,
     scale_bs_pct: state.scaleBsPct,
     alert_flow_yi: Number($("set-alert-flow").value) || 150,
-    alert_score_min: Number($("set-alert-score").value) || 72,
-    alert_active_lamps_min: Number($("set-alert-lamps").value) || 3,
     notify_win_toast: $("set-win-toast").checked,
     feishu_enabled: $("set-feishu-enabled").checked,
     feishu_webhook: $("set-feishu-webhook").value.trim(),
@@ -1415,19 +1647,17 @@ async function loadSettings() {
     syncScaleBsControls();
     $("set-alert-flow").value = s.alert_flow_yi ?? 150;
     $("set-alert-flow").disabled = $("set-auto-calibrate").checked;
-    $("set-alert-score").value = s.alert_score_min ?? 72;
     if (s.current_scale) {
       const sc = s.current_scale;
       const tm = sc.T_m ?? sc.medium_flow_yi;
       const ts = sc.T_s ?? sc.strong_flow_yi;
       const rot = sc.rotation_side_yi;
       const bs = sc.b_s_pct ?? state.scaleBsPct;
-      const modeTxt = sc.mode === "auto" ? `当前 v4.0 双锚标尺（b_s=${Number(bs).toFixed(2)}%）` : "当前固定手动标尺";
+      const modeTxt = sc.mode === "auto" ? `当前双锚标尺（b_s=${Number(bs).toFixed(2)}%）` : "当前固定手动标尺";
       const aPrev = sc.aum_prev_yi ?? sc.pool_aum_yi;
       const pctNote = sc.strong_aum_pct ? `，占前日规模 ${sc.strong_aum_pct}%` : "";
       $("set-scale-live-hint").textContent = `${modeTxt}：温和线 T_m ±${tm}亿 ｜ 强信号/弹窗线 T_s ±${ts}亿${pctNote} ｜ 调仓单边 ±${rot}亿（前日总规模 ${aPrev}亿）`;
     }
-    $("set-alert-lamps").value = s.alert_active_lamps_min ?? 3;
     $("set-win-toast").checked = s.notify_win_toast !== false;
     $("set-feishu-enabled").checked = !!s.feishu_enabled;
     $("set-feishu-webhook").value = s.feishu_webhook || "";

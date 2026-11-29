@@ -16,17 +16,26 @@ from datetime import datetime
 from statistics import median
 from typing import Any
 
-from src.config import get_etf_map, get_group_map, load_watchlist
+from src.config import get_control_etf_map, get_etf_map, get_group_map, load_watchlist
 from src.db import Database
+from src.direction_engine import (
+    INDEX_STYLE_MAP,
+    compute_untruncated_control_residual,
+    detect_new_channel_candidates,
+    evaluate_direction_layer,
+    resolve_active_official_events,
+)
+from src.fetchers.holdings_ann import load_policy_events_seed
 
 # ==============================================================================
-# v4.0 锁定核心常量
+# v4.1 锁定核心常量（含 V4_LOCKED_wcap 结构锚截顶）
 # ==============================================================================
 V4_LOCKED_BASE_SPEC: dict[str, Any] = {
     "use_ctl": True,
     "use_recon": True,
     "eff_mode": "both",
     "pos_mode": "both_counter",
+    "prem_mode": "none",
     "m_buy": 1.0,
     "m_sell": 1.0,
     "w_zero": 0.005,
@@ -36,6 +45,7 @@ V4_LOCKED_BASE_SPEC: dict[str, Any] = {
     "k_shock": 0.40,
     "d0": 0.015,
     "weak_cap": True,
+    "cap_w_by_struct": True,
 }
 
 M4_DIAG_SPEC: dict[str, Any] = {
@@ -173,6 +183,103 @@ def resolve_pit_snap(snaps: list[dict[str, Any]], trade_date: str) -> dict[str, 
     return max(valid, key=lambda s: (s["report_date"], s.get("published_at") or s["report_date"]))
 
 
+def extract_struct_ratio(ss: dict[str, Any] | None) -> float | None:
+    """
+    从 cyrjg 结构锚快照提取无量纲直接机构上界比例 r_struct in [0, 1]（严格统一亿份口径）：
+      - 优先 direct_inst（仅当 inst_includes_internal in (0, 1) 且 reconciled_ok == 1）；
+      - 否则保守回退 wide_inst；缺失返回 None。
+    """
+    if not ss:
+        return None
+    tot_yi = ss.get("total_shares_yi")
+    if not (_is_finite(tot_yi) and float(tot_yi) > 0.0):
+        return None
+    tot_f = float(tot_yi)
+    dir_yi = ss.get("direct_inst_yi")
+    if not _is_finite(dir_yi) and _is_finite(ss.get("direct_inst_shares")):
+        dir_yi = float(ss["direct_inst_shares"]) / 1e8
+    wide_yi = ss.get("wide_inst_yi")
+    if not _is_finite(wide_yi) and _is_finite(ss.get("wide_inst_shares")):
+        wide_yi = float(ss["wide_inst_shares"]) / 1e8
+
+    use_direct = (
+        ss.get("inst_includes_internal") in (0, 1)
+        and int(ss.get("reconciled_ok", 1)) == 1
+        and _is_finite(dir_yi)
+    )
+    if use_direct:
+        return _clamp(float(dir_yi) / tot_f, 0.0, 1.0)
+    if _is_finite(wide_yi):
+        return _clamp(float(wide_yi) / tot_f, 0.0, 1.0)
+    return None
+
+
+def compute_effective_pit_anchor(
+    *,
+    ns: dict[str, Any] | None,
+    ss: dict[str, Any] | None,
+    trade_date: str,
+    w_zero: float = 0.005,
+    cap_w_by_struct: bool = True,
+) -> dict[str, Any]:
+    """
+    统一生产与回测的双锚 PIT 解析核（消除研究/生产分叉 B10，修复 A5a 两处真 Bug + 拆双时钟）：
+      1) Bug 1 修复（STRUCT_ONLY 退出锁死）：绝不将总直接机构比例 r_struct 直接传作 update_high_evidence_channel
+         的 anchor_r；改用受结构截顶且随实名年龄衰减的有效实名锚 min(r_ab, r_struct) * exp(-named_age_days / 240)；
+      2) Bug 2 修复（V4_LOCKED_wcap）：STRUCT_ONLY 期同步启用 w_prior = min(w_prior, r_struct)；
+      3) 拆分实名锚时钟 named_age_days 与结构锚时钟 struct_age_days。
+    """
+    has_match_ab = bool(ns and (ns.get("has_match_ab") or ns.get("has_nt_match")))
+    r_ab = (
+        float(ns["r_ab"])
+        if (ns and _is_finite(ns.get("r_ab")))
+        else (float(ns["nt_ratio"]) if (ns and _is_finite(ns.get("nt_ratio"))) else 0.0)
+    )
+    w_prior = r_ab if has_match_ab else float(w_zero)
+    r_struct = extract_struct_ratio(ss)
+
+    named_rd = str(ns["report_date"]) if ns else None
+    struct_rd = str(ss["report_date"]) if ss else None
+    named_age_days = max(0, _signed_days(named_rd, trade_date)) if named_rd else None
+    struct_age_days = max(0, _signed_days(struct_rd, trade_date)) if struct_rd else None
+
+    if ss and (not ns or ss["report_date"] > ns["report_date"]):
+        anc_status = "STRUCT_ONLY"
+        anc_rd = struct_rd
+        if cap_w_by_struct and r_struct is not None:
+            w_prior = min(w_prior, r_struct)
+        # 修复 A5a Bug 1：受结构截顶且随实名锚年龄衰减的有效实名锚，绝不直接传总机构比例 r_struct！
+        if has_match_ab and named_age_days is not None:
+            capped_named = min(r_ab, r_struct) if r_struct is not None else r_ab
+            anc_r_for_chan = _clamp(capped_named * math.exp(-named_age_days / 240.0), 0.0, 1.0)
+        else:
+            anc_r_for_chan = 0.0
+    elif ns:
+        anc_status = str(ns.get("status") or ("MATCHED" if has_match_ab else "INCOMPLETE"))
+        anc_rd = named_rd
+        anc_r_for_chan = r_ab
+    else:
+        anc_status = "NO_REPORT"
+        anc_rd = None
+        anc_r_for_chan = 0.0
+
+    return {
+        "ns": ns,
+        "ss": ss,
+        "has_match_ab": has_match_ab,
+        "r_ab": r_ab,
+        "r_struct": r_struct,
+        "w_prior": w_prior,
+        "anchor_status": anc_status,
+        "anchor_report_date": anc_rd,
+        "anchor_r_for_chan": anc_r_for_chan,
+        "named_report_date": named_rd,
+        "named_age_days": named_age_days,
+        "struct_report_date": struct_rd,
+        "struct_age_days": struct_age_days,
+    }
+
+
 def init_cold_start_inventory(
     *,
     S_start_yi: float,
@@ -232,8 +339,10 @@ def step_v4_dH(
     pos_prev: float,
     z_ret: float,
     spec: dict[str, Any],
+    prem: float = 0.0,
+    ctl_downweight: float = 1.0,
 ) -> float:
-    """v4.0 §3.3 Step 3 锁定单步守恒库存递推核（严格保证 0 <= H_prev + dH <= S_now 且同向有界）."""
+    """v4.1 统一生产/回测单步守恒库存递推核（严格保证 0 <= H_prev + dH <= S_now 且同向有界）."""
     if not _is_finite(D) or not _is_finite(S_prev) or not _is_finite(S_now) or abs(float(D)) < 1e-9 or float(S_prev) <= 0:
         return 0.0
     D_f = float(D)
@@ -252,10 +361,10 @@ def step_v4_dH(
         m = float(spec["m_buy"])
 
     eff_mode = spec["eff_mode"]
-    k_eff = float(spec.get("k_eff", 0.70))
-    e0 = float(spec.get("e0", 0.20))
-    clip_log = float(spec.get("clip_log", 1.8))
-    k_shock = float(spec.get("k_shock", 0.40))
+    k_eff = float(spec.get("k_eff", 0.5))
+    e0 = float(spec.get("e0", 0.15))
+    clip_log = float(spec.get("clip_log", 1.5))
+    k_shock = float(spec.get("k_shock", 0.0))
     d0 = float(spec.get("d0", 0.015))
 
     m_eff = 1.0
@@ -272,15 +381,21 @@ def step_v4_dH(
         m *= math.exp(k_shock * _clamp(math.log((rel_d + 0.002) / d0), -1.5, 1.5))
 
     pos_mode = spec["pos_mode"]
-    if pos_mode == "both_counter":
-        low = _clamp((0.40 - pos_prev) / 0.40, 0.0, 1.0)
-        high = _clamp((pos_prev - 0.70) / 0.30, 0.0, 1.0)
-        z_plus = _clamp(z_ret / 2.0, 0.0, 1.0)
-        z_minus = _clamp(-z_ret / 2.0, 0.0, 1.0)
+    low = _clamp((0.40 - pos_prev) / 0.40, 0.0, 1.0)
+    high = _clamp((pos_prev - 0.70) / 0.30, 0.0, 1.0)
+    z_plus = _clamp(z_ret / 2.0, 0.0, 1.0)
+    z_minus = _clamp(-z_ret / 2.0, 0.0, 1.0)
+    if pos_mode == "gpt" and D_f < 0:
+        m *= math.exp(-0.8 * low * z_plus + 0.4 * high * z_plus)
+    elif pos_mode == "both_counter":
         if D_f < 0:
             m *= math.exp(-0.8 * low * z_plus + 0.4 * high * z_plus)
         else:
             m *= math.exp(0.5 * low * z_minus - 0.6 * high * z_plus)
+
+    if spec.get("prem_mode") == "mild" and _is_finite(prem):
+        dir_p = float(prem) * (1.0 if D_f > 0 else -1.0)
+        m *= math.exp(_clamp(dir_p * 40.0, -0.35, 0.35))
 
     # 弱通道赔率上限守卫（w_prior < 0.05 且 p < 0.05 时最多放大 2.5 倍）
     if spec.get("weak_cap") and w_prior < 0.05 and p < 0.05:
@@ -292,8 +407,15 @@ def step_v4_dH(
     if spec.get("use_ctl") and q_ctl is not None and n_ctl > 0:
         if w_prior >= 0.20 or p >= 0.20:
             dH_ctl = _clamp(D_f - float(q_ctl) * (S_p - H_p), lo, hi)
-            lam = 0.50 if n_ctl >= 2 else 0.25
+            lam = (0.50 if n_ctl >= 2 else 0.25) * _clamp(float(ctl_downweight), 0.25, 1.0)
             dH = _clamp((1.0 - lam) * dH + lam * dH_ctl, lo, hi)
+        elif spec.get("open_entry") and D_f > 0 and _is_finite(eff_E) and int(amt_est) == 0:
+            rel_d = D_f / S_p
+            excess = rel_d - max(0.0, float(q_ctl))
+            if excess > 0.03 and float(eff_E) >= 0.35 and pos_prev <= 0.45:
+                dH_ctl = _clamp(D_f - max(0.0, float(q_ctl)) * S_p, lo, hi)
+                lam_open = 0.35 if n_ctl >= 2 else 0.20
+                dH = _clamp((1.0 - lam_open) * dH + lam_open * dH_ctl, lo, hi)
 
     return dH
 
@@ -592,6 +714,7 @@ class NationalTeamAnalyzer:
         self.db = db
         self.cfg = load_watchlist()
         self.etf_map = get_etf_map()
+        self.control_etf_map = get_control_etf_map()
         self.group_map = get_group_map()
         self.thresholds = self.cfg.get("thresholds", {})
         # 严格 12 只静态汇金宽基核心池（用于 VERIFIED 完备性硬门控与 12 核 tail_badge 口径）
@@ -603,6 +726,92 @@ class NationalTeamAnalyzer:
             for c, m in self.etf_map.items()
         }
         self.latest_scale: dict[str, Any] = {}
+
+    def _load_control_pool_daily_q(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """
+        读取精选对照池 control_etf_daily 并用官方 NAV 精确拆合份计算逐日同精确指数对照流率 q_j，
+        返回 {(trade_date, exact_index): [{code, q_j, aum_prev_yi, insurer_risk, style}, ...]}。
+        """
+        raw = self.db.get_all_control_etf_daily()
+        if not raw:
+            return {}
+        by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in raw:
+            by_code[r["code"]].append(r)
+
+        out: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for code, series in by_code.items():
+            series.sort(key=lambda x: x["trade_date"])
+            meta = self.control_etf_map.get(code, {})
+            ex_idx = str(meta.get("exact_index") or (series[0].get("exact_index") or ""))
+            if not ex_idx:
+                continue
+            ins_risk = bool(meta.get("insurer_risk", False))
+            style = INDEX_STYLE_MAP.get(ex_idx, "broad")
+            prev_r: dict[str, Any] | None = None
+            for row in series:
+                d = row["trade_date"]
+                sh = float(row["total_shares"]) if _is_finite(row.get("total_shares")) and float(row["total_shares"]) > 0 else None
+                nav = float(row["nav"]) if _is_finite(row.get("nav")) and float(row["nav"]) > 0 else None
+                nav_pct = float(row["nav_pct_chg"]) / 100.0 if _is_finite(row.get("nav_pct_chg")) else None
+                fhsp = str(row.get("fhsp") or "")
+                if sh is not None and prev_r is not None:
+                    gap = _days_between(prev_r["d"], d)
+                    if 0 < gap <= 12:
+                        p_sh = prev_r["sh"]
+                        p_nav = prev_r["nav"]
+                        is_sp, a_t, sp_st = detect_split_factor(
+                            p_nav=p_nav,
+                            nav=nav,
+                            nav_pct=nav_pct,
+                            p_sh=p_sh,
+                            sh=sh,
+                            p_cl=p_nav,
+                            cl=nav,
+                            fhsp=fhsp,
+                        )
+                        if sp_st in ("ok", "split_adjusted"):
+                            sp_adj = (p_sh * a_t if is_sp else p_sh) / 1e8
+                            d_yi = (sh - (p_sh * a_t if is_sp else p_sh)) / 1e8
+                            aum_prev = (p_sh / 1e8) * (p_nav if (p_nav and p_nav > 0) else 1.0)
+                            if sp_adj > 0 and aum_prev >= 1.5:
+                                q_raw = d_yi / sp_adj
+                                q_j = _clamp(q_raw, -0.10, 0.10)
+                                q_j_unclamped = _clamp(q_raw, -0.50, 0.50)
+                                out[(d, ex_idx)].append(
+                                    {
+                                        "code": code,
+                                        "q_j": q_j,
+                                        "q_j_unclamped": q_j_unclamped,
+                                        "aum_prev_yi": aum_prev,
+                                        "insurer_risk": ins_risk,
+                                        "style": style,
+                                    }
+                                )
+                if sh is not None:
+                    prev_r = {"d": d, "sh": sh, "nav": nav}
+        return out
+
+    def _load_pit_halt_split_map(self) -> dict[str, list[tuple[str, str]]]:
+        """加载 JJGG 官方停牌/复牌/折算公告，返回 code -> [(published_at, event_date), ...]（严格按 published_at <= d 因果豁免）."""
+        events = self.db.get_aux_events("HALT_SPLIT", limit=5000)
+        by_code: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for ev in events:
+            c = str(ev.get("code") or "")
+            pub_d = str(ev.get("published_at") or ev.get("event_date") or "")[:10]
+            eff_d = str(ev.get("event_date") or pub_d)[:10]
+            if c and len(pub_d) == 10 and len(eff_d) == 10:
+                by_code[c].append((pub_d, eff_d))
+        return by_code
+
+    def _load_all_pit_announcements(self) -> list[dict[str, Any]]:
+        """合并库内官方事件与静态可审计种子（严格 PIT 使用，绝不前视）."""
+        merged: dict[str, dict[str, Any]] = {}
+        for ev in load_policy_events_seed():
+            merged[ev["ann_id"]] = ev
+        for ev in self.db.get_all_announcements_chronological():
+            merged[ev["ann_id"]] = ev
+        return sorted(merged.values(), key=lambda x: (x["publish_date"], x["ann_id"]))
 
     def _is_huijin_core(self, code: str) -> bool:
         return code in self.huijin_core_codes
@@ -681,6 +890,7 @@ class NationalTeamAnalyzer:
         self,
         target_dates: set[str] | None = None,
         min_log_date: str | None = None,
+        lease_owner_id: str | None = None,
     ) -> int:
         """
         v4.0 全量严格因果重算引擎：
@@ -928,8 +1138,14 @@ class NationalTeamAnalyzer:
         manual_alert_flow = float(settings.get("alert_flow_yi", 150.0))
 
         dates_sorted = sorted(enriched_by_date.keys())
+        date_to_idx = {d: i for i, d in enumerate(dates_sorted)}
         global_first_date = dates_sorted[0] if dates_sorted else ""
         full_universe_mode = len(earliest_code_date) >= 15
+
+        # 加载精选对照池流率、JJGG 官方停复牌/折算公告、以及官方主体事件（严格 PIT 零前视）
+        control_pool_q = self._load_control_pool_daily_q()
+        halt_split_map = self._load_pit_halt_split_map()
+        all_pit_announcements = self._load_all_pit_announcements()
 
         # === Step 2 & 3: 9 条联合情景路径 + M4 诊断基准（全因果单趟按日期正序推进）===
         all_paths: dict[str, dict[str, Any]] = {}
@@ -941,8 +1157,11 @@ class NationalTeamAnalyzer:
         grid_keys = [f"b{int(round(mb * 10)):02d}_s{int(round(ms * 10)):02d}" for mb, ms in SCENARIO_GRID_9]
 
         path_states: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in all_paths}
-        ctl_cache: dict[tuple[str, str], tuple[float | None, int]] = {}
-        # 每日每路径结果缓存：day_path_res[d][code] -> {center, scen_dF_map, m4_dF, anchor_status, ...}
+        ctl_cache: dict[tuple[str, str], tuple[float | None, int, float]] = {}
+        day_pit_info: dict[str, dict[str, dict[str, Any]]] = {}
+        day_q_by_idx: dict[str, dict[str, tuple[float | None, int, bool]]] = {}
+        day_style_base: dict[str, dict[str, float | None]] = {}
+        # 每日每路径结果缓存：day_etf_inv[d][code] -> {center, scen_dF_map, m4_dF, anchor_status, ...}
         day_etf_inv: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         inventory_rows_to_write: list[dict[str, Any]] = []
 
@@ -959,48 +1178,16 @@ class NationalTeamAnalyzer:
                 code = r["code"]
                 ns = resolve_pit_snap(named_snaps.get(code, []), d)
                 ss = resolve_pit_snap(struct_snaps.get(code, []), d)
-                has_match_ab = bool(ns and (ns.get("has_match_ab") or ns.get("has_nt_match")))
-                r_ab = float(ns["r_ab"]) if (ns and _is_finite(ns.get("r_ab"))) else (
-                    float(ns["nt_ratio"]) if (ns and _is_finite(ns.get("nt_ratio"))) else 0.0
+                pit_info[code] = compute_effective_pit_anchor(
+                    ns=ns,
+                    ss=ss,
+                    trade_date=d,
+                    w_zero=V4_LOCKED_BASE_SPEC["w_zero"],
+                    cap_w_by_struct=True,
                 )
-                w_prior = r_ab if has_match_ab else V4_LOCKED_BASE_SPEC["w_zero"]
+            day_pit_info[d] = pit_info
 
-                if ss and (not ns or ss["report_date"] > ns["report_date"]):
-                    anc_status = "STRUCT_ONLY"
-                    anc_rd = ss["report_date"]
-                    if (
-                        ss.get("inst_includes_internal") in (0, 1)
-                        and int(ss.get("reconciled_ok", 1)) == 1
-                        and _is_finite(ss.get("direct_inst_shares"))
-                        and _is_finite(ss.get("total_shares_yi"))
-                        and float(ss["total_shares_yi"]) > 0
-                    ):
-                        anc_r_for_chan = _clamp((float(ss["direct_inst_shares"]) / 1e8) / float(ss["total_shares_yi"]), 0.0, 1.0)
-                    elif _is_finite(ss.get("wide_inst_shares")) and _is_finite(ss.get("total_shares_yi")) and float(ss["total_shares_yi"]) > 0:
-                        anc_r_for_chan = _clamp((float(ss["wide_inst_shares"]) / 1e8) / float(ss["total_shares_yi"]), 0.0, 1.0)
-                    else:
-                        anc_r_for_chan = r_ab
-                elif ns:
-                    anc_status = str(ns.get("status") or ("MATCHED" if has_match_ab else "INCOMPLETE"))
-                    anc_rd = ns["report_date"]
-                    anc_r_for_chan = r_ab
-                else:
-                    anc_status = "NO_REPORT"
-                    anc_rd = None
-                    anc_r_for_chan = 0.0
-
-                pit_info[code] = {
-                    "ns": ns,
-                    "ss": ss,
-                    "has_match_ab": has_match_ab,
-                    "r_ab": r_ab,
-                    "w_prior": w_prior,
-                    "anchor_status": anc_status,
-                    "anchor_report_date": anc_rd,
-                    "anchor_r_for_chan": anc_r_for_chan,
-                }
-
-            # 更新当日动态高证据核心通道 E_t^hi（严格使用 t-1 滞后库存占比 p_prev，拆合份不变）
+            # 更新当日动态高证据核心通道 E_t^hi（严格使用 t-1 滞后库存占比 p_prev + 修复后的受限衰减实名锚）
             e_hi_today: set[str] = set()
             center_state_map = path_states[center_key]
             for r in day_rows:
@@ -1023,8 +1210,10 @@ class NationalTeamAnalyzer:
                     e_hi_today.add(code)
             day_hi_channel[d] = e_hi_today
 
-            # 计算同精确指数对照池 q_ctl（与情景无关，仅依赖当日已观测份额流与 PIT 实名占比）
+            # 预识别当日低锚多发行人突发异动标的（从对照池动态剔除，防新通道买盘污染对照）
             by_idx: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            low_anchor_shock_issuers: dict[str, set[str]] = defaultdict(set)
+            low_anchor_shock_codes: dict[str, set[str]] = defaultdict(set)
             for r in day_rows:
                 if (
                     r["flow_status"] in ("ok", "split_adjusted")
@@ -1033,14 +1222,84 @@ class NationalTeamAnalyzer:
                     and _is_finite(r["_D_yi"])
                 ):
                     by_idx[r["_exact_index"]].append(r)
+                    pi = pit_info[r["code"]]
+                    if pi["w_prior"] < 0.05 and float(r["_D_yi"]) > 0:
+                        sp_a = float(r["_S_prev_yi"]) * float(r["_a_t"]) if r["_is_split"] else float(r["_S_prev_yi"])
+                        if sp_a > 0 and (float(r["_D_yi"]) / sp_a) >= 0.02 and (r.get("_F_yi") or 0.0) >= 2.0:
+                            iss = self.etf_map.get(r["code"], {}).get("issuer") or r["code"][:2]
+                            low_anchor_shock_issuers[r["_exact_index"]].add(iss)
+                            low_anchor_shock_codes[r["_exact_index"]].add(r["code"])
 
+            excluded_nc_controls: set[str] = set()
+            for ex_idx, iss_set in low_anchor_shock_issuers.items():
+                if len(iss_set) >= 2:
+                    excluded_nc_controls.update(low_anchor_shock_codes[ex_idx])
+
+            # 整理当日精选对照池（区分纯净标的与商业险资大户污染标的）及宽基风格基线
+            style_q_clean: dict[str, list[float]] = defaultdict(list)
+            q_by_idx_d: dict[str, tuple[float | None, int, bool]] = {}
+            all_indices_today = set(by_idx.keys()) | {
+                ex for (td_c, ex) in control_pool_q.keys() if td_c == d
+            }
+            for ex_idx in all_indices_today:
+                clean_peers: list[float] = []
+                risky_peers: list[float] = []
+                for pr in by_idx.get(ex_idx, []):
+                    pc = pr["code"]
+                    if pc in excluded_nc_controls:
+                        continue
+                    p_info = pit_info[pc]
+                    p_hist = p_info["r_ab"] if p_info["has_match_ab"] else 0.0
+                    aum_p = float(pr["_aum_prev_yi"]) if _is_finite(pr["_aum_prev_yi"]) else 0.0
+                    if p_hist <= 0.15 and aum_p >= 3.0:
+                        sp_peer = float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"])
+                        if sp_peer > 0:
+                            denom = max(0.5, 1.0 - p_hist)
+                            # Layer 2 未截断对照流率：不采用 Layer 1 的 ±10% 截断（仅 ±50% 极端防误值），保留 924 狂热日真实对照组暴冲信号
+                            q_j = _clamp((float(pr["_D_yi"]) / sp_peer) / denom, -0.50, 0.50)
+                            clean_peers.append(q_j)
+                for cr in control_pool_q.get((d, ex_idx), []):
+                    q_l2 = cr.get("q_j_unclamped", cr["q_j"])
+                    if cr["insurer_risk"]:
+                        risky_peers.append(q_l2)
+                    else:
+                        clean_peers.append(q_l2)
+                use_peers = clean_peers if clean_peers else risky_peers
+                q_idx_val = float(median(use_peers)) if use_peers else None
+                # 检测全指数同步暴增（|q_ctl| >= 2.5% 且目标高控盘均值同向 >= 2.5%）-> 降权对照防过度扣减
+                hi_rel = [
+                    float(pr["_D_yi"]) / (float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"]))
+                    for pr in by_idx.get(ex_idx, [])
+                    if pit_info[pr["code"]]["w_prior"] >= 0.20
+                    and (float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"])) > 0
+                ]
+                whole_surge = bool(
+                    q_idx_val is not None
+                    and hi_rel
+                    and abs(q_idx_val) >= 0.025
+                    and (q_idx_val * float(median(hi_rel))) > 0
+                    and abs(float(median(hi_rel))) >= 0.025
+                )
+                q_by_idx_d[ex_idx] = (q_idx_val, len(use_peers), whole_surge)
+                if clean_peers:
+                    st_k = INDEX_STYLE_MAP.get(ex_idx, "broad")
+                    style_q_clean[st_k].extend(clean_peers)
+
+            day_q_by_idx[d] = q_by_idx_d
+            day_style_base[d] = {
+                st_k: float(median(vals)) if vals else None
+                for st_k, vals in style_q_clean.items()
+            }
+
+            # 为每只 ETF 构建去自身同精确指数对照 q_ctl（融合主池低控盘 + 精选对照池）
             for r in day_rows:
                 code = r["code"]
                 ex_idx = r["_exact_index"]
-                peers: list[float] = []
+                clean_peers_e: list[float] = []
+                risky_peers_e: list[float] = []
                 for pr in by_idx.get(ex_idx, []):
                     pc = pr["code"]
-                    if pc == code:
+                    if pc == code or pc in excluded_nc_controls:
                         continue
                     p_info = pit_info[pc]
                     p_hist = p_info["r_ab"] if p_info["has_match_ab"] else 0.0
@@ -1050,9 +1309,17 @@ class NationalTeamAnalyzer:
                         if sp_peer > 0:
                             denom = max(0.5, 1.0 - p_hist)
                             q_j = _clamp((float(pr["_D_yi"]) / sp_peer) / denom, -0.10, 0.10)
-                            peers.append(q_j)
-                q_ctl = float(median(peers)) if peers else None
-                ctl_cache[(d, code)] = (q_ctl, len(peers))
+                            clean_peers_e.append(q_j)
+                for cr in control_pool_q.get((d, ex_idx), []):
+                    if cr["insurer_risk"]:
+                        risky_peers_e.append(cr["q_j"])
+                    else:
+                        clean_peers_e.append(cr["q_j"])
+                peers_e = clean_peers_e if clean_peers_e else risky_peers_e
+                q_ctl = float(median(peers_e)) if peers_e else None
+                _, _, idx_surge = q_by_idx_d.get(ex_idx, (None, 0, False))
+                ctl_dw = 0.50 if idx_surge else 1.0
+                ctl_cache[(d, code)] = (q_ctl, len(peers_e), ctl_dw)
 
             # 逐 ETF 在 10 条路径（9 联合情景 + M4 诊断）上推进守恒状态
             for r in day_rows:
@@ -1071,7 +1338,7 @@ class NationalTeamAnalyzer:
                 D_raw = r["_D_yi"]
                 S_prev_raw = r["_S_prev_yi"]
                 nav_eff = float(r["_nav_eff"])
-                q_c, n_c = ctl_cache.get((d, code), (None, 0))
+                q_c, n_c, ctl_dw = ctl_cache.get((d, code), (None, 0, 1.0))
                 bf = _get_etf_market_feat(code, d)
                 z_r = bf["ret"] / bf["sigma20_prev"]
 
@@ -1126,10 +1393,11 @@ class NationalTeamAnalyzer:
                             st["U"] *= a_t
                             st["S_last"] *= a_t
 
-                        # 披露日重放状态修订（不计入当日交易，不回写过去每日预测）
+                        # 披露日重放状态修订（不计入当日交易，不回写过去每日预测；含 08-31 重放同步启用 w_prior=min(w_prior, r_struct)）
                         if spec.get("use_recon"):
                             need_replay_rd: str | None = None
                             anchor_bounds: tuple[float, float] | None = None
+                            is_complete_no_match_replay = False
 
                             if ns and ns["report_date"] > st["last_named_rd"]:
                                 st["last_named_rd"] = ns["report_date"]
@@ -1140,6 +1408,7 @@ class NationalTeamAnalyzer:
                                         anchor_bounds = (h_ab, h_ab)
                                     elif ns.get("status") == "COMPLETE_NO_MATCH" and _is_finite(ns.get("h10_yi")):
                                         anchor_bounds = (0.0, float(ns["h10_yi"]))
+                                        is_complete_no_match_replay = True
 
                             if ss and ss["report_date"] > st["last_struct_rd"]:
                                 st["last_struct_rd"] = ss["report_date"]
@@ -1155,6 +1424,7 @@ class NationalTeamAnalyzer:
                                     if cap_u is not None:
                                         need_replay_rd = ss["report_date"]
                                         anchor_bounds = (0.0, cap_u)
+                                        is_complete_no_match_replay = False
 
                             if need_replay_rd is not None and anchor_bounds is not None:
                                 cand_dates = [dt for dt in st["dates_seen"] if dt <= need_replay_rd]
@@ -1166,14 +1436,20 @@ class NationalTeamAnalyzer:
                                     Ub = _clamp(anchor_bounds[1], Lb, S_anc)
                                     H_rep = _clamp(H_old_anc, Lb, Ub)
                                     L_rep = Lb
-                                    if ns and ns["report_date"] == need_replay_rd and info["has_match_ab"]:
-                                        ss_same = next(
-                                            (
-                                                x for x in struct_snaps.get(code, [])
-                                                if x["report_date"] == need_replay_rd and x["published_at"] <= d
-                                            ),
-                                            None,
-                                        )
+                                    ss_same = next(
+                                        (
+                                            x for x in struct_snaps.get(code, [])
+                                            if x["report_date"] == need_replay_rd and x["published_at"] <= d
+                                        ),
+                                        None,
+                                    )
+                                    if is_complete_no_match_replay and ns and _is_finite(ns.get("h10_yi")):
+                                        # Phase 1.3: COMPLETE_NO_MATCH 点估计锚在 [0, h10]，上界放宽至 min(S_anc, wide_inst_yi, 2.5 * h10_yi)
+                                        u_cap_list = [S_anc, 2.5 * float(ns["h10_yi"])]
+                                        if ss_same and _is_finite(ss_same.get("wide_inst_yi")):
+                                            u_cap_list.append(float(ss_same["wide_inst_yi"]))
+                                        U_rep = _clamp(min(u_cap_list), H_rep, S_anc)
+                                    elif ns and ns["report_date"] == need_replay_rd and info["has_match_ab"]:
                                         U_rep = (
                                             _clamp(float(ss_same["wide_inst_yi"]), Lb, S_anc)
                                             if (ss_same and _is_finite(ss_same.get("wide_inst_yi")))
@@ -1199,7 +1475,7 @@ class NationalTeamAnalyzer:
                                             rr_sp_adj = float(rr["_S_prev_yi"]) * float(rr["_a_t"]) if rr["_is_split"] else float(rr["_S_prev_yi"])
                                             rr_sn = float(rr["_S_yi"])
                                             rr_d = float(rr["_D_yi"])
-                                            rq_c, rn_c = ctl_cache.get((rep_d, code), (None, 0))
+                                            rq_c, rn_c, r_ctl_dw = ctl_cache.get((rep_d, code), (None, 0, 1.0))
                                             rbf = _get_etf_market_feat(code, rep_d)
                                             rz_r = rbf["ret"] / rbf["sigma20_prev"]
                                             dH_r = step_v4_dH(
@@ -1215,6 +1491,7 @@ class NationalTeamAnalyzer:
                                                 pos_prev=rbf["pos_prev"],
                                                 z_ret=rz_r,
                                                 spec=spec,
+                                                ctl_downweight=r_ctl_dw,
                                             )
                                             H_rep = _clamp(H_rep + dH_r, 0.0, rr_sn)
                                             L_rep = max(0.0, L_rep + min(0.0, rr_d))
@@ -1257,6 +1534,7 @@ class NationalTeamAnalyzer:
                                 pos_prev=bf["pos_prev"],
                                 z_ret=z_r,
                                 spec=spec,
+                                ctl_downweight=ctl_dw,
                             )
                             st["H"] = _clamp(st["H"] + dH_step, 0.0, S_now)
                             st["L"] = max(0.0, st["L"] + min(0.0, D_f))
@@ -1312,13 +1590,19 @@ class NationalTeamAnalyzer:
                     "_rev_raw": center_rec["rev_yi"],
                     "_p_prev_for_ctl": center_p_prev,
                     "_has_match_ab": info["has_match_ab"],
+                    "_named_rd": info["named_report_date"],
+                    "_named_age": info["named_age_days"],
+                    "_struct_rd": info["struct_report_date"],
+                    "_struct_age": info["struct_age_days"],
                 }
                 day_etf_inv[d][code] = inv_entry
                 inventory_rows_to_write.append(inv_entry)
 
-        # === Step 4: 按时间正序推进 t-1 A_prev 双锚标尺、连买/连卖记忆与逐日日志 ===
+        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与逐日日志 ===
         hist_nt_ratios: list[float] = []
-        rolling5_F: list[float] = []
+        rolling_F_slots: list[float | None] = []
+        rolling_core_F_slots: list[float | None] = []
+        last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
         buy_streak = 0
         sell_streak = 0
         daily_logs_all: dict[str, dict[str, Any]] = {}
@@ -1328,19 +1612,28 @@ class NationalTeamAnalyzer:
             if len(day_rows) < 5:
                 continue
 
-            # 1. 严格逐代码完备性门控（已上市且未停牌的静态核心池齐备 + 沪深 >= 90% 覆盖才升格 VERIFIED）
+            # 1. 严格逐代码完备性门控（零前视 PIT：仅依据 published_at <= d 的 JJGG 官方停牌/折算/合并公告豁免停牌，绝不窥视未来复牌日）
             row_by_code = {r["code"]: r for r in day_rows}
             expected_codes: list[str] = []
+            exempt_halt_codes: list[str] = []
             for code in self.etf_map:
                 first_d = earliest_code_date.get(code)
-                last_d = latest_code_date.get(code)
                 if first_d is None:
                     if full_universe_mode and code in self.huijin_core_codes:
                         expected_codes.append(code)
                 elif first_d <= d:
-                    # 历史中间日若全天停牌（如拆份前停牌无行情行），不误判为缺数；尾部最新日缺失仍视为缺数
-                    if code not in row_by_code and last_d is not None and d < last_d:
-                        continue
+                    if code not in row_by_code:
+                        has_jjgg_halt = any(
+                            pub_d <= d
+                            and (
+                                -2 <= _signed_days(eff_d, d) <= 10
+                                or 0 <= _signed_days(pub_d, d) <= 12
+                            )
+                            for pub_d, eff_d in halt_split_map.get(code, ())
+                        )
+                        if has_jjgg_halt:
+                            exempt_halt_codes.append(code)
+                            continue
                     expected_codes.append(code)
             if not expected_codes:
                 expected_codes = [r["code"] for r in day_rows]
@@ -1352,7 +1645,8 @@ class NationalTeamAnalyzer:
                 if rr.get("share_source") == "szse_snapshot":
                     return False
                 st_f = rr.get("flow_status")
-                if st_f in ("ok", "split", "split_adjusted"):
+                # 剔除未确认的启发式 "split"（仅认可 ok 与经确认/净值跳变核实的 split_adjusted）
+                if st_f in ("ok", "split_adjusted"):
                     return True
                 # 新上市 ETF 上市首日天然无前一日份额（missing_prev），若当日官方份额已到账则视为完备
                 if (
@@ -1387,12 +1681,25 @@ class NationalTeamAnalyzer:
             else:
                 data_stage = "MARKET_PRELIM"
 
-            # 2. 计算严格前日 t-1 总规模 A_prev（无内生性分母）与当日标尺
-            aum_prev_yi = sum(
-                float(r["_aum_prev_yi"])
-                for r in day_rows
-                if _is_finite(r.get("_aum_prev_yi")) and float(r["_aum_prev_yi"]) > 0
-            )
+            # 2. 按完整预期池计算严格前日 t-1 总规模 A_prev（停牌/暂缺标的沿用近15日最后有效规模，防止分母骤缩）
+            aum_prev_yi = 0.0
+            full_pool_for_aum = set(expected_codes) | set(exempt_halt_codes) | set(row_by_code.keys())
+            for code in full_pool_for_aum:
+                rr_a = row_by_code.get(code)
+                if rr_a is not None and _is_finite(rr_a.get("_aum_prev_yi")) and float(rr_a["_aum_prev_yi"]) > 0:
+                    aum_prev_yi += float(rr_a["_aum_prev_yi"])
+                elif code in last_valid_aum_by_code:
+                    prev_d_a, prev_aum = last_valid_aum_by_code[code]
+                    if 0 < _signed_days(prev_d_a, d) <= 15:
+                        aum_prev_yi += prev_aum
+
+            # 推进每只 ETF 最新有效规模缓存（供下一交易日停牌/缺失时保底，严格只用当日或此前数据）
+            for r in day_rows:
+                if _is_finite(r.get("_S_yi")) and float(r["_S_yi"]) > 0 and _is_finite(r.get("_nav_eff")) and float(r["_nav_eff"]) > 0:
+                    last_valid_aum_by_code[r["code"]] = (d, float(r["_S_yi"]) * float(r["_nav_eff"]))
+                elif _is_finite(r.get("_aum_prev_yi")) and float(r["_aum_prev_yi"]) > 0:
+                    last_valid_aum_by_code[r["code"]] = (d, float(r["_aum_prev_yi"]))
+
             day_scale = _compute_adaptive_thresholds(
                 auto_enabled=auto_calibrate,
                 static_cfg=self.thresholds,
@@ -1403,8 +1710,9 @@ class NationalTeamAnalyzer:
             )
             self.latest_scale = day_scale
 
-            # 3. 聚合 9 情景全池 & 8 宽基组（严格未舍入先按路径求和再取 min/center/max！）
+            # 3. 聚合 9 情景全池 & 双时钟（实名锚时钟 + 结构锚时钟独立追踪，即使 MARKET_PRELIM 未出份额日也保持双时钟准确）
             inv_map_d = day_etf_inv.get(d, {})
+            pit_map_d = day_pit_info.get(d, {})
             has_flow_rows = any(r.get("_F_yi") is not None for r in day_rows)
             tot_scen_sums = {k: 0.0 for k in grid_keys}
             m4_total_raw = 0.0
@@ -1412,6 +1720,29 @@ class NationalTeamAnalyzer:
             direct_cap_active = False
             anchor_dates_used: set[str] = set()
             anchor_ages_used: list[int] = []
+            named_anchor_dates_used: set[str] = set()
+            named_anchor_ages_used: list[int] = []
+            struct_anchor_dates_used: set[str] = set()
+            struct_anchor_ages_used: list[int] = []
+
+            for r in day_rows:
+                pi_r = pit_map_d.get(r["code"])
+                if not pi_r:
+                    continue
+                if pi_r["anchor_status"] == "STRUCT_ONLY":
+                    direct_cap_active = True
+                if pi_r.get("anchor_report_date"):
+                    ard = pi_r["anchor_report_date"]
+                    anchor_dates_used.add(ard)
+                    anchor_ages_used.append(max(0, _signed_days(ard, d)))
+                if pi_r.get("named_report_date"):
+                    named_anchor_dates_used.add(pi_r["named_report_date"])
+                    if pi_r.get("named_age_days") is not None:
+                        named_anchor_ages_used.append(int(pi_r["named_age_days"]))
+                if pi_r.get("struct_report_date"):
+                    struct_anchor_dates_used.add(pi_r["struct_report_date"])
+                    if pi_r.get("struct_age_days") is not None:
+                        struct_anchor_ages_used.append(int(pi_r["struct_age_days"]))
 
             if has_flow_rows:
                 for r in day_rows:
@@ -1423,12 +1754,6 @@ class NationalTeamAnalyzer:
                         tot_scen_sums[gk] += iv["_scen_dF"].get(gk, 0.0)
                     m4_total_raw += iv["_m4_dF_raw"]
                     rev_total_raw += iv["_rev_raw"]
-                    if iv["anchor_status"] == "STRUCT_ONLY":
-                        direct_cap_active = True
-                    if iv.get("anchor_report_date"):
-                        ard = iv["anchor_report_date"]
-                        anchor_dates_used.add(ard)
-                        anchor_ages_used.append(max(0, _signed_days(ard, d)))
 
                 F_center_raw = tot_scen_sums[center_key]
                 F_min_raw = min(tot_scen_sums.values())
@@ -1443,12 +1768,27 @@ class NationalTeamAnalyzer:
             T_m = float(day_scale["T_m"])
             T_s = float(day_scale["T_s"])
 
-            # 仅对已完备 VERIFIED 日推进历史标尺序列与连买/连卖记忆
+            # 核心池当日估算净额与同步计数（供 Layer 2 新通道旁路分支与方向层使用）
+            core_rows_d = [r for r in day_rows if self._is_huijin_core(r["code"])]
+            core_F_today = sum(
+                float(inv_map_d[r["code"]]["_center_dF_raw"])
+                for r in core_rows_d
+                if r["code"] in inv_map_d and r.get("_F_yi") is not None
+            )
+            core_sync_buy_today = sum(
+                1
+                for r in core_rows_d
+                if r["code"] in inv_map_d
+                and r.get("_F_yi") is not None
+                and (float(inv_map_d[r["code"]]["_center_dF_raw"]) >= 1.0 or float(r["_F_yi"]) >= 2.0)
+            )
+
+            # 仅对已完备 VERIFIED 日推进历史标尺与连买/连卖；非 VERIFIED 日必须重置 streak 并按严格交易日槽位记 None！
             if data_stage == "VERIFIED" and F_center_raw is not None and F_min_raw is not None and F_max_raw is not None:
                 if aum_prev_yi > 500.0:
                     hist_nt_ratios.append(abs(F_center_raw) / aum_prev_yi)
-                rolling5_F.append(F_center_raw)
-                cum5 = sum(rolling5_F[-5:])
+                rolling_F_slots.append(F_center_raw)
+                rolling_core_F_slots.append(core_F_today)
                 if F_center_raw >= 0.45 * T_m and F_min_raw > 0.0:
                     buy_streak += 1
                     sell_streak = 0
@@ -1459,13 +1799,65 @@ class NationalTeamAnalyzer:
                     buy_streak = 0
                     sell_streak = 0
             else:
-                cum5 = sum(rolling5_F[-5:]) if rolling5_F else 0.0
+                buy_streak = 0
+                sell_streak = 0
+                rolling_F_slots.append(None)
+                rolling_core_F_slots.append(None)
+
+            cum5 = sum(x for x in rolling_F_slots[-5:] if x is not None)
+            cum20 = sum(x for x in rolling_F_slots[-20:] if x is not None)
+            core_cum5 = sum(x for x in rolling_core_F_slots[-5:] if x is not None)
 
             streak_info = {
                 "buy_streak": buy_streak,
                 "sell_streak": sell_streak,
                 "nt_5d_yi": round(cum5, 1),
+                "nt_20d_yi": round(cum20, 1),
             }
+
+            # Layer 2 前置计算：严格 PIT 短窗官方已执行 ETF 事件、未截断对照残差 R_ff、以及 <5% 三阶段新通道候选
+            active_official_events = resolve_active_official_events(
+                trade_date=d,
+                dates_sorted=dates_sorted,
+                date_to_idx=date_to_idx,
+                announcements=all_pit_announcements,
+                window_trading_days=5,
+            )
+            r_ff_info = (
+                compute_untruncated_control_residual(
+                    day_rows=day_rows,
+                    inv_map=inv_map_d,
+                    q_by_idx=day_q_by_idx.get(d, {}),
+                    style_base_by_style=day_style_base.get(d, {}),
+                )
+                if data_stage == "VERIFIED"
+                else {
+                    "available": False,
+                    "r_ff_yi": None,
+                    "r_ff_pct": None,
+                    "n_indices": 0,
+                    "used_style_fallback": False,
+                    "whole_index_surge": False,
+                }
+            )
+            hs300_pos60_d = round(bm_feat.get(("000300", d), {"pos_prev": 0.5})["pos_prev"] * 100.0, 1)
+            clean_q_map_d = {k: v[0] for k, v in day_q_by_idx.get(d, {}).items()}
+            new_channel_candidates = (
+                detect_new_channel_candidates(
+                    day_rows=day_rows,
+                    pit_info=day_pit_info.get(d, {}),
+                    etf_map=self.etf_map,
+                    active_official_events=active_official_events,
+                    core_F_yi=core_F_today,
+                    core_cum5_yi=core_cum5,
+                    core_sync_buy=core_sync_buy_today,
+                    T_s=T_s,
+                    hs300_pos60_prev=hs300_pos60_d,
+                    clean_q_by_idx=clean_q_map_d,
+                )
+                if data_stage == "VERIFIED"
+                else []
+            )
 
             log_obj = self._build_daily_log(
                 trade_date=d,
@@ -1493,7 +1885,15 @@ class NationalTeamAnalyzer:
                 cold_start_broken_anchor=cold_start_broken_anchor,
                 anchor_dates_used=anchor_dates_used,
                 anchor_ages_used=anchor_ages_used,
+                named_anchor_dates_used=named_anchor_dates_used,
+                named_anchor_ages_used=named_anchor_ages_used,
+                struct_anchor_dates_used=struct_anchor_dates_used,
+                struct_anchor_ages_used=struct_anchor_ages_used,
                 streak_info=streak_info,
+                rolling_F_slots=list(rolling_F_slots),
+                active_official_events=active_official_events,
+                r_ff_info=r_ff_info,
+                new_channel_candidates=new_channel_candidates,
                 grid_keys=grid_keys,
                 center_key=center_key,
             )
@@ -1513,6 +1913,7 @@ class NationalTeamAnalyzer:
             daily_logs=logs_to_write,
             min_log_date=min_log_date,
             inventory_rows=inventory_rows_to_write,
+            lease_owner_id=lease_owner_id,
         )
 
     def _build_daily_log(
@@ -1543,7 +1944,15 @@ class NationalTeamAnalyzer:
         cold_start_broken_anchor: bool,
         anchor_dates_used: set[str],
         anchor_ages_used: list[int],
+        named_anchor_dates_used: set[str],
+        named_anchor_ages_used: list[int],
+        struct_anchor_dates_used: set[str],
+        struct_anchor_ages_used: list[int],
         streak_info: dict[str, Any],
+        rolling_F_slots: list[float | None],
+        active_official_events: list[dict[str, Any]],
+        r_ff_info: dict[str, Any],
+        new_channel_candidates: list[dict[str, Any]],
         grid_keys: list[str],
         center_key: str,
     ) -> dict[str, Any]:
@@ -1687,7 +2096,7 @@ class NationalTeamAnalyzer:
                 is_pure_rotation = abs(F_center_raw) <= 0.30 * (G_in + G_out) and abs(F_center_raw) < T_s
 
             if is_pure_rotation:
-                verdict_code, verdict_label = "ROTATION", "疑似跨宽基调仓"
+                verdict_code, verdict_label = "ROTATION", "跨宽基资金分化/疑似调仓"
             elif F_center_raw >= T_s and F_min_raw >= 0.65 * T_m:
                 verdict_code, verdict_label = "STRONG_BUY", "疑似大额护盘买入"
             elif F_center_raw <= -T_s and F_max_raw <= -0.65 * T_m:
@@ -1700,7 +2109,7 @@ class NationalTeamAnalyzer:
             elif (F_min_raw < 0.0 < F_max_raw) and abs(F_center_raw) >= T_m:
                 verdict_code, verdict_label = "UNCERTAIN", "情景跨零分歧 · 待观察"
             else:
-                verdict_code, verdict_label = "QUIET", "平静观望"
+                verdict_code, verdict_label = "QUIET", "未见显著可识别信号"
         else:
             # 未核实日（MARKET_PRELIM / SHARES_PARTIAL）严禁进入正式方向告警
             if (hs300_pos60_prev <= 40.0 or market_pct <= -0.50) and market_pct <= 0.50:
@@ -1879,15 +2288,16 @@ class NationalTeamAnalyzer:
                     "detail": f"高控盘宽基相对同精确指数低控盘对照池的超额申赎率中位数为 {ctl_res_pct:+.2f}%（覆盖 {len(idx_medians)} 个精确跟踪指数），用于剥离全市场共因。",
                 }
 
-        # --- 灯 4: primary_efficiency (15%)，动态高证据池 E_t^hi（空集回退 12 核），仅真实成交额 ---
+        # --- 灯 4: primary_efficiency (15%)，改口为「一级集中度参考（散户否决参考）」，仅真实成交额 ---
+        E_core: float | None = None
         if data_stage != "VERIFIED" or F_center_raw is None:
             lamp4 = {
                 "id": "primary_efficiency",
-                "name": "真实申赎-成交效率",
+                "name": "一级集中度参考（散户否决参考）",
                 "state": "na",
                 "score": 0.0,
                 "value_text": "待份额核实",
-                "threshold_text": "温和 ≥38% / 强信号 ≥50%",
+                "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
                 "detail": "官方份额尚未全部核实，灯4置空（0贡献、不重归一化）。",
             }
         else:
@@ -1909,11 +2319,11 @@ class NationalTeamAnalyzer:
             if not eff_rows:
                 lamp4 = {
                     "id": "primary_efficiency",
-                    "name": "真实申赎-成交效率",
+                    "name": "一级集中度参考（散户否决参考）",
                     "state": "na",
                     "score": 0.0,
                     "value_text": "无真实成交额(估算降级)",
-                    "threshold_text": "温和 ≥38% / 强信号 ≥50%",
+                    "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
                     "detail": "当日高证据核心池成交额为估算降级值，灯4显式置空（0贡献、不重归一化）。",
                 }
             else:
@@ -1924,25 +2334,27 @@ class NationalTeamAnalyzer:
                 if above_noise and E_core >= 0.50:
                     l4_state = "buy" if F_center_raw > 0 else "sell"
                     l4_score = round(_clamp(84.0 + (E_core - 0.50) * 50.0, 84.0, 100.0), 1)
-                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级申赎-成交效率达 {E_core*100:.1f}%（超90%分位线50%），大资金集中一级申赎特征显著。"
+                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，显著高于散户混战底线(15%)，仅作集中度参考与否决校验，不作独立身份确认。"
                 elif above_noise and E_core >= 0.38:
                     l4_state = "buy" if F_center_raw > 0 else "sell"
                     l4_score = round(_clamp(62.0 + (E_core - 0.38) / 0.12 * 22.0, 62.0, 84.0), 1)
-                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级申赎-成交效率 {E_core*100:.1f}%（超75%分位线38%），显著高于散户混战换手态。"
+                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，高于常态换手区间（散户否决底线 15%）。"
                 else:
                     l4_state = "neutral"
                     l4_score = round(_clamp((E_core / 0.38) * 38.0, 12.0, 42.0), 1)
-                    if not above_noise and E_core >= 0.38:
-                        l4_detail = f"高证据核心池效率 {E_core*100:.1f}%，但当日估算净额仅 {nt_mid:+.1f}亿（低于噪声门槛 0.45*T_m），保持中性防止缩量噪声误报。"
+                    if above_noise and E_core < 0.15:
+                        l4_detail = f"高证据核心池一级效率 E={E_core*100:.1f}% < 15%，触发 Layer 2 散户混战底线否决阀。"
+                    elif not above_noise and E_core >= 0.38:
+                        l4_detail = f"高证据核心池一级集中度 {E_core*100:.1f}%，但当日估算净额仅 {nt_mid:+.1f}亿（低于噪声门槛 0.45*T_m），保持中性防止缩量噪声误报。"
                     else:
-                        l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）申赎-成交效率 {E_core*100:.1f}%，处于常态换手区间。"
+                        l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，处于常态换手区间。"
                 lamp4 = {
                     "id": "primary_efficiency",
-                    "name": "真实申赎-成交效率",
+                    "name": "一级集中度参考（散户否决参考）",
                     "state": l4_state,
                     "score": l4_score,
-                    "value_text": f"效率 {E_core*100:.1f}% ({len(eff_rows)}核)",
-                    "threshold_text": "温和 ≥38% / 强信号 ≥50%",
+                    "value_text": f"集中度 {E_core*100:.1f}% ({len(eff_rows)}核)",
+                    "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
                     "detail": l4_detail,
                 }
 
@@ -2070,6 +2482,42 @@ class NationalTeamAnalyzer:
             for r in sorted_etfs[:6]
         ]
 
+        named_anchor_rd = max(named_anchor_dates_used) if named_anchor_dates_used else None
+        named_anchor_age = (
+            round(sum(named_anchor_ages_used) / len(named_anchor_ages_used))
+            if named_anchor_ages_used
+            else None
+        )
+        struct_anchor_rd = max(struct_anchor_dates_used) if struct_anchor_dates_used else None
+        struct_anchor_age = (
+            round(sum(struct_anchor_ages_used) / len(struct_anchor_ages_used))
+            if struct_anchor_ages_used
+            else None
+        )
+
+        # === Layer 2 独立方向引擎（不修改 Layer 1 保守估算金额）===
+        direction_layer = evaluate_direction_layer(
+            trade_date=trade_date,
+            data_stage=data_stage,
+            verdict_code=verdict_code,
+            F_center_raw=F_center_raw,
+            F_min_raw=F_min_raw,
+            F_max_raw=F_max_raw,
+            T_m=T_m,
+            T_s=T_s,
+            core_rows=core_pool_rows,
+            inv_map=inv_map,
+            r_ff_info=r_ff_info,
+            E_core=E_core,
+            active_official_events=active_official_events,
+            new_channel_candidates=new_channel_candidates,
+            rolling_history=rolling_F_slots,
+            direct_cap_active=direct_cap_active,
+            named_anchor_age_days=named_anchor_age,
+            hs300_pos60_prev=hs300_pos60_prev,
+            hs300_pct=market_pct,
+        )
+
         auto_summary = self._build_concise_summary(
             verdict_code=verdict_code,
             data_stage=data_stage,
@@ -2084,10 +2532,12 @@ class NationalTeamAnalyzer:
             missing_core_codes=missing_core_codes,
             tail_badge=tail_badge,
             rev_total_yi=rev_total_yi,
+            direction_layer=direction_layer,
         )
 
         meta = {
-            "estimator_version": "v4.0",
+            "estimator_version": "v4.1",
+            "engine_revision": "v4.1",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2096,6 +2546,10 @@ class NationalTeamAnalyzer:
             "missing_core_codes": missing_core_codes,
             "anchor_report_date": max(anchor_dates_used) if anchor_dates_used else None,
             "anchor_age_days": round(sum(anchor_ages_used) / len(anchor_ages_used)) if anchor_ages_used else None,
+            "named_anchor_report_date": named_anchor_rd,
+            "named_anchor_age_days": named_anchor_age,
+            "struct_anchor_report_date": struct_anchor_rd,
+            "struct_anchor_age_days": struct_anchor_age,
             "has_rotation": has_rotation,
             "rotation_matched_yi": rotation_matched_yi,
             "feature_mask": [l["id"] for l in lamps if l["state"] != "na"],
@@ -2105,6 +2559,14 @@ class NationalTeamAnalyzer:
             "direct_inst_cap_active": direct_cap_active,
             "cold_start_broken_anchor": cold_start_broken_anchor,
             "aum_prev_yi": day_scale.get("aum_prev_yi"),
+            "evidence_tier": direction_layer["evidence_tier"],
+            "evidence_badge": direction_layer["evidence_badge"],
+            "direction_layer": direction_layer,
+            "new_channel_candidates": new_channel_candidates,
+            "official_events_active": active_official_events,
+            "r_ff_yi": r_ff_info.get("r_ff_yi"),
+            "r_ff_pct": r_ff_info.get("r_ff_pct"),
+            "E_core": round(E_core, 4) if E_core is not None else None,
         }
 
         return {
@@ -2210,6 +2672,7 @@ class NationalTeamAnalyzer:
         missing_core_codes: list[str],
         tail_badge: dict[str, Any],
         rev_total_yi: float,
+        direction_layer: dict[str, Any] | None = None,
     ) -> str:
         if data_stage != "VERIFIED" or nt_mid is None or total_net is None:
             warn_txt = (
@@ -2221,11 +2684,22 @@ class NationalTeamAnalyzer:
 
         tail_txt = f"；{tail_badge['label']}" if tail_badge.get("active") else ""
         rev_txt = f"（当日含定期报告底牌库存校准修订 {rev_total_yi:+.1f}亿份，不计入当日交易）" if abs(rev_total_yi) >= 0.5 else ""
+        dl = direction_layer or {}
+        l2_notes: list[str] = []
+        if dl.get("official_events_active"):
+            ents = "、".join(sorted({str(e.get("entity") or "官方") for e in dl["official_events_active"]}))
+            l2_notes.append(f"近5日存在已执行官方ETF事件({ents})")
+        if dl.get("has_new_channel_anomaly"):
+            nc_est = dl.get("new_channel_est_yi", 0.0)
+            l2_notes.append(f"低基数新通道异动候选(并列估算 +{nc_est:.1f}亿)")
+        if dl.get("conflict_reasons"):
+            l2_notes.append("证据冲突：" + "；".join(dl["conflict_reasons"]))
+        l2_txt = f"；{'；'.join(l2_notes)}" if l2_notes else ""
 
         if verdict_code == "ROTATION":
-            return f"国家队资金在宽基间显著切换（{rotation_desc}），净估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}]，全宽基池 {total_net:+.1f}亿{tail_txt}。{rev_txt}"
+            return f"宽基间显著分化/疑似调仓（{rotation_desc}），净估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}]，全宽基池 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
         if verdict_code == "UNCERTAIN":
-            return f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，暂不作单边定性；全池净申赎 {total_net:+.1f}亿{tail_txt}。{rev_txt}"
+            return f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，暂不作单边定性；全池净申赎 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
 
         streak_txt = ""
         if streak_info.get("buy_streak", 0) >= 3:
@@ -2235,5 +2709,5 @@ class NationalTeamAnalyzer:
 
         return (
             f"国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
-            f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{streak_txt}{tail_txt}。{rev_txt}"
+            f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from datetime import datetime
 from typing import Any, Literal
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.autostart import get_autostart_info, is_autostart_enabled, normalize_schedule_time, set_autostart
+from src.autostart import get_autostart_info, normalize_schedule_time, set_autostart
 from src.config import WEB_DIR, load_watchlist
 from src.db import Database
 from src.notifier import send_test_channel, validate_webhook_url
@@ -59,8 +60,6 @@ class SettingsUpdateRequest(BaseModel):
     auto_calibrate_thresholds: bool | None = None
     scale_bs_pct: float | None = Field(default=None, ge=0.40, le=1.00)
     alert_flow_yi: float | None = Field(default=None, ge=10.0, le=2000.0)
-    alert_score_min: float | None = Field(default=None, ge=0.0, le=100.0)
-    alert_active_lamps_min: int | None = Field(default=None, ge=1, le=5)
     auto_start_enabled: bool | None = None
     auto_schedule_time: str | None = None
     backfill_days: int | None = Field(default=None, ge=30, le=1300)
@@ -96,7 +95,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.0.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.1.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -109,6 +108,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
     def api_status() -> dict[str, Any]:
         st = sync_service.get_status()
         ai = get_autostart_info()
+        st["app_id"] = "GJDJK"
+        st["engine_revision"] = "v4.1"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -143,8 +144,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         effective_scope = "ALL" if (flow_scope != "GROUP" or not sel_group_id or sel_group_id == "SOE") else "GROUP"
 
         latest = db.get_daily_log(trade_date) if trade_date else db.get_latest_daily_log()
+        as_of_date = latest["trade_date"] if latest else None
         all_logs = db.get_daily_logs(limit=1500)
-        chronological = list(reversed(all_logs))
+        chronological_full = list(reversed(all_logs))
+        # 修复 B8：查询历史 trade_date 时，趋势图与 5/20/60/250/1250 日窗口统计严格截断至 as_of_date（杜绝未来数据渗入历史视图）
+        chronological = (
+            [x for x in chronological_full if x["trade_date"] <= as_of_date]
+            if as_of_date
+            else chronological_full
+        )
         trend_slice = chronological[-days:] if len(chronological) > days else chronological
 
         sel_bm_rows = {r["trade_date"]: r for r in db.get_all_benchmarks(benchmark, limit=None)}
@@ -175,6 +183,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 cum_nt_mid = round(cum_nt_mid + bar_nt_mid, 2)
 
             bm_r = sel_bm_rows.get(d) or {}
+            lg_meta = lg.get("meta") or {}
             trend.append(
                 {
                     "trade_date": d,
@@ -194,6 +203,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "verdict_code": lg.get("verdict_code"),
                     "verdict_label": lg.get("verdict_label"),
                     "nt_confidence": lg.get("nt_confidence"),
+                    "evidence_tier": lg_meta.get("evidence_tier"),
                 }
             )
 
@@ -201,6 +211,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             sub = [x for x in chronological[-n:] if x.get("total_net_flow_yi") is not None]
             return {
                 "days": len(sub),
+                "as_of_date": as_of_date,
                 "net_flow_yi": round(sum(x["total_net_flow_yi"] for x in sub), 1),
                 "nt_mid_yi": round(sum((x.get("nt_est_mid_yi") or 0.0) for x in sub), 1),
                 "buy_days": sum(1 for x in sub if x.get("verdict_code") in ("STRONG_BUY", "MODERATE_BUY")),
@@ -228,8 +239,36 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         available_dates = [x["trade_date"] for x in all_logs]
         latest_benchmarks = db.get_benchmarks_by_date(latest["trade_date"]) if latest else {}
 
+        # 池外宽基异动雷达（仅观察，不计入国家队估算金额；严格截断至 as_of_date）
+        radar_raw = db.get_aux_events("OUT_OF_POOL_RADAR", until_date=as_of_date, limit=30)
+        radar_items: list[dict[str, Any]] = []
+        radar_date: str | None = None
+        if radar_raw:
+            radar_date = radar_raw[0].get("event_date") or radar_raw[0].get("published_at")
+            for ev in radar_raw:
+                ev_d = ev.get("event_date") or ev.get("published_at")
+                if ev_d != radar_date:
+                    continue
+                p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                d_sh_yi = p.get("share_delta_yi") if p.get("share_delta_yi") is not None else p.get("delta_shares_yi")
+                rel_p = p.get("rel_change_pct") if p.get("rel_change_pct") is not None else p.get("rel_pct")
+                radar_items.append(
+                    {
+                        "trade_date": radar_date,
+                        "code": ev.get("code"),
+                        "name": p.get("name") or ev.get("code"),
+                        "exchange": p.get("exchange") or ev.get("source") or "",
+                        "delta_shares_yi": d_sh_yi,
+                        "total_shares_yi": p.get("total_shares_yi"),
+                        "rel_pct": rel_p,
+                        "title": ev.get("title") or "",
+                    }
+                )
+        active_official_events = ((latest or {}).get("meta") or {}).get("official_events_active") or []
+
         return {
             "latest": latest,
+            "as_of_date": as_of_date,
             "latest_benchmarks": latest_benchmarks,
             "etf_details": etf_details,
             "trend": trend,
@@ -248,6 +287,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             "groups_meta": cfg.get("groups", []),
             "etf_total_count": len(etfs_cfg),
             "core_pool_count": core_pool_count,
+            "out_of_pool_radar": {"trade_date": radar_date, "items": radar_items},
+            "active_official_events": active_official_events,
             "recent_announcements": db.get_announcements(limit=5),
             "sync_status": sync_service.get_status(),
         }
@@ -352,7 +393,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.0)",
+            "# A股国家队动向每日监控日志 (v4.1)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
@@ -455,18 +496,33 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         struct_rds = sorted({s["report_date"] for s in struct_latest.values()}, reverse=True)
         latest_struct_rd = struct_rds[0] if struct_rds else None
 
-        anchor_age_days: int | None = None
-        ref_rd = max(latest_rd or "", latest_struct_rd or "")
-        if ref_rd:
+        # 双时钟：独立追踪实名 Top-10 锚龄与 cyrjg 结构锚龄（绝不混用单一时钟掩盖实名过期）
+        def _calc_age_days(rd_str: str | None) -> int | None:
+            if not rd_str:
+                return None
             try:
-                anchor_age_days = max(0, (datetime.now() - datetime.strptime(ref_rd, "%Y-%m-%d")).days)
+                return max(0, (datetime.now() - datetime.strptime(rd_str, "%Y-%m-%d")).days)
             except Exception:
-                anchor_age_days = None
+                return None
+
+        named_anchor_age_days = _calc_age_days(latest_rd)
+        struct_anchor_age_days = _calc_age_days(latest_struct_rd)
+        anchor_age_days = named_anchor_age_days if named_anchor_age_days is not None else struct_anchor_age_days
+
+        gross_flows_latest = db.get_latest_gross_flows_by_code()
+        feeder_quarterly = db.get_aux_events("FEEDER_QUARTERLY", limit=500)
+        cand_precise_label = "北京诚旸投资（诚通旗下平台·私募产品资金权属待核）"
+
+        def _norm_cand_label(lbl: str | None) -> str:
+            s = str(lbl or "").strip()
+            if not s or s == "北京诚旸投资(观察)":
+                return cand_precise_label
+            return s
 
         tier_labels = {
             "A_HUIJIN": "Tier A · 中央汇金",
             "B_POLICY": "Tier B · 政策国家队",
-            "B_CANDIDATE": "观察候选 · 北京诚旸",
+            "B_CANDIDATE": "观察候选 · 北京诚旸（诚通旗下平台·私募资金权属待核）",
             "C_LONGTERM": "Tier C · 社保养老",
         }
 
@@ -499,6 +555,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 tier_val_sum[tier] = round(tier_val_sum[tier] + est_val, 2)
 
             if tier == "B_CANDIDATE":
+                item_out["entity_label"] = _norm_cand_label(item_out.get("entity_label"))
                 candidate_holders.append(item_out)
                 continue
             if tier == "C_LONGTERM":
@@ -552,6 +609,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
             st = struct_latest.get(code)
             iv = inv_latest.get(code)
+            gf = gross_flows_latest.get(code)
             dual_anchor_etfs.append(
                 {
                     "code": code,
@@ -575,7 +633,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "holders_candidate": [
                         {
                             "entity_tier": "B_CANDIDATE",
-                            "entity_label": x.get("entity_label") or "北京诚旸投资(观察)",
+                            "entity_label": _norm_cand_label(x.get("entity_label")),
                             "holder_name": x.get("holder_name"),
                             "hold_ratio": x.get("hold_ratio"),
                             "hold_shares_yi": round(float(x["hold_shares"]) / 1e8, 2) if x.get("hold_shares") else None,
@@ -606,6 +664,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "h_low_yi": round(float(iv["h_low_yi"]), 2) if (iv and iv.get("h_low_yi") is not None) else None,
                     "h_high_yi": round(float(iv["h_high_yi"]), 2) if (iv and iv.get("h_high_yi") is not None) else None,
                     "total_shares_yi": round(latest_sh_map[code], 2) if code in latest_sh_map else None,
+                    "gross_flow_period": gf.get("report_date") if gf else None,
+                    "gross_purchase_yi": gf.get("period_creation_yi") if gf else None,
+                    "gross_redemption_yi": gf.get("period_redemption_yi") if gf else None,
+                    "gross_offset_kc": gf.get("offset_ratio") if gf else None,
+                    "gross_reconciled_ok": gf.get("reconciled_ok") if gf else None,
                 }
             )
         dual_anchor_etfs.sort(
@@ -616,12 +679,28 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
         )
 
+        # 汇总最新同一季报期的总申赎与平均抵消率 K/C（来自 eastmoney_gmbd，避免跨季混加）
+        gf_latest_period = max((g["report_date"] for g in gross_flows_latest.values()), default=None)
+        gf_same_period = [
+            g for g in gross_flows_latest.values() if gf_latest_period and g.get("report_date") == gf_latest_period
+        ]
+        gf_vals = [g for g in gf_same_period if g.get("offset_ratio") is not None]
+        gf_tot_buy = round(sum(float(g.get("period_creation_yi") or 0.0) for g in gf_same_period), 1)
+        gf_tot_red = round(sum(float(g.get("period_redemption_yi") or 0.0) for g in gf_same_period), 1)
+        gf_tot_k = round(min(gf_tot_buy, gf_tot_red), 1)
+        gf_tot_c = round(max(gf_tot_buy, gf_tot_red), 1)
+        gf_agg_kc = round(gf_tot_k / gf_tot_c, 4) if gf_tot_c > 0 else None
+
         return {
             "latest_report_date": latest_rd,
             "latest_struct_report_date": latest_struct_rd,
             "struct_covered_etfs": len(struct_latest),
             "last_fetched_at": fetched_dates[0] if fetched_dates else None,
             "anchor_age_days": anchor_age_days,
+            "named_anchor_report_date": latest_rd,
+            "named_anchor_age_days": named_anchor_age_days,
+            "struct_anchor_report_date": latest_struct_rd,
+            "struct_anchor_age_days": struct_anchor_age_days,
             "period_count": len(all_periods),
             "available_periods": all_periods,
             "total_nt_value_yi": round(total_est_yi, 2),
@@ -632,6 +711,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             "candidate_holders": sorted(candidate_holders, key=lambda x: float(x.get("hold_ratio") or 0.0), reverse=True),
             "longterm_holders": sorted(longterm_holders, key=lambda x: float(x.get("hold_ratio") or 0.0), reverse=True),
             "dual_anchor_etfs": dual_anchor_etfs,
+            "gross_flows_summary": {
+                "latest_period": gf_latest_period,
+                "covered_etfs": len(gf_same_period),
+                "total_purchase_yi": gf_tot_buy,
+                "total_redemption_yi": gf_tot_red,
+                "aggregate_offset_kc": gf_agg_kc,
+                "valid_kc_count": len(gf_vals),
+            },
+            "feeder_quarterly": feeder_quarterly,
             "weight_overrides": db.get_nt_weight_overrides(),
         }
 
@@ -658,6 +746,50 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         old_auto = bool(cur_settings.get("auto_calibrate_thresholds", True))
         old_bs = round(float(cur_settings.get("scale_bs_pct", 0.65)), 2)
         old_alert_flow = float(cur_settings.get("alert_flow_yi", 150.0))
+
+        # 修复 B4：修改标尺类设置前先检测并发锁，若后台同步或重算正在占用则直接返回 HTTP 409 Conflict，不写入半截设置
+        cand_auto = bool(payload["auto_calibrate_thresholds"]) if "auto_calibrate_thresholds" in payload else old_auto
+        auto_changed = "auto_calibrate_thresholds" in payload and cand_auto != old_auto
+        bs_changed = "scale_bs_pct" in payload and abs(round(float(payload["scale_bs_pct"]), 2) - old_bs) >= 0.01
+        manual_flow_changed = (
+            (not cand_auto)
+            and "alert_flow_yi" in payload
+            and abs(float(payload["alert_flow_yi"]) - old_alert_flow) >= 0.1
+        )
+        scale_mutated = auto_changed or bs_changed or manual_flow_changed
+        if scale_mutated and sync_service.is_busy():
+            raise HTTPException(
+                status_code=409,
+                detail="当前有同步或标尺重算任务正在运行，请稍后重试修改标尺设置",
+            )
+
+        recompute_msg = ""
+        if scale_mutated:
+            # 原子持锁保存标尺设置并执行历史重算，消除 is_busy() 与 recompute_with_lock() 之间的竞态窗口；
+            # 若持锁失败返回 busy，本请求未写入任何配置，严禁用陈旧 cur_settings 回滚覆盖其他并发写入者！
+            rec_res = sync_service.recompute_with_lock(settings_patch=payload)
+            if rec_res.get("status") == "busy":
+                raise HTTPException(
+                    status_code=409,
+                    detail=rec_res.get("message") or "当前有同步或标尺重算任务正在运行，请稍后重试修改标尺设置",
+                )
+            if rec_res.get("status") != "ok":
+                raise HTTPException(
+                    status_code=500,
+                    detail=rec_res.get("message") or "按新标尺重算历史日志失败，标尺设置已回滚",
+                )
+            saved = rec_res.get("settings") or db.get_settings()
+            recompute_msg = rec_res.get("message", "")
+        else:
+            # 非标尺修改仅写入未触碰标尺的变更项，避免并发整表单保存时用旧表单里的 scale_bs_pct 覆盖刚提交的新标尺
+            non_scale_patch = {
+                k: v
+                for k, v in payload.items()
+                if k not in ("auto_calibrate_thresholds", "scale_bs_pct")
+                and (k != "alert_flow_yi" or cand_auto)
+            }
+            saved = db.update_settings(non_scale_patch) if non_scale_patch else db.get_settings()
+
         if "auto_start_enabled" in payload or "auto_schedule_time" in payload:
             ai_cur = get_autostart_info()
             target_enabled = bool(
@@ -675,26 +807,18 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 ok, msg = set_autostart(target_enabled, schedule_time=target_time)
                 autostart_msg = msg
                 if not ok:
-                    payload["auto_start_enabled"] = is_autostart_enabled()
-        saved = db.update_settings(payload)
+                    ai_real = get_autostart_info()
+                    revert_sched: dict[str, Any] = {"auto_start_enabled": ai_real["enabled"]}
+                    if ai_real.get("schedule_time"):
+                        revert_sched["auto_schedule_time"] = ai_real["schedule_time"]
+                    elif "auto_schedule_time" in cur_settings:
+                        revert_sched["auto_schedule_time"] = cur_settings["auto_schedule_time"]
+                    saved = db.update_settings(revert_sched)
+
         ai = get_autostart_info()
         saved["auto_start_enabled"] = ai["enabled"]
         saved["auto_schedule_time"] = ai["schedule_time"] if ai["enabled"] else normalize_schedule_time(saved.get("auto_schedule_time"), "22:30")
         saved["autostart_info"] = ai
-        recompute_msg = ""
-        new_auto = bool(saved.get("auto_calibrate_thresholds", True))
-        auto_changed = "auto_calibrate_thresholds" in payload and new_auto != old_auto
-        bs_changed = "scale_bs_pct" in payload and abs(round(float(payload["scale_bs_pct"]), 2) - old_bs) >= 0.01
-        manual_flow_changed = (
-            (not new_auto)
-            and "alert_flow_yi" in payload
-            and abs(float(payload["alert_flow_yi"]) - old_alert_flow) >= 0.1
-        )
-        if auto_changed or bs_changed or manual_flow_changed:
-            dates = sorted(db.get_log_stages().keys())
-            if dates:
-                rec_res = sync_service.recompute_with_lock(min_log_date=dates[0])
-                recompute_msg = rec_res.get("message", "")
         saved["current_scale"] = sync_service.analyzer.get_current_scale()
         return {
             "status": "ok",

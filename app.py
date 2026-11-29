@@ -52,7 +52,10 @@ def _is_already_running(port: int) -> bool:
         s = requests.Session()
         s.trust_env = False
         r = s.get(f"http://127.0.0.1:{port}/api/status", timeout=1.5)
-        return r.status_code == 200
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        return isinstance(data, dict) and data.get("app_id") == "GJDJK"
     except Exception:
         return False
 
@@ -119,10 +122,15 @@ def main() -> None:
         import webview  # noqa: F401
         from src.config import WEB_DIR, load_watchlist
         from src.analyzer import NationalTeamAnalyzer
+        from src.direction_engine import evaluate_direction_layer  # noqa: F401
+        from src.fetchers.holdings_ann import load_policy_events_seed
         from src.fetchers.market import smoke_test_mini_racer_klc
 
         cfg = load_watchlist()
         assert len(cfg.get("etfs", [])) >= 30, "watchlist.yaml missing ETFs"
+        assert len(cfg.get("control_etfs", [])) >= 10, "watchlist.yaml missing control_etfs"
+        seeds = load_policy_events_seed()
+        assert len(seeds) >= 5, "policy_events_seed.yaml missing or empty"
         echarts_file = WEB_DIR / "vendor" / "echarts.min.js"
         assert echarts_file.exists() and echarts_file.stat().st_size > 500_000, f"Missing echarts: {echarts_file}"
         mr_ok, mr_msg = smoke_test_mini_racer_klc(try_live=True)

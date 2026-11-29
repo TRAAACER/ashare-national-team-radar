@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -341,6 +342,59 @@ class Database:
                     status TEXT,
                     message TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS etf_gross_flows (
+                    code TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
+                    period_creation_yi REAL,
+                    period_redemption_yi REAL,
+                    end_shares_yi REAL,
+                    end_nav_yi REAL,
+                    nav_chg_pct REAL,
+                    offset_ratio REAL,
+                    reconciled_ok INTEGER DEFAULT -1,
+                    published_at TEXT NOT NULL,
+                    source TEXT DEFAULT 'eastmoney_gmbd',
+                    updated_at TEXT,
+                    PRIMARY KEY (code, report_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS control_etf_daily (
+                    trade_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT,
+                    exchange TEXT,
+                    group_id TEXT,
+                    exact_index TEXT,
+                    nav REAL,
+                    acc_nav REAL,
+                    nav_pct_chg REAL,
+                    fhsp TEXT DEFAULT '',
+                    total_shares REAL,
+                    share_delta REAL,
+                    net_flow_yi REAL,
+                    flow_status TEXT DEFAULT '',
+                    split_factor REAL DEFAULT 1.0,
+                    share_source TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (trade_date, code)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ctl_date ON control_etf_daily(trade_date);
+                CREATE INDEX IF NOT EXISTS idx_ctl_code_date ON control_etf_daily(code, trade_date);
+
+                CREATE TABLE IF NOT EXISTS etf_aux_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    code TEXT DEFAULT '',
+                    event_date TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    title TEXT DEFAULT '',
+                    payload_json TEXT DEFAULT '{}',
+                    source TEXT DEFAULT '',
+                    updated_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_aux_type_date ON etf_aux_events(event_type, event_date);
+                CREATE INDEX IF NOT EXISTS idx_aux_code_type ON etf_aux_events(code, event_type);
                 """
             )
             # 幂等迁移：平滑升级旧库字段，零数据丢失
@@ -355,7 +409,15 @@ class Database:
             self._ensure_column(conn, "daily_logs", "scale_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "daily_logs", "meta_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "announcements", "event_category", "TEXT DEFAULT '主体股权事件'")
+            self._ensure_column(conn, "announcements", "source", "TEXT DEFAULT 'cninfo'")
+            self._ensure_column(conn, "announcements", "asset_scope", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "announcements", "action", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "announcements", "stage", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "announcements", "target_indices_json", "TEXT DEFAULT '[]'")
+            self._ensure_column(conn, "announcements", "is_executed_etf", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "etf_holdings", "published_at", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "etf_holdings_raw", "pub_date_source", "TEXT DEFAULT 'statutory_fallback'")
+            self._ensure_column(conn, "etf_holder_structure", "pub_date_source", "TEXT DEFAULT 'statutory_fallback'")
 
             # v4.0 首次升级一次性检查：旧库若仍为旧默认值 backfill_days == 250，则一次性升为 1250（后续完全尊重用户手动调整）
             mig_row = conn.execute(
@@ -466,6 +528,24 @@ class Database:
             conn.execute(
                 "DELETE FROM sync_leases WHERE lease_name = ? AND owner_id = ?",
                 (lease_name, owner_id),
+            )
+
+    def is_sync_lease_held_by_other(self, owner_id: str, lease_name: str = "main_sync") -> bool:
+        """快速检查跨进程租约是否被其他存活实例持有（供设置变更 409 预检使用）."""
+        now_dt = datetime.now()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT owner_id, owner_pid, expires_at FROM sync_leases WHERE lease_name = ?",
+                (lease_name,),
+            ).fetchone()
+            if row is None:
+                return False
+            exp_dt = _parse_dt(row["expires_at"])
+            return bool(
+                row["owner_id"] != owner_id
+                and exp_dt is not None
+                and exp_dt > now_dt
+                and _is_pid_alive(int(row["owner_pid"] or 0))
             )
 
     def mark_stale_sync_runs_interrupted(self) -> int:
@@ -909,13 +989,21 @@ class Database:
         daily_logs: list[dict[str, Any]],
         min_log_date: str | None = None,
         inventory_rows: list[dict[str, Any]] | None = None,
+        lease_owner_id: str | None = None,
     ) -> int:
         """
         在单次原子短事务中统一发布派生资金流、逐日库存状态与每日日志，杜绝读到“新明细+旧日志”撕裂状态；
-        清理窗口外旧日志时，同时保护含个人备注或含个人标签的记录（并保留独立 user_notes 表）。
+        清理窗口外旧日志时，同时保护含个人备注或含个人标签的记录（并保留独立 user_notes 表）；
+        若传入 lease_owner_id，事务内校验租约归属防止过期任务覆写新发布结果（B5）。
         """
         now = _now_str()
         with self.connect(immediate=True) as conn:
+            if lease_owner_id is not None:
+                row_l = conn.execute(
+                    "SELECT owner_id FROM sync_leases WHERE lease_name = 'main_sync'"
+                ).fetchone()
+                if row_l is None or row_l["owner_id"] != lease_owner_id:
+                    raise RuntimeError("同步租约已失效或被其他进程接管，中止发布以防覆写")
             self._apply_derived_updates(conn, derived_rows, now)
             if inventory_rows:
                 self._apply_inventory_updates(conn, inventory_rows)
@@ -1145,7 +1233,7 @@ class Database:
 
     # ---------- Announcements ----------
     def upsert_announcements(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """返回本次新入库且尚未通知的公告列表；已存在记录可补全 event_category."""
+        """返回本次新入库且尚未通知的公告列表；已存在记录可补全结构化事件属性与 event_category."""
         if not items:
             return []
         now = _now_str()
@@ -1153,6 +1241,17 @@ class Database:
         with self.connect() as conn:
             for item in items:
                 cat = item.get("event_category") or "主体股权事件"
+                src = str(item.get("source") or "cninfo")
+                asset_scope = str(item.get("asset_scope") or "")
+                action = str(item.get("action") or "")
+                stage = str(item.get("stage") or "")
+                target_indices = item.get("target_indices") or []
+                target_indices_json = (
+                    target_indices
+                    if isinstance(target_indices, str)
+                    else json.dumps(list(target_indices), ensure_ascii=False)
+                )
+                is_exec_etf = int(bool(item.get("is_executed_etf", False)))
                 exists = conn.execute(
                     "SELECT 1 FROM announcements WHERE ann_id = ?", (item["ann_id"],)
                 ).fetchone()
@@ -1160,8 +1259,10 @@ class Database:
                     conn.execute(
                         """
                         INSERT INTO announcements (
-                            ann_id, publish_date, title, org_name, matched_keyword, event_category, url, notified, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            ann_id, publish_date, title, org_name, matched_keyword, event_category,
+                            source, asset_scope, action, stage, target_indices_json, is_executed_etf,
+                            url, notified, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                         """,
                         (
                             item["ann_id"],
@@ -1170,15 +1271,54 @@ class Database:
                             item.get("org_name", ""),
                             item.get("matched_keyword", ""),
                             cat,
+                            src,
+                            asset_scope,
+                            action,
+                            stage,
+                            target_indices_json,
+                            is_exec_etf,
                             item.get("url", ""),
                             now,
                         ),
                     )
-                    newly_inserted.append({**item, "event_category": cat})
+                    newly_inserted.append(
+                        {
+                            **item,
+                            "event_category": cat,
+                            "source": src,
+                            "asset_scope": asset_scope,
+                            "action": action,
+                            "stage": stage,
+                            "is_executed_etf": bool(is_exec_etf),
+                        }
+                    )
                 else:
                     conn.execute(
-                        "UPDATE announcements SET event_category = ? WHERE ann_id = ?",
-                        (cat, item["ann_id"]),
+                        """
+                        UPDATE announcements
+                        SET event_category = ?,
+                            source = COALESCE(NULLIF(?, ''), source),
+                            asset_scope = COALESCE(NULLIF(?, ''), asset_scope),
+                            action = COALESCE(NULLIF(?, ''), action),
+                            stage = COALESCE(NULLIF(?, ''), stage),
+                            target_indices_json = CASE
+                                WHEN ? != '[]' THEN ?
+                                ELSE target_indices_json
+                            END,
+                            is_executed_etf = ?
+                        WHERE ann_id = ?
+                        """,
+                        (
+                            cat,
+                            src,
+                            asset_scope,
+                            action,
+                            stage,
+                            target_indices_json,
+                            target_indices_json,
+                            is_exec_etf,
+                            item["ann_id"],
+                        ),
                     )
         return newly_inserted
 
@@ -1197,7 +1337,34 @@ class Database:
                 "SELECT * FROM announcements ORDER BY publish_date DESC, created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_ti = d.get("target_indices_json") or "[]"
+                try:
+                    d["target_indices"] = json.loads(raw_ti) if isinstance(raw_ti, str) else list(raw_ti)
+                except Exception:
+                    d["target_indices"] = []
+                d["is_executed_etf"] = bool(d.get("is_executed_etf"))
+                out.append(d)
+            return out
+
+    def get_all_announcements_chronological(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM announcements ORDER BY publish_date ASC, ann_id ASC"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_ti = d.get("target_indices_json") or "[]"
+                try:
+                    d["target_indices"] = json.loads(raw_ti) if isinstance(raw_ti, str) else list(raw_ti)
+                except Exception:
+                    d["target_indices"] = []
+                d["is_executed_etf"] = bool(d.get("is_executed_etf"))
+                out.append(d)
+            return out
 
     # ---------- Holdings ----------
     def upsert_holdings(self, items: list[dict[str, Any]]) -> None:
@@ -1389,6 +1556,7 @@ class Database:
                         rank_val = fallback_rank
                     used_ranks.add(rank_val)
                     pub = str(it.get("published_at") or "").strip() or _statutory_published_at(rd)
+                    pub_src = str(it.get("pub_date_source") or "statutory_fallback")
                     params.append(
                         (
                             code,
@@ -1402,6 +1570,7 @@ class Database:
                             str(it.get("entity_tier") or "").strip(),
                             str(it.get("entity_label") or "").strip(),
                             pub,
+                            pub_src,
                             str(it.get("source") or "eastmoney_top10"),
                             str(it.get("fetched_at") or now),
                         )
@@ -1411,8 +1580,8 @@ class Database:
                     INSERT INTO etf_holdings_raw (
                         code, etf_name, report_date, holder_rank, holder_name, holder_type,
                         hold_shares, hold_ratio, entity_tier, entity_label,
-                        published_at, source, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        published_at, pub_date_source, source, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
@@ -1533,8 +1702,8 @@ class Database:
                 INSERT INTO etf_holder_structure (
                     code, report_date, inst_pct, indiv_pct, internal_pct, total_shares_yi,
                     inst_includes_internal, wide_inst_shares, direct_inst_shares, reconciled_ok,
-                    published_at, source, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    published_at, pub_date_source, source, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code, report_date) DO UPDATE SET
                     inst_pct = excluded.inst_pct,
                     indiv_pct = excluded.indiv_pct,
@@ -1545,6 +1714,7 @@ class Database:
                     direct_inst_shares = excluded.direct_inst_shares,
                     reconciled_ok = excluded.reconciled_ok,
                     published_at = excluded.published_at,
+                    pub_date_source = excluded.pub_date_source,
                     source = excluded.source,
                     fetched_at = excluded.fetched_at
                 """,
@@ -1559,8 +1729,9 @@ class Database:
                         int(it["inst_includes_internal"]) if it.get("inst_includes_internal") is not None else -1,
                         it.get("wide_inst_shares"),
                         it.get("direct_inst_shares"),
-                        int(it.get("reconciled_ok", 1)),
+                        int(it.get("reconciled_ok", -1)),
                         str(it.get("published_at") or _statutory_published_at(str(it["report_date"]))),
+                        str(it.get("pub_date_source") or "statutory_fallback"),
                         str(it.get("source") or "eastmoney_cyrjg"),
                         str(it.get("fetched_at") or now),
                     )
@@ -1833,3 +2004,304 @@ class Database:
                 "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---------- B2 Snapshot Signatures & B3 Failed Outbox Scan ----------
+    def get_holdings_raw_signatures(self) -> dict[tuple[str, str], str]:
+        """按 (code, report_date) 返回规范内容哈希，供 B2 精准检测单基金补齐或同期修订."""
+        rows = self.get_all_holdings_raw()
+        grouped: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        for r in rows:
+            key = (str(r["code"]), str(r["report_date"]))
+            grouped.setdefault(key, []).append(
+                (
+                    int(r["holder_rank"]),
+                    str(r.get("holder_name") or ""),
+                    round(float(r["hold_shares"]), 2) if r.get("hold_shares") is not None else None,
+                    round(float(r["hold_ratio"]), 4) if r.get("hold_ratio") is not None else None,
+                    str(r.get("entity_tier") or ""),
+                    str(r.get("published_at") or ""),
+                )
+            )
+        sigs: dict[tuple[str, str], str] = {}
+        for key, items in grouped.items():
+            items.sort()
+            raw = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            sigs[key] = hashlib.sha256(raw).hexdigest()
+        return sigs
+
+    def get_holder_structure_signatures(self) -> dict[tuple[str, str], str]:
+        """按 (code, report_date) 返回 cyrjg 持有人结构规范内容哈希."""
+        rows = self.get_all_holder_structure()
+        sigs: dict[tuple[str, str], str] = {}
+        for r in rows:
+            key = (str(r["code"]), str(r["report_date"]))
+            payload = (
+                round(float(r["inst_pct"]), 4) if r.get("inst_pct") is not None else None,
+                round(float(r["indiv_pct"]), 4) if r.get("indiv_pct") is not None else None,
+                round(float(r["internal_pct"]), 4) if r.get("internal_pct") is not None else None,
+                round(float(r["total_shares_yi"]), 4) if r.get("total_shares_yi") is not None else None,
+                int(r.get("inst_includes_internal", -1)),
+                round(float(r["wide_inst_shares"]), 2) if r.get("wide_inst_shares") is not None else None,
+                round(float(r["direct_inst_shares"]), 2) if r.get("direct_inst_shares") is not None else None,
+                int(r.get("reconciled_ok", -1)),
+                str(r.get("published_at") or ""),
+            )
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            sigs[key] = hashlib.sha256(raw).hexdigest()
+        return sigs
+
+    def get_failed_outbox_entries(self, stage: str, since_date: str) -> list[dict[str, Any]]:
+        """查询近 window 内指定阶段（如 ANNOUNCEMENT）失败待重试的 Outbox 记录（B3）."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT dedup_key, channel, trade_date, stage, title, body, attempts, last_error
+                FROM notification_outbox
+                WHERE stage = ? AND status = 'failed' AND trade_date >= ?
+                ORDER BY trade_date DESC, dedup_key ASC
+                """,
+                (stage, since_date),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Gross Flows (eastmoney_gmbd) ----------
+    def upsert_gross_flows(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        now = _now_str()
+        with self.connect(immediate=True) as conn:
+            conn.executemany(
+                """
+                INSERT INTO etf_gross_flows (
+                    code, report_date, period_creation_yi, period_redemption_yi,
+                    end_shares_yi, end_nav_yi, nav_chg_pct, offset_ratio,
+                    reconciled_ok, published_at, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code, report_date) DO UPDATE SET
+                    period_creation_yi = excluded.period_creation_yi,
+                    period_redemption_yi = excluded.period_redemption_yi,
+                    end_shares_yi = excluded.end_shares_yi,
+                    end_nav_yi = excluded.end_nav_yi,
+                    nav_chg_pct = excluded.nav_chg_pct,
+                    offset_ratio = excluded.offset_ratio,
+                    reconciled_ok = excluded.reconciled_ok,
+                    published_at = excluded.published_at,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        str(it["code"]),
+                        str(it["report_date"]),
+                        it.get("period_creation_yi"),
+                        it.get("period_redemption_yi"),
+                        it.get("end_shares_yi"),
+                        it.get("end_nav_yi"),
+                        it.get("nav_chg_pct"),
+                        it.get("offset_ratio"),
+                        int(it.get("reconciled_ok", -1)),
+                        str(it.get("published_at") or _statutory_published_at(str(it["report_date"]))),
+                        str(it.get("source") or "eastmoney_gmbd"),
+                        now,
+                    )
+                    for it in items
+                ],
+            )
+        return len(items)
+
+    def get_latest_gross_flows_by_code(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.*
+                FROM etf_gross_flows g
+                INNER JOIN (
+                    SELECT code, MAX(report_date) AS max_rd
+                    FROM etf_gross_flows
+                    WHERE period_creation_yi IS NOT NULL AND period_redemption_yi IS NOT NULL
+                    GROUP BY code
+                ) m ON g.code = m.code AND g.report_date = m.max_rd
+                """
+            ).fetchall()
+            return {r["code"]: dict(r) for r in rows}
+
+    def get_all_gross_flows(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM etf_gross_flows ORDER BY code ASC, report_date ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Control ETF Daily (Curated Peer Pool) ----------
+    def upsert_control_etf_daily(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = _now_str()
+        with self.connect(immediate=True) as conn:
+            conn.executemany(
+                """
+                INSERT INTO control_etf_daily (
+                    trade_date, code, name, exchange, group_id, exact_index,
+                    nav, acc_nav, nav_pct_chg, fhsp, total_shares,
+                    share_delta, net_flow_yi, flow_status, split_factor, share_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date, code) DO UPDATE SET
+                    name = COALESCE(excluded.name, control_etf_daily.name),
+                    exchange = COALESCE(excluded.exchange, control_etf_daily.exchange),
+                    group_id = COALESCE(excluded.group_id, control_etf_daily.group_id),
+                    exact_index = COALESCE(excluded.exact_index, control_etf_daily.exact_index),
+                    nav = COALESCE(excluded.nav, control_etf_daily.nav),
+                    acc_nav = COALESCE(excluded.acc_nav, control_etf_daily.acc_nav),
+                    nav_pct_chg = COALESCE(excluded.nav_pct_chg, control_etf_daily.nav_pct_chg),
+                    fhsp = COALESCE(excluded.fhsp, control_etf_daily.fhsp),
+                    total_shares = COALESCE(excluded.total_shares, control_etf_daily.total_shares),
+                    share_source = COALESCE(excluded.share_source, control_etf_daily.share_source),
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        r["trade_date"],
+                        r["code"],
+                        r.get("name"),
+                        r.get("exchange"),
+                        r.get("group_id"),
+                        r.get("exact_index"),
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp") if "fhsp" in r else None,
+                        r.get("total_shares"),
+                        r.get("share_delta"),
+                        r.get("net_flow_yi"),
+                        r.get("flow_status", ""),
+                        r.get("split_factor", 1.0),
+                        r.get("share_source"),
+                        now,
+                    )
+                    for r in rows
+                ],
+            )
+        return len(rows)
+
+    def patch_control_etf_nav(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = _now_str()
+        with self.connect(immediate=True) as conn:
+            cur = conn.executemany(
+                """
+                UPDATE control_etf_daily SET
+                    nav = COALESCE(?, nav),
+                    acc_nav = COALESCE(?, acc_nav),
+                    nav_pct_chg = COALESCE(?, nav_pct_chg),
+                    fhsp = COALESCE(?, fhsp),
+                    updated_at = ?
+                WHERE trade_date = ? AND code = ?
+                """,
+                [
+                    (
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp") if "fhsp" in r else None,
+                        now,
+                        r["trade_date"],
+                        r["code"],
+                    )
+                    for r in rows
+                ],
+            )
+            return int(cur.rowcount or 0)
+
+    def get_all_control_etf_daily(
+        self, start_date: str | None = None, end_date: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM control_etf_daily WHERE 1=1"
+        params: list[Any] = []
+        if start_date:
+            query += " AND trade_date >= ?"
+            params.append(start_date)
+        if end_date:
+            query += " AND trade_date <= ?"
+            params.append(end_date)
+        query += " ORDER BY trade_date ASC, code ASC"
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    # ---------- Auxiliary Events (JJGG Halt/Split, Exact Pub Dates, Feeder Quarterly, Out-of-Pool Radar) ----------
+    def upsert_aux_events(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        now = _now_str()
+        with self.connect(immediate=True) as conn:
+            conn.executemany(
+                """
+                INSERT INTO etf_aux_events (
+                    event_id, event_type, code, event_date, published_at,
+                    title, payload_json, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    event_type = excluded.event_type,
+                    code = excluded.code,
+                    event_date = excluded.event_date,
+                    published_at = excluded.published_at,
+                    title = excluded.title,
+                    payload_json = excluded.payload_json,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        str(it["event_id"]),
+                        str(it["event_type"]),
+                        str(it.get("code") or ""),
+                        str(it["event_date"]),
+                        str(it.get("published_at") or it["event_date"]),
+                        str(it.get("title") or ""),
+                        (
+                            it["payload_json"]
+                            if isinstance(it.get("payload_json"), str)
+                            else json.dumps(it.get("payload") or {}, ensure_ascii=False)
+                        ),
+                        str(it.get("source") or ""),
+                        now,
+                    )
+                    for it in items
+                ],
+            )
+        return len(items)
+
+    def get_aux_events(
+        self,
+        event_type: str,
+        *,
+        code: str | None = None,
+        since_date: str | None = None,
+        until_date: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM etf_aux_events WHERE event_type = ?"
+        params: list[Any] = [event_type]
+        if code:
+            query += " AND code = ?"
+            params.append(code)
+        if since_date:
+            query += " AND event_date >= ?"
+            params.append(since_date)
+        if until_date:
+            query += " AND event_date <= ?"
+            params.append(until_date)
+        query += " ORDER BY event_date DESC, event_id ASC LIMIT ?"
+        params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_p = d.pop("payload_json", "{}")
+                try:
+                    d["payload"] = json.loads(raw_p) if raw_p else {}
+                except Exception:
+                    d["payload"] = {}
+                out.append(d)
+            return out

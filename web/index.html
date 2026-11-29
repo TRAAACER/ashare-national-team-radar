@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.0 · Win11 桌面版</div>
+          <div class="brand-sub">GJDJK v4.1 · Win11 桌面版</div>
         </div>
       </div>
 
@@ -103,19 +103,33 @@
           </div>
         </header>
 
-        <!-- 核心结论 Hero 卡片 -->
+        <!-- 核心结论 Hero 卡片（三维呈现：① 观测净申赎与质量 · ② 国家队证据等级与方向定性 · ③ 条件估算中心与9情景敏感性区间） -->
         <div class="card hero-card" id="hero-card">
           <div class="hero-left">
             <div class="hero-badges">
               <span class="verdict-pill quiet" id="hero-verdict-pill">加载中...</span>
+              <span class="evidence-pill high hidden" id="hero-evidence-pill" title="② 国家队五级证据等级徽章">--</span>
               <span class="stage-pill" id="hero-stage-pill">--</span>
               <span class="date-tag" id="hero-date-tag">--</span>
             </div>
+            <div class="direction-meta-strip hidden" id="hero-direction-strip"></div>
             <p class="hero-summary" id="hero-summary">
               正在读取本地历史数据，首次启动将自动回填近 5 年（1,250 个交易日）行情、官方净值与交易所份额...
             </p>
+            <div class="official-callout hidden" id="hero-official-callout">
+              <span class="callout-tag official">已官宣 ETF 事件</span>
+              <span id="hero-official-text"></span>
+            </div>
+            <div class="new-channel-callout hidden" id="hero-new-channel-callout">
+              <span class="callout-tag candidate">低基数新通道候选（并列提示）</span>
+              <span id="hero-new-channel-text"></span>
+            </div>
+            <div class="conflict-callout hidden" id="hero-conflict-callout">
+              <span class="callout-tag conflict">证据冲突提示</span>
+              <span id="hero-conflict-text"></span>
+            </div>
             <div class="rotation-callout hidden" id="hero-rotation-callout">
-              <span class="rotation-label">跨宽基调仓路径</span>
+              <span class="rotation-label">跨宽基分化/调仓路径</span>
               <span id="hero-rotation-text"></span>
             </div>
             <div class="revision-callout hidden" id="hero-revision-callout">
@@ -136,14 +150,14 @@
 
           <div class="hero-metrics">
             <div class="metric-box">
-              <div class="metric-label">口径一 · 宽基全池净申赎</div>
+              <div class="metric-label">① 观测净申赎与数据质量</div>
               <div class="metric-value" id="metric-pool-flow">--</div>
               <div class="metric-sub" id="metric-pool-split">流入 -- / 流出 --</div>
             </div>
             <div class="metric-box highlight-box">
-              <div class="metric-label">口径二 · 国家队估算中心与 9 情景区间</div>
+              <div class="metric-label">③ 条件估算中心与 9 情景参数敏感性区间</div>
               <div class="metric-value" id="metric-nt-range">--</div>
-              <div class="metric-sub" id="metric-nt-mid">V4_LOCKED 守恒库存递推 + 同指数对照残差</div>
+              <div class="metric-sub" id="metric-nt-mid">V4_LOCKED_wcap 守恒递推 + 同指数精选对照</div>
             </div>
           </div>
 
@@ -154,7 +168,7 @@
             </svg>
             <div class="score-center">
               <div class="score-num" id="hero-score-num">--</div>
-              <div class="score-caption">异常信号强度</div>
+              <div class="score-caption">异动共振强度</div>
             </div>
           </div>
         </div>
@@ -175,11 +189,11 @@
           <div class="stat-tile"><div class="stat-title">近 5 年累计</div><div class="stat-val" id="ws-1250-net">--</div><div class="stat-sub" id="ws-1250-sub">--</div></div>
         </div>
 
-        <!-- 五维透明信号灯（v4.0 固定权重永不重归一化 + 12核独立尾盘扩展角标） -->
+        <!-- 五维透明信号灯（异动共振强度 · 固定权重永不重归一化 + 12核独立尾盘扩展角标） -->
         <div class="section-head">
           <div class="section-head-left">
-            <h2 class="section-title">五维透明信号灯（v4.0 固定日频口径）</h2>
-            <span class="section-hint">方向感知综合强度分（反向亮灯扣分，永不重归一）· 红=买，绿=卖，灰=中性</span>
+            <h2 class="section-title">五维透明信号灯（异动共振强度 · 固定权重）</h2>
+            <span class="section-hint">综合分表示异动共振强度（反向亮灯扣分，永不重归一）· 灯 4 仅作一级集中度/散户否决参考</span>
           </div>
           <span class="tail-badge-pill hidden" id="tail-badge-pill" title="12只汇金核心池独立尾盘30分扩展角标（0%主分权重）"></span>
         </div>
@@ -244,6 +258,17 @@
             </div>
             <div id="chart-groups" class="chart-box" style="height:360px;"></div>
           </div>
+        </div>
+
+        <!-- 零成本池外宽基异动雷达（复用全市场交易所份额回包，仅作轻观察，绝不计入国家队估算金额） -->
+        <div class="card radar-card hidden" id="out-of-pool-radar-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">池外宽基异动雷达 <span class="radar-note">仅观察 · 不计入国家队估算金额</span></h3>
+              <p class="card-desc" id="out-of-pool-radar-desc">零额外请求旁路扫描沪深全市场宽基 ETF 单日份额异动，辅助及早发现主监控池之外的新增宽基通道</p>
+            </div>
+          </div>
+          <div class="radar-chips-wrap" id="out-of-pool-radar-list"></div>
         </div>
 
         <!-- 核心宽基 ETF 当日完整明细 -->
@@ -370,8 +395,8 @@
           <div class="card chart-card-lg" style="flex: 1.2;">
             <div class="card-head">
               <div>
-                <h3 class="card-title">巨潮资讯 · 国家队相关官宣公告</h3>
-                <p class="card-desc">严格区分减持/退出动态与 ETF/公开增持公告，新公告命中立刻高优提醒</p>
+                <h3 class="card-title">多源官方主体事件（证监会 / 国新 / 诚通 / 巨潮）</h3>
+                <p class="card-desc">结构化解析 主体×资产范围(ETF/指数/个股)×动作×阶段；仅已执行的 ETF 事件在 1~5 交易日短窗内激活市场级背书</p>
               </div>
             </div>
             <div class="ann-list" id="ann-list"></div>
@@ -383,17 +408,43 @@
           <div class="card-head">
             <div>
               <h3 class="card-title">观察候选层（B_CANDIDATE · 仅观察归档，不计入主估算 A+B）</h3>
-              <p class="card-desc">审慎证据纪律：北京诚旸投资等关联私募基金独立展示跟踪，未获官方公告或跨周期实证前绝不并入 Tier A+B 主估算</p>
+              <p class="card-desc">审慎证据纪律：北京诚旸投资（诚通旗下平台·私募产品资金权属待核）独立展示跟踪，未获官方公告或跨周期实证前绝不并入 Tier A+B 主估算</p>
             </div>
           </div>
           <div class="candidate-chips-wrap" id="candidate-holdings-list"></div>
         </div>
 
+        <!-- 联接基金季频持仓参考（FEEDER_QUARTERLY · 严格不作汇金正触发） -->
+        <div class="card table-card hidden" id="feeder-quarterly-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">联接基金季频持仓参考（FEEDER_QUARTERLY）</h3>
+              <p class="card-desc" id="feeder-quarterly-desc">目标 ETF 季报精确联接份额（强制期初+申购-赎回=期末守恒校验）及核心联接基金 np-cnotice 单行「基金投资」去重金额（2026Q1+ 仅作结构参考，绝不作汇金正触发）</p>
+            </div>
+          </div>
+          <div class="table-wrap table-wrap-scroll">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th>目标 ETF</th>
+                  <th>报告期</th>
+                  <th>采集口径</th>
+                  <th>联接主体 / 去重份额类</th>
+                  <th class="num">期末持仓 / 基金投资</th>
+                  <th class="num">占目标 ETF</th>
+                  <th class="num">季内申购 / 赎回(亿份)</th>
+                </tr>
+              </thead>
+              <tbody id="feeder-quarterly-body"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="card table-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">31 只宽基 ETF 双锚底牌与实时库存状态总览</h3>
-              <p class="card-desc">同屏对照实名锚点 (Tier A+B)、2026H1+ cyrjg 宽/直持机构上界与当前守恒估算库存 H_t [条件可达 L_t ~ U_t]</p>
+              <h3 class="card-title">31 只宽基 ETF 双锚底牌、季度总申赎抵消率与实时库存总览</h3>
+              <p class="card-desc" id="holdings-gross-summary">同屏对照实名锚点 (Tier A+B)、cyrjg 机构上界、eastmoney_gmbd 季频总申赎与抵消率 K/C、以及守恒库存 H_t [L ~ U]</p>
             </div>
           </div>
           <div class="table-wrap">
@@ -403,6 +454,7 @@
                   <th>ETF 代码 / 名称</th>
                   <th class="num">实名锚点 (Tier A+B)</th>
                   <th class="num">cyrjg 机构上界 (直持/宽)</th>
+                  <th class="num">季频总申赎 / 抵消率 K/C</th>
                   <th class="num">当前库存 H_t [L ~ U]</th>
                   <th>实名 / 观察 / 长线持有人明细</th>
                 </tr>
@@ -526,16 +578,8 @@
 
             <div class="threshold-row">
               <label>
-                <span>手动净申赎告警线 (亿元)</span>
+                <span>手动净申赎告警线 (亿元，仅关闭双锚自动校准时生效)</span>
                 <input type="number" step="10" id="set-alert-flow" class="text-input" />
-              </label>
-              <label>
-                <span>异常信号强度阈值 (0-100)</span>
-                <input type="number" step="1" id="set-alert-score" class="text-input" />
-              </label>
-              <label>
-                <span>至少亮灯数 (1-5)</span>
-                <input type="number" min="1" max="5" id="set-alert-lamps" class="text-input" />
               </label>
             </div>
           </div>
@@ -726,14 +770,14 @@
   <div class="modal-backdrop hidden" id="method-modal">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.0 统一量化模型（V4_LOCKED）与五维信号灯说明</h3>
+        <h3>GJDJK v4.1 双层架构（Layer 1 守恒核 + Layer 2 方向引擎）与三维呈现说明</h3>
         <button class="btn-icon" id="btn-close-method">✕</button>
       </div>
       <div class="modal-body">
-        <p><strong>口径一 · 31 只宽基全池与官方 NAV 精确拆合份</strong>：基于沪深交易所官方每日总份额与东财官方日频单位净值 <code>NAV</code>，采用精确折算因子 <code>a_t = NAV_{t-1}(1+r_t)/NAV_t</code> 叠加份额同向确认识别真实拆合份，对大额现金分红与暴涨日零误报。严格 12 只汇金核心池齐备 + 沪深 ≥90% 覆盖才升格 <code>VERIFIED</code>。</p>
-        <p><strong>口径二 · 守恒库存递推（V4_LOCKED）与真实 9 情景区间</strong>：融合 <strong>严格 PIT 双锚点</strong>（实名 Tier A+B Top-10 与 2026H1+ <code>cyrjg</code> 剔联接直接机构上界）、<strong>同精确指数对照残差</strong>、<strong>对称真实申赎-成交效率 E</strong>、<strong>相对流冲击强度</strong> 与 <strong>严格因果 t-1 双向逆周期位置</strong>，在全部 9 条联合情景路径 <code>(m_buy, m_sell) ∈ {0.5, 1.0, 2.0}²</code> 上严格满足 <code>0 ≤ L_t ≤ H_t ≤ U_t ≤ S_t</code>。报告披露日的状态修订单列展示，绝不计入当日交易。</p>
-        <p><strong>五维固定权重信号灯与 12 核独立尾盘角标</strong>：权重恒定为 <code>35% / 20% / 15% / 15% / 15%</code> 永不重归一化，综合强度分采用<strong>方向感知聚合（反向亮灯显式扣分）</strong>；第 4 维锁定为 5 年实证最强的<strong>真实申赎-成交效率 E</strong>，原尾盘 30 分脉冲降级为仅按 12 核金额加权的 0% 权重独立角标。</p>
-        <p><strong>可观测物理边界诚实声明</strong>：日频一级份额数据仅刻画「可由一级市场净申赎观测到的国家队动向」，无法捕捉二级市场直接扫货换手；9 情景包络是<strong>显式模型情景区间</strong>而非统计学 95% 置信区间，综合分表示异常共振强度而非后验概率。</p>
+        <p><strong>① 观测净申赎与数据质量</strong>：基于沪深交易所官方每日总份额与东财官方日频单位净值 <code>NAV</code>，采用精确折算因子 <code>a_t = NAV_{t-1}(1+r_t)/NAV_t</code> 叠加份额同向确认识别真实拆合份；严格 12 只汇金核心池齐备（结合 <code>JJGG</code> 官方停复牌/折算公告豁免）+ 沪深 ≥90% 覆盖才升格 <code>VERIFIED</code>，剔除未确认启发式拆份。</p>
+        <p><strong>② Layer 2 独立方向引擎与五级证据徽章</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>（覆盖 17 只精选宽基对照 ETF + <code>SZ50/SZ180/CYB</code> 风格基线 + 动态剔除险资污染与全指数同步暴增降权）、<strong>12 核跨标的同步脉冲</strong>、<strong>5/20 交易日持续性</strong>、<strong>官方主体事件短窗（证监会/国新/诚通/巨潮，仅已执行 ETF 事件激活 1~5 交易日）</strong> 与 <strong><code>E &lt; 15%</code> 散户混战底线否决阀</strong>（绝不把原始 E 或 Δlog E 作正向身份加分），输出五级证据徽章：<code>已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突</code>。对 <code>w_prior &lt; 5%</code> 启用三阶段新通道旁路提示，与保守旧锚估算并列呈现。</p>
+        <p><strong>③ Layer 1 守恒估算中心与 9 情景参数敏感性区间</strong>：延续 <code>V4_LOCKED_wcap</code> 守恒库存递推（<code>w_prior = min(w_prior, r_struct)</code>，实名锚与结构锚双时钟独立追踪），在全部 9 条情景路径 <code>(m_buy, m_sell) ∈ {0.5, 1.0, 2.0}²</code> 上严格满足 <code>0 ≤ L_t ≤ H_t ≤ U_t ≤ S_t</code>。五维信号灯表征「异动共振强度」，灯 4 改口为「一级集中度参考（散户否决参考）」。</p>
+        <p><strong>可观测物理边界诚实声明</strong>：日频一级份额数据仅刻画「可由一级市场净申赎观测到的国家队动向」，无法捕捉二级市场直接扫货换手；9 情景包络是<strong>显式模型情景区间</strong>而非统计学 95% 置信区间；池外宽基雷达与观察候选层（北京诚旸投资）均不计入国家队估算金额。</p>
       </div>
     </div>
   </div>

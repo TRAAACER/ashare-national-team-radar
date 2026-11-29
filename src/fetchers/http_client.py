@@ -50,11 +50,16 @@ def request_with_fallback(
                     headers=headers,
                     timeout=timeout,
                 )
+                if resp.status_code in (429, 503, 514):
+                    raise requests.HTTPError(f"HTTP {resp.status_code} rate-limited", response=resp)
                 resp.raise_for_status()
                 return resp
             except Exception as e:
                 last_err = e
                 if attempt < retries - 1:
-                    time.sleep(0.4 * (attempt + 1))
+                    resp_obj = getattr(e, "response", None)
+                    status_c = getattr(resp_obj, "status_code", None)
+                    delay = (1.2 if status_c in (429, 503, 514) else 0.4) * (attempt + 1)
+                    time.sleep(delay)
     assert last_err is not None
     raise last_err

@@ -154,8 +154,11 @@ def fetch_benchmark_daily(
                         "amount": vol,
                     }
                 )
-        if sina_rows and (days <= 600 or len(sina_rows) >= min(days, 600)):
-            return sina_rows
+        if sina_rows:
+            earliest_sina = sina_rows[0]["trade_date"]
+            target_earliest = (datetime.now() - timedelta(days=int(days * 1.42))).strftime("%Y-%m-%d")
+            if days <= 600 or len(sina_rows) >= int(days * 0.90) or earliest_sina <= target_earliest:
+                return sina_rows
     except Exception as e:
         logger.warning("Sina JSON benchmark %s failed: %s", code, e)
 
@@ -200,12 +203,12 @@ def fetch_benchmark_daily(
 
     resp = request_with_fallback(
         "GET",
-        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{days},qfq",
+        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{days},",
         timeout=12.0,
     )
     payload = resp.json()
     node = (payload.get("data") or {}).get(sym) or {}
-    klines = node.get("qfqday") or node.get("day") or []
+    klines = node.get("day") or []
     rows: list[dict[str, Any]] = []
     prev_close = None
     for item in klines:
@@ -438,7 +441,7 @@ def _fetch_etf_daily_tencent(etf: dict[str, Any], days: int = 320) -> list[dict[
     )
     payload = resp.json()
     node = (payload.get("data") or {}).get(sym) or {}
-    klines = node.get("day") or node.get("qfqday") or []
+    klines = node.get("day") or []
     rows: list[dict[str, Any]] = []
     prev_close: float | None = None
     for item in klines:
@@ -534,48 +537,71 @@ def fetch_all_etf_daily(
 
 def _fetch_etf_nav_lsjz(
     code: str,
-    page_size: int = 60,
+    page_size: int = 100,
     start_date: str | None = None,
     end_date: str | None = None,
+    max_pages: int = 60,
 ) -> list[dict[str, Any]]:
-    """东财 f10/lsjz 净值备用接口（pingzhongdata 失败时降级抓取近期净值）."""
-    resp = request_with_fallback(
-        "GET",
-        "https://api.fund.eastmoney.com/f10/lsjz",
-        params={
-            "fundCode": code,
-            "pageIndex": "1",
-            "pageSize": str(page_size),
-            "startDate": start_date or "",
-            "endDate": end_date or "",
-        },
-        headers={"Referer": f"https://fundf10.eastmoney.com/jjjz_{code}.html"},
-        timeout=12.0,
-    )
-    payload = resp.json()
-    items = ((payload.get("Data") or {}).get("LSJZList")) or []
+    """东财 f10/lsjz 净值备用接口（pingzhongdata 失败时分页拉全整个请求窗口，消除单页 60 行截断 B7）."""
+    eff_page_size = max(20, min(200, int(page_size)))
+    seen_dates: set[str] = set()
     out: list[dict[str, Any]] = []
-    for it in items:
-        d_str = str(it.get("FSRQ") or "")[:10]
-        if len(d_str) != 10:
-            continue
-        if start_date and d_str < start_date:
-            continue
-        if end_date and d_str > end_date:
-            continue
-        nav_v = _safe_float(it.get("DWJZ"))
-        if nav_v is None or nav_v <= 0:
-            continue
-        out.append(
-            {
-                "trade_date": d_str,
-                "code": code,
-                "nav": nav_v,
-                "acc_nav": _safe_float(it.get("LJJZ")),
-                "nav_pct_chg": _safe_float(it.get("JZZZL")),
-                "fhsp": str(it.get("FHSP") or "").strip(),
-            }
+
+    for page_idx in range(1, max(1, int(max_pages)) + 1):
+        resp = request_with_fallback(
+            "GET",
+            "https://api.fund.eastmoney.com/f10/lsjz",
+            params={
+                "fundCode": code,
+                "pageIndex": str(page_idx),
+                "pageSize": str(eff_page_size),
+                "startDate": start_date or "",
+                "endDate": end_date or "",
+            },
+            headers={"Referer": f"https://fundf10.eastmoney.com/jjjz_{code}.html"},
+            timeout=12.0,
         )
+        payload = resp.json()
+        items = ((payload.get("Data") or {}).get("LSJZList")) or []
+        if not items:
+            break
+        page_dates: list[str] = []
+        new_in_page = 0
+        for it in items:
+            d_str = str(it.get("FSRQ") or "")[:10]
+            if len(d_str) != 10:
+                continue
+            page_dates.append(d_str)
+            if d_str in seen_dates:
+                continue
+            seen_dates.add(d_str)
+            new_in_page += 1
+            if start_date and d_str < start_date:
+                continue
+            if end_date and d_str > end_date:
+                continue
+            nav_v = _safe_float(it.get("DWJZ"))
+            if nav_v is None or nav_v <= 0:
+                continue
+            out.append(
+                {
+                    "trade_date": d_str,
+                    "code": code,
+                    "nav": nav_v,
+                    "acc_nav": _safe_float(it.get("LJJZ")),
+                    "nav_pct_chg": _safe_float(it.get("JZZZL")),
+                    "fhsp": str(it.get("FHSP") or "").strip(),
+                }
+            )
+        if not page_dates or new_in_page == 0 or len(items) < eff_page_size:
+            break
+        if start_date and min(page_dates) <= start_date:
+            break
+        if not start_date and page_idx >= 1:
+            # 未指定 start_date 时仅抓首页防无界遍历
+            break
+
+    out.sort(key=lambda x: x["trade_date"])
     return out
 
 
@@ -638,7 +664,7 @@ def fetch_etf_nav_pingzhongdata(
                 time.sleep(0.4 * (attempt + 1))
 
     try:
-        return _fetch_etf_nav_lsjz(code, page_size=60, start_date=start_date, end_date=end_date)
+        return _fetch_etf_nav_lsjz(code, page_size=100, start_date=start_date, end_date=end_date)
     except Exception as e:
         logger.warning("NAV lsjz fallback also failed for %s: %s", code, e)
         return []
@@ -671,15 +697,19 @@ def fetch_all_etf_nav(
     return all_rows
 
 
+_REQUIRED_TAIL_BARS = frozenset({"1435", "1440", "1445", "1450", "1455", "1500"})
+
+
 def _parse_tail_metrics_from_klines(code: str, klines: list[Any]) -> list[dict[str, Any]]:
     """
     从 5 分钟 K 线严格提取完整交易日的尾盘 30 分钟（14:30~15:00）特征。
-    v4.0 收紧强约束：
-      - bars >= 47（标准全天 48 根，彻底剔除缺开盘高量时段的截断首日）
-      - min_hhmm <= '0935'（确保开盘首根 09:35 完整存在）
-      - max_hhmm >= '1455'（排除仅开上午盘 09:35~11:30 的半日）
+    v4.1 强约束（B8）：
+      - 按 (trade_date, hhmm) 去重，防止重复时间戳虚增 bar 计数与成交额；
+      - bars >= 47（标准全天 48 根，剔除缺开盘高量时段的截断首日）；
+      - min_hhmm <= '0935'（确保开盘首根 09:35 存在）；
+      - 显式校验 1500 收盘柱及尾盘 6 根（14:35~15:00）全部齐备。
     """
-    by_day: dict[str, dict[str, Any]] = {}
+    by_day: dict[str, dict[str, float]] = {}
     for bar in klines:
         if len(bar) < 6:
             continue
@@ -688,37 +718,31 @@ def _parse_tail_metrics_from_klines(code: str, klines: list[Any]) -> list[dict[s
             continue
         d_str = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
         hhmm = ts[8:12]
-        close = float(bar[2])
-        vol_lots = float(bar[5])
+        close = _safe_float(bar[2])
+        vol_lots = _safe_float(bar[5])
+        if close is None or vol_lots is None or close <= 0 or vol_lots < 0:
+            continue
         amt = vol_lots * 100.0 * close
-        rec = by_day.setdefault(
-            d_str,
-            {"total": 0.0, "tail": 0.0, "bars": 0, "min_hhmm": hhmm, "max_hhmm": hhmm},
-        )
-        rec["total"] += amt
-        rec["bars"] += 1
-        if hhmm < rec["min_hhmm"]:
-            rec["min_hhmm"] = hhmm
-        if hhmm > rec["max_hhmm"]:
-            rec["max_hhmm"] = hhmm
-        # 14:35, 14:40, 14:45, 14:50, 14:55, 15:00 -> 最后 30 分钟
-        if hhmm >= "1435":
-            rec["tail"] += amt
+        # 同时间戳保留最新值，彻底去重
+        by_day.setdefault(d_str, {})[hhmm] = amt
 
     sorted_days = sorted(by_day.keys())
     results: list[dict[str, Any]] = []
     tail_history: list[float] = []
     for d in sorted_days:
-        rec = by_day[d]
-        if (
-            rec["bars"] < 47
-            or rec["min_hhmm"] > "0935"
-            or rec["max_hhmm"] < "1455"
-            or rec["total"] <= 0
-        ):
+        hhmm_map = by_day[d]
+        if len(hhmm_map) < 47:
             continue
-        tail_amt = rec["tail"]
-        tail_share = tail_amt / rec["total"]
+        min_hhmm = min(hhmm_map.keys())
+        if min_hhmm > "0935":
+            continue
+        if "1500" not in hhmm_map or not _REQUIRED_TAIL_BARS.issubset(hhmm_map.keys()):
+            continue
+        total_amt = sum(hhmm_map.values())
+        if total_amt <= 0:
+            continue
+        tail_amt = sum(hhmm_map[hh] for hh in _REQUIRED_TAIL_BARS)
+        tail_share = tail_amt / total_amt
         if tail_history:
             base = sum(tail_history[-5:]) / len(tail_history[-5:])
             tail_ratio = round(tail_amt / base, 3) if base > 0 else 1.0

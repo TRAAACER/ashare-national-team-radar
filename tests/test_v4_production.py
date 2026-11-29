@@ -57,7 +57,7 @@ def test_prod_clean_entity_whitelist_and_candidate_separation() -> None:
     assert classify_entity("北京诚通金控投资有限公司")[0] == "B_POLICY"
     assert classify_entity("北京诚旸投资有限公司-诚旸1号私募证券投资基金")[:2] == (
         "B_CANDIDATE",
-        "北京诚旸投资(观察)",
+        "北京诚旸投资（诚通旗下平台·私募产品资金权属待核）",
     )
     assert classify_entity("全国社保基金一一四组合")[0] == "C_LONGTERM"
 
@@ -962,8 +962,27 @@ def test_prod_patch_etf_daily_blocks_weekend_nav_and_halt_phantom_rows(tmp_path:
         nav_28 = conn.execute("SELECT nav FROM etf_daily WHERE trade_date='2024-06-28' AND code='510300'").fetchone()[0]
         assert nav_28 == pytest.approx(3.53)
 
+    # 未提供官方 JJGG 停牌公告时，不再仅凭未来 d < last_d 盲目豁免核心池缺失 -> 严格降级 SHARES_PARTIAL
     NationalTeamAnalyzer(db).recompute_all(min_log_date=days[1])
     assert db.get_daily_log("2024-06-30") is None
+    log_no_ann = db.get_daily_log("2024-06-26")
+    assert log_no_ann is not None and log_no_ann["data_stage"] == "SHARES_PARTIAL"
+
+    # 接入严格因果 JJGG 官方停牌公告（published_at <= 2024-06-26）后，合法停牌豁免并升格 VERIFIED
+    db.upsert_aux_events(
+        [
+            {
+                "event_id": "jjgg_halt:512100:2024-06-25",
+                "event_type": "HALT_SPLIT",
+                "code": "512100",
+                "event_date": "2024-06-26",
+                "published_at": "2024-06-25",
+                "title": "关于中证1000ETF因持有人大会停牌公告",
+                "source": "eastmoney_jjgg",
+            }
+        ]
+    )
+    NationalTeamAnalyzer(db).recompute_all(min_log_date=days[1])
     log_halt = db.get_daily_log("2024-06-26")
     assert log_halt is not None and log_halt["data_stage"] == "VERIFIED"
 

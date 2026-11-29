@@ -17,6 +17,12 @@ _EXTERNAL_CONFIG = ROOT_DIR / "config" / "watchlist.yaml"
 _BUNDLED_CONFIG = BUNDLE_DIR / "config" / "watchlist.yaml"
 CONFIG_PATH = _EXTERNAL_CONFIG if _EXTERNAL_CONFIG.exists() else _BUNDLED_CONFIG
 
+_EXTERNAL_EVENTS_SEED = ROOT_DIR / "config" / "policy_events_seed.yaml"
+_BUNDLED_EVENTS_SEED = BUNDLE_DIR / "config" / "policy_events_seed.yaml"
+POLICY_EVENTS_SEED_PATH = (
+    _EXTERNAL_EVENTS_SEED if _EXTERNAL_EVENTS_SEED.exists() else _BUNDLED_EVENTS_SEED
+)
+
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gjdjk.db"
 WEB_DIR = (ROOT_DIR / "web") if (ROOT_DIR / "web").exists() else (BUNDLE_DIR / "web")
@@ -45,8 +51,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_calibrate_thresholds": True,  # True=按 t-1 总规模与近120日稳健MAD双锚自动校准，False=固定使用下方手动数值
     "scale_bs_pct": 0.65,               # 双锚强信号灵敏度档位（百分比）：0.60 | 0.65(默认) | 0.70
     "alert_flow_yi": 150.0,
-    "alert_score_min": 72,
-    "alert_active_lamps_min": 3,
     # 自动同步与桌面行为（默认每日晚间 22:30 盘后份额公布后定时巡检，错过自动开机补跑）
     "auto_start_enabled": True,
     "auto_schedule_time": "22:30",
@@ -54,6 +58,23 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "backfill_days": 1250,
     "server_port": 18688,
 }
+
+_KNOWN_ISSUERS = (
+    "华泰柏瑞", "易方达", "华夏", "嘉实", "广发", "华安", "工银", "南方",
+    "富国", "天弘", "国泰", "汇添富", "鹏华", "东财", "招商", "博时",
+    "平安", "国联安", "银华", "景顺长城", "摩根", "兴业", "中金", "泰康",
+)
+
+
+def extract_etf_issuer(name: str, fallback: str = "") -> str:
+    """从 ETF 名称或显式配置提取基金公司发行人简称（用于跨发行人同步新通道判定）."""
+    if fallback:
+        return fallback
+    nm = (name or "").strip()
+    for iss in _KNOWN_ISSUERS:
+        if nm.startswith(iss) or iss in nm:
+            return iss
+    return nm[:2] if len(nm) >= 2 else nm
 
 
 def load_watchlist() -> dict[str, Any]:
@@ -65,7 +86,26 @@ def load_watchlist() -> dict[str, Any]:
 
 def get_etf_map() -> dict[str, dict[str, Any]]:
     cfg = load_watchlist()
-    return {item["code"]: item for item in cfg.get("etfs", [])}
+    out: dict[str, dict[str, Any]] = {}
+    for item in cfg.get("etfs", []):
+        enriched = dict(item)
+        enriched["issuer"] = extract_etf_issuer(
+            str(item.get("name", "")), str(item.get("issuer") or "")
+        )
+        out[item["code"]] = enriched
+    return out
+
+
+def get_control_etf_map(cfg: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    cfg_use = cfg if cfg is not None else load_watchlist()
+    out: dict[str, dict[str, Any]] = {}
+    for item in cfg_use.get("control_etfs", []):
+        enriched = dict(item)
+        enriched["issuer"] = extract_etf_issuer(
+            str(item.get("name", "")), str(item.get("issuer") or "")
+        )
+        out[item["code"]] = enriched
+    return out
 
 
 def get_group_map() -> dict[str, dict[str, Any]]:

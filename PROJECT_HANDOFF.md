@@ -1,8 +1,8 @@
 # GJDJK（A股国家队宽基ETF动向监控）开发交接、架构规格与演进日志
 
-> **本文档用途**：面向后续接手维护的开发者、AI Agent 或换机迁移时的本人。脱离历史对话上下文后，仅凭本文件与 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 即可完整理解本项目的设计红线、v4.0 量化算法数学细节、外部数据源特性、并发架构、5 年实证结果及日常运维方式。
+> **本文档用途**：面向后续接手维护的开发者、AI Agent 或换机迁移时的本人。脱离历史对话上下文后，仅凭本文件与 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 即可完整理解本项目的设计红线、v4.1 双层量化引擎与方向判别机制、外部数据源特性、并发架构、5 年实证结果及日常运维方式。
 >
-> **最后更新**：2026-11-28（当前版本：**v4.0.0**，自动化回归测试 **47/47 通过**，生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`）
+> **最后更新**：2026-11-29（当前版本：**v4.1.0**，自动化回归测试 **63/63 通过**（含 `<2 MB` 冻结 CI 夹具零跳过实跑），生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`）
 
 ---
 
@@ -36,52 +36,63 @@
 d:\vibe coding\GJDJK\
 ├── app.py                        # 主入口：桌面窗口 / --scheduled-check / --sync-only / --server-only / --self-test
 ├── config/
-│   └── watchlist.yaml            # 31只宽基ETF（含 exact_index 与 12只 huijin_core）、8大宽基组、9条基准指数(含000010)、分级清洁白名单(A/B/B_CANDIDATE/C)
+│   ├── watchlist.yaml            # 31只宽基ETF（含 exact_index/issuer 与 12只 huijin_core）、17只精选对照池、8大宽基组、9条基准指数(含000010)、分级清洁白名单(A/B/B_CANDIDATE/C)
+│   └── policy_events_seed.yaml   # 国家队官方主体历史事件可审计静态种子库（严格 PIT，仅已执行 ETF 事件短窗激活）
 ├── docs/
-│   └── GJDJK_v4.0_SPEC.md        # GJDJK v4.0 唯一锁定量化算法与系统重构规格书（全公式、参数、表结构与验收清单）
+│   └── GJDJK_v4.0_SPEC.md        # GJDJK v4.0 底层锁定规格书（不可变历史契约，受自动化测试守卫）
 ├── data/                         # [Git忽略] 本地持久化目录
-│   ├── gjdjk.db                  # SQLite WAL 生产主库（5年行情/真实成交额/NAV/份额/日志/双锚底牌/库存/公告/笔记/Outbox）
+│   ├── gjdjk.db                  # SQLite WAL 生产主库（5年行情/真实成交额/NAV/份额/17对照池/日志/双锚底牌/库存/总申赎/辅助事件/公告/笔记/Outbox）
 │   ├── gjdjk_v311_backup.db      # v3.1.1 升级前完整只读备份
-│   ├── backtest_5y.db            # 独立 5 年离线回测验证库（只读归档）
+│   ├── backtest_5y.db            # 独立 5 年离线回测验证库（含季报大额持有人辅表与 Phase 4 两融/期货离线消融表）
 │   ├── gjdjk.ico                 # 自动生成的桌面图标
 │   └── logs/                     # app.log / alert.log / stdio.log / crash.log
 ├── src/
-│   ├── config.py                 # 路径常量、DEFAULT_SETTINGS（backfill_days=1250, scale_bs_pct=0.65）与 YAML 加载
-│   ├── db.py                     # SQLite 数据访问层、幂等迁移、patch_etf_daily_rows 防幽灵行、真实成交额保护、跨进程租约、Outbox、原子发布
-│   ├── analyzer.py               # v4.0 核心量化引擎（V4_LOCKED 守恒库存递推、精确NAV拆合份、双锚PIT与重放修订、9情景、t-1标尺、固定五灯、12核tail_badge）
-│   ├── sync_service.py           # 智能同步状态机（默认1250日/上限1300）、官方NAV与双锚点自动追更、健康自检与统一告警门控
-│   ├── server.py                 # FastAPI 本地接口（5年全链路解截断、日志分页与真实 total、双锚底牌视图、标尺档位热重算、CSV/MD 5年无截断导出）
+│   ├── config.py                 # 路径常量、DEFAULT_SETTINGS（backfill_days=1250, scale_bs_pct=0.65）、发行人识别与 YAML 加载
+│   ├── db.py                     # SQLite 数据访问层、幂等迁移、patch_etf_daily_rows、3张v4.1精简表、租约发布归属核验、Outbox、原子发布
+│   ├── analyzer.py               # Layer 1 守恒库存核（V4_LOCKED_wcap、精确NAV拆合份、因果JJGG停牌校验、STRUCT_ONLY退出修复、9情景、t-1标尺、固定五灯）
+│   ├── direction_engine.py       # Layer 2 独立方向与证据引擎（未截断 R_ff 对照残差、12核同步脉冲、5/20日持续性、E>=0.15散户否决阀、<5%三阶段新通道、五级证据徽章）
+│   ├── sync_service.py           # 智能同步状态机（逐ETF持仓哈希重算、基准全败报错与北京时间陈旧检查、官方主体事件轮询、公告Outbox失败重试、标尺原子锁）
+│   ├── server.py                 # FastAPI 本地接口（v4.1.0、三维仪表盘、历史 as_of 截断、双时钟与同季抵消率/联接季频持仓、标尺并发 409 Conflict、5年导出）
 │   ├── notifier.py               # 5 通道通知分发（Win11大卡片、飞书、企微、Server酱/PushPlus、自定义Webhook）
-│   ├── alert_dialog.py           # 独立进程大号置顶提醒卡片（展示 v4.0 估算中心与 9 情景区间、健康预警）
+│   ├── alert_dialog.py           # 独立进程大号置顶提醒卡片（展示估算中心与 9 情景敏感性区间、健康预警）
 │   ├── autostart.py              # Win11 任务计划程序管理（GJDJK_DailyCheck，默认22:30 + StartWhenAvailable）
 │   ├── window.py                 # Edge --app 降级窗口启动器
 │   ├── icon_gen.py               # 本地矢量 ICO 图标生成
 │   └── fetchers/
-│       ├── http_client.py        # 代理感知容错 HTTP 客户端（直连优先 → 系统代理回退）
-│       ├── market.py             # 锁保护新浪 klc_kl.js 真实成交额主源 + 零V8安全降级 + pingzhongdata 官方NAV + 5年基准(含000010) + 5m严格门槛(bars>=47)
-│       ├── shares.py             # 上交所/深交所官方日频 ETF 份额（含无日期深交所快照拒绝守卫）
-│       └── holdings_ann.py       # 东财 12 期前十大实名持有人（保留 holder_rank、pageSize=100 分页）+ cyrjg 持有人结构 + 巨潮公告（先判减持）
+│       ├── http_client.py        # 代理感知容错 HTTP 客户端（直连优先 → 系统代理回退 + HTTP 429/503/514 退避）
+│       ├── market.py             # 锁保护新浪 klc_kl.js 真实成交额主源 + 零V8降级 + pingzhongdata 官方NAV + lsjz 分页兜底 + 5年基准修复 + 5m 15:00 校验
+│       ├── shares.py             # 上交所/深交所官方日频 ETF 份额 + 零额外请求 17 对照池抽取 + 池外宽基异动雷达旁路
+│       └── holdings_ann.py       # Top-10（分页报错弃脏快照）+ cyrjg（reconciled_ok=-1 UNKNOWN）+ JJGG 精确披露日/停牌 + gmbd 总申赎 + 证监会/国新/诚通事件源与结构化分类
 ├── scripts/
-│   ├── build_release.py          # Win64 PyInstaller --onedir 便携版打包（含 --collect-all py_mini_racer 与 EXE --self-test 门控）
-│   ├── migrate_v4_5y.py          # 5 年生产库幂等迁移工具（优先复用 backtest_5y.db 秒级灌入，100% 保护 user_notes）
+│   ├── build_release.py          # Win64 PyInstaller --onedir 便携版打包（含 policy_events_seed.yaml、py_mini_racer 与 EXE --self-test 门控）
+│   ├── backfill_control_and_jjgg.py # 17 只精选对照池、JJGG 精确披露日/停牌与 gmbd 总申赎回填工具
+│   ├── parse_quarterly_reports_pdf.py # 离线/按需季报大额持有人与联接精确份额 PDF/文本解析器（强制守恒校验，严禁 2026+ 作汇金正触发）
+│   ├── ablate_exclusionary_evidence.py # Phase 4 中金所期货基差 + 沪深两融 5 年离线消融研究脚本
+│   ├── build_ci_fixture.py       # 构建 <2 MB 冻结真实数据 CI 夹具库脚本
+│   ├── migrate_v4_5y.py          # 5 年生产库幂等迁移工具（100% 保护 user_notes）
 │   ├── build_backtest_5y.py      # 独立 5 年离线回测库建库脚本
-│   └── eval_v4_5y.py             # 5 年实证配对特征检验与全模型消融验证脚本
+│   └── eval_v4_5y.py             # 复用生产核的 5 年全切片（5 切片+无条件精确率+Layer 2 消融）验证脚本
 ├── web/
-│   ├── index.html                # 单页浅色仪表盘（3年/5年趋势、双锚底牌页、分页日志、b_s灵敏度设置、保留 #groups-metric-tabs）
-│   ├── app.js                    # 前端交互、ECharts dataZoom、v4.0 9情景展示、固定五灯与 12 核 tail_badge、分页加载与 B_CANDIDATE 独立展示
-│   ├── styles.css                # Win11 Fluent 浅色高对比样式
+│   ├── index.html                # 单页浅色仪表盘（三维主卡、五级证据徽章、池外雷达卡、双时钟/抵消率/联接季频底牌、分页日志、b_s 标尺设置）
+│   ├── app.js                    # 前端交互 v4.1（ECharts dataZoom、历史 as_of 视图、三维提示条、409 冲突提示与诚旸新标签）
+│   ├── styles.css                # Win11 Fluent 浅色高对比样式（含证据徽章与吸顶滚动表格）
 │   └── vendor/
 │       └── echarts.min.js        # 本地离线 ECharts（1.03 MB，无外网 CDN 依赖）
 ├── tests/
-│   ├── test_core.py              # 15 项核心框架、P0/P1、健康监控与鸽笼移除回归测试
-│   ├── test_v4_production.py     # 18 项 v4.0 生产引擎、5年解截断、防幽灵行、PRELIM A_prev、断档与 API 集成测试
-│   └── test_v4_spec_verification.py # 14 项 v4.0 规格契约与 5 年离线库实证自动化验证测试
-├── .github/workflows/release.yml # GitHub Actions Windows 自动回归测试、打包与 Release 发布流
+│   ├── fixtures/
+│   │   └── backtest_fixture.db   # 1.59 MB 冻结真实数据夹具库（CI 必跑零跳过）
+│   ├── test_core.py              # 核心框架、P0/P1、健康监控与鸽笼移除回归测试
+│   ├── test_v4_production.py     # v4 生产引擎、5年解截断、防幽灵行、PRELIM A_prev、断档与 API 集成测试
+│   ├── test_v4_spec_verification.py # v4.0 底层规格契约与 5 年离线库实证检验测试
+│   ├── test_phase1_to_4_upgrades.py # v4.1 阶段 1–4 全部核心改造、TOCTOU 409、PIT 隔离与解析回归测试
+│   └── test_ci_frozen_fixture.py # 冻结真实夹具端到端重算、反例日与 API 强断言测试
+├── .github/workflows/release.yml # GitHub Actions push/PR 锁定依赖自动测试 + Windows 打包发布流
 ├── 启动国家队监控.vbs             # 无黑框启动桌面窗口（调用 .venv\Scripts\pythonw.exe app.py）
 ├── 开启晚间自动巡检.bat           # 一键注册 Win11 每日 22:30 定时巡检任务
 ├── 关闭自动巡检.bat               # 一键卸载定时巡检任务
 ├── LICENSE                       # MIT 开源协议
-├── requirements.txt              # Python 依赖清单（含 mini-racer）
+├── requirements.txt              # Python 宽松依赖清单
+├── requirements-lock.txt         # 经验证的锁定构建依赖清单（无 BOM）
 ├── README.md                     # 项目简介与快速使用说明
 └── PROJECT_HANDOFF.md            # 本文档
 ```
@@ -133,8 +144,11 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
   - `etf_holder_structure`（`cyrjg` 官方第二锚点，含 `wide_inst_shares`、`direct_inst_shares`、`inst_includes_internal`、`reconciled_ok`）；
   - `etf_inventory_daily`（逐 ETF 逐日 `h_est_yi`、`[h_low_yi, h_high_yi]`、`inventory_revision_yi`、9 情景上下界、`m4_dF_yi`、`ctl_residual_pct`）；
   - `daily_logs`（含 `scale_json`、`meta_json`：`estimator_version="v4.0"`、`tail_badge`、`inventory_revision_total_yi`、`m4_total_yi`、`direct_inst_cap_active`、`cold_start_broken_anchor`、`aum_prev_yi`）；
-  - `etf_holdings`（只读兼容旧表）、`announcements`。
-- **高可靠运维表**：`user_notes`（永久独立保留）、`notification_outbox`（`BEGIN IMMEDIATE` 原子认领与失败通道重试）、`sync_leases`（Windows `OpenProcess` PID 存活检测跨进程锁）、`sync_runs`、`app_settings`（含 `_v4_backfill_migrated` 一次性迁移标记）。
+  - `etf_gross_flows`（v4.1 新增：东财 `gmbd` 季频总申购/总赎回与抵消率 `K/C`，过滤非季末 `NULL` 并兼容发起式份额差）；
+  - `control_etf_daily`（v4.1 新增：17 只精选核实同精确指数对照 ETF 日频份额与官方 NAV，零额外交易所份额调用）；
+  - `etf_aux_events`（v4.1 新增：JJGG 精确报告披露日 `REPORT_PUB`、因果官方停牌/折算 `HALT_SPLIT`、零成本池外宽基异动 `OUT_OF_POOL_RADAR` 与联接季频持仓 `FEEDER_QUARTERLY`）；
+  - `etf_holdings`（只读兼容旧表）、`announcements`（扩展主体/资产范围/动作/阶段与 `is_executed_etf` 结构化字段）。
+- **高可靠运维表**：`user_notes`（永久独立保留）、`notification_outbox`（`BEGIN IMMEDIATE` 原子认领与近 14 日失败通道自动重试）、`sync_leases`（Windows `OpenProcess` PID 存活检测 + 发布事务归属核验）、`sync_runs`、`app_settings`（清理失效死配置 `alert_score_min`/`alert_active_lamps_min`）。
 
 ---
 
@@ -162,9 +176,12 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
 - **v2.0**：重构为 Win11 零后台架构；新增 `600px` 手动关闭置顶大卡片；升级至 31 只宽基 ETF 与 8 大宽基曲线自由切换。
 - **v3.0**：吸收首轮全面审阅修复 `P0-1 ~ P2-5`（严格 `VERIFIED` 门控、12 只 `huijin_core`、PIT 底牌、原子发布、跨进程租约、Outbox 分通道重试、独立 `user_notes`、CSV 公式中和等）。
 - **v3.1 / v3.1.1**：低位暴涨初判保护、单边大卖鸽笼底线、Win11 原生 `GJDJK_DailyCheck` 每晚 `22:30` 定时任务、4月/9月定期报告追更与数据源异常预警、便携版 EXE 打包。
-- **v4.0.0（当前版）**：
-  - 全面落地 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 锁定规格：`V4_LOCKED` 守恒库存递推引擎（彻底移除旧版鸽笼与零匹配回退）、真实 9 情景联合路径、官方日频 `NAV` 精确拆合份、同精确指数对照残差（含 `000010` 上证 180）、分级清洁白名单（含 `B_CANDIDATE` 观察候选层）与东财 `cyrjg` 官方第二锚点、无内生性 `t-1` `A_prev` 双锚标尺（默认 `b_s = 0.65%`，设置页可切 `0.60%/0.65%/0.70%`）、固定权重方向感知五维信号灯（第 4 维真实申赎-成交效率 + 独立 12 核 `tail_badge`）。
-  - 全链路 5 年解截断（默认 `backfill_days = 1250` / 上限 `1300`、Top-10 `max_periods=12` 分页、API/导出全部放开、趋势图 3年/5年 + `dataZoom`、日志分页与双锚底牌视图）；新增 `patch_etf_daily_rows` 防周末/停牌幽灵行与真实成交额防降级保护；便携版打包追加 `--collect-all py_mini_racer` 与 `--self-test` V8 实机校验；回归测试扩至 **47/47 全绿**。
+- **v4.0.0**：
+  - 全面落地 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 锁定规格：`V4_LOCKED` 守恒库存递推引擎（彻底移除旧版鸽笼与零匹配回退）、真实 9 情景联合路径、官方日频 `NAV` 精确拆合份、同精确指数对照残差（含 `000010` 上证 180）、分级清洁白名单与东财 `cyrjg` 官方第二锚点、无内生性 `t-1` `A_prev` 双锚标尺（默认 `b_s = 0.65%`）、固定权重方向感知五维信号灯与 12 核 `tail_badge`；全链路 5 年解截断。
+- **v4.1.0（当前版）**：
+  - **双层方向架构与三维呈现**：保留 `V4_LOCKED_wcap` 守恒核作为 Layer 1 基准，新增独立 [src/direction_engine.py](src/direction_engine.py)（Layer 2）融合 **17 只精选对照池的未截断自由流通残差 `R_ff`**（多对照覆盖率 `20.2% → 84.4%`）、**12 核跨标的同步脉冲**、**5/20 日多尺度持续性**、**`E >= 0.15` 散户否决阀** 与 **官方已执行 ETF 事件短窗**，前端三维展示观测净申赎 / 五级证据徽章与方向 / 条件估算与 9 情景敏感性区间；
+  - **核心准确性与反例突破**：上线覆盖全部 `w_prior < 5%` 的三阶段 `NEW_CHANNEL_CANDIDATE` 旁路（5 年捕获首次建仓 `+169.4亿` + 低基数 `+41.5亿`，`A500` 误报 `0.0亿`），精准将 `2024-09-30 / 10-08` 924 狂热日标为 `CONFLICT`；修复 `STRUCT_ONLY` 通道退出锁死与 `w_prior` 截顶，拆出实名/结构双时钟；完成中金所期货与沪深两融 251 日离线消融并证实不盲目入生产；
+  - **数据增强与工程收口**：接入证监会首页 + 国新 + 诚通官方事件源及 `config/policy_events_seed.yaml`、东财 `gmbd` 同季抵消率 `K/C`、91 条联接季频持仓、零成本池外宽基异动雷达与 JJGG 精确披露日/因果停牌校验；修复逐 ETF 持仓哈希重算、公告 Outbox 重试、基准/净值分页截断、标尺并发 `409 Conflict` 防覆写、历史看板 `as_of` 截断与无死配置；构建 `<2 MB` 冻结 CI 夹具与 `requirements-lock.txt`，回归测试扩至 **63/63 全绿**。
 
 ---
 
@@ -185,13 +202,13 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
 
 ### 8.2 开发、迁移与验收命令速查
 ```powershell
-# 1. 运行全部 47 项自动化回归与规格检验测试
+# 1. 运行全部 63 项自动化回归、冻结夹具与规格检验测试
 .\.venv\Scripts\python.exe -m pytest -v
 
 # 2. 检查前端 JS 语法
 node --check web/app.js
 
-# 3. 冒烟自检（含 py_mini_racer 与 klc_kl.js 真实成交额解密验证）
+# 3. 冒烟自检（含 py_mini_racer 解密、17 对照池与政策事件种子校验）
 .\.venv\Scripts\python.exe app.py --self-test
 
 # 4. 命令行手动执行一次完整智能同步（或加 --force 强制重刷）
@@ -204,7 +221,7 @@ node --check web/app.js
 .\.venv\Scripts\python.exe scripts/migrate_v4_5y.py --target data/gjdjk_test.db
 
 # 7. 构建并自检 Win64 免安装便携版 ZIP
-.\.venv\Scripts\python.exe scripts/build_release.py --version v4.0.0
+.\.venv\Scripts\python.exe scripts/build_release.py --version v4.1.0
 
 # 8. 查看当前 Win11 计划任务状态
 Get-ScheduledTask -TaskName "GJDJK_DailyCheck" | Format-List TaskName, State, Actions, Triggers

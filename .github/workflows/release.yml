@@ -1,21 +1,52 @@
-name: Build & Publish Windows Release
+name: Test & Publish Windows Release
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v4.0.0)'
+        description: 'Release tag name (e.g. v4.1.0)'
         required: true
-        default: 'v4.0.0'
+        default: 'v4.1.0'
 
 permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements-lock.txt'
+
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt
+
+      - name: Verify frozen CI real-data fixture & run full pytest suite
+        run: |
+          python -m pytest -v tests/test_core.py tests/test_v4_production.py tests/test_ci_frozen_fixture.py tests/test_phase1_to_4_upgrades.py
+
   build-win64-release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -27,10 +58,10 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install dependencies & PyInstaller
+      - name: Install locked dependencies & PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements-lock.txt pyinstaller
 
       - name: Run full regression test suite
         run: python -m pytest -v
@@ -52,7 +83,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: "${{ steps.ver.outputs.tag }} · v4.0 统一量化内核与 5 年全景免安装版"
+          name: "${{ steps.ver.outputs.tag }} · v4.1 双层方向引擎与 5 年全景免安装版"
           draft: false
           prerelease: false
           body: |
@@ -64,12 +95,11 @@ jobs:
             3. 双击 **`GJDJK.exe`** 即可打开独立浅色桌面看板（首次启动自动回填近 5 年 `1,250` 个交易日历史行情、官方净值与沪深官方份额，约 2 分钟；后续每日增量几秒完成，关窗即彻底退出、零后台常驻）；
             4. 双击 **`开启晚间自动巡检.bat`**（或在设置页一键开启），即可每晚 **22:30** 交易所份额公布后自动静默核实，错过关机下次开机自动补跑。
 
-            ### ✨ v4.0 核心升级
-            - **统一 `V4_LOCKED` 守恒库存引擎 + 真实 9 情景包络**：彻底废除旧版单日鸽笼与零匹配静态回退，严格满足 `0 <= L_t <= H_t <= U_t <= S_t`，融合同精确指数对照残差（含上证 180 `000010`）、对称真实申赎-成交效率 E、流冲击强度与因果逆周期位置，输出统一估算中心与 9 情景稳健区间（跨零分歧显式输出 `UNCERTAIN`）；
-            - **官方日频 NAV 精确拆合份与真实成交额主源**：内置 `py_mini_racer` 锁保护新浪真实成交额主源（含零 V8 无条件安全降级与 `--self-test` 发版门控），官方 `NAV` 精确拆合份 5 年实证 15/15 全命中、大额分红与暴涨日零误报；
-            - **时点一致（PIT）双锚点底牌**：12 期实名 Top-10（保留 `holder_rank` 杜绝同名覆盖，分级清洁白名单并将 `北京诚旸投资` 独立列为 `B_CANDIDATE` 观察候选）+ `2026H1+` 东财 `cyrjg` 机构/联接持仓结构第二锚点，披露日重放修订单列不混入当日交易；
-            - **固定权重方向感知五维信号灯 + 无内生性 `t-1` 双锚标尺**：第 4 维升级为 5 年实证最强的 **真实申赎-成交效率**，原尾盘 30 分脉冲升级为仅按 12 核金额加权的 0% 权重独立角标；双锚标尺默认锁定 `b_s = 0.65%`，设置页支持 `0.60% / 0.65% / 0.70%` 一键切换重算；
-            - **全链路 5 年解截断与交互升级**：默认 `1,250` 日（上限 `1,300`），趋势图新增 3年/5年 与 `dataZoom` 缩放、8 宽基支持国家队动向/全池净申赎切换、日志分页加载与 5 年全量 Markdown/CSV 无截断导出。
+            ### ✨ v4.1 核心升级
+            - **双层方向架构（Layer 1 守恒核 + Layer 2 独立方向引擎）与三维呈现**：保留 `V4_LOCKED_wcap` 守恒库存核作为一级净申赎估算基准，新增独立 `direction_engine.py` 融合 **未截断自由流通对照残差 `R_ff`**、**12 核跨标的同步脉冲**、**5/20 日多尺度持续性**、**`E >= 0.15` 散户混战底线否决阀** 与 **官方已执行 ETF 事件短窗**，前端三维拆分展示「观测净申赎 / 五级国家队证据徽章与方向 / 条件估算与 9 情景敏感性区间」；
+            - **`<5%` 低基数三阶段新通道分支 + 17 只精选对照池**：复用全市场沪深份额零额外请求维护 17 只核实对照 ETF（多对照覆盖率从 20.2% 跃升至 84.4%，`SZ50/SZ180/CYB` 叠加宽基风格基线），精准捕获 2024H1 中证 1000 / 创业板新通道建仓并拦截 `2024-09-30 / 10-08` 狂热日 `CONFLICT` 误报，同时守住 `A500` 与 `588000` 零噪音底线；
+            - **官方主体事件源 + 季频总申赎抵消率 `K/C` + 联接季频持仓 + 池外宽基雷达**：每日增量轮询证监会首页 + 国新 + 诚通并内置可审计历史事件种子；底牌页拆出「实名锚 / 结构锚」双时钟、展示同季 `eastmoney_gmbd` 抵消率 `K/C` 与联接基金季频持仓，首屏新增零成本池外宽基异动观察卡片；
+            - **全链路 PIT 严谨性与工程可靠性收口**：修复 `STRUCT_ONLY` 通道退出锁死、逐 ETF 持仓覆盖与内容哈希重算、JJGG 精确披露日隔离与因果停牌校验、公告 Outbox 失败重试、标尺修改并发 `409 Conflict` 防失步与基准/净值分页补全；内建 `<2 MB` 冻结真实数据夹具供 CI 零跳过强制回归（63/63 全通）。
 
             > ⚠️ **免责声明**：本工具基于公开交易所与财经接口数据推演，仅刻画一级市场份额可观测动向，仅用于数据监测与个人复盘研究，不构成任何投资建议。
           files: |

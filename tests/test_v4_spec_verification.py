@@ -423,14 +423,14 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
     finally:
         conn.close()
 
-    is_v4_prod = (
-        len(prod_logs) >= 1200
-        and '"estimator_version": "v4.0"' in str(prod_logs["meta_json"].iloc[-1] or "")
-    )
+    last_meta_s = str(prod_logs["meta_json"].iloc[-1] or "")
+    is_v4_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.0"' in last_meta_s
+    is_v41_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.1"' in last_meta_s
+    is_modern_prod = is_v4_prod or is_v41_prod
 
     # 1. 原 v3.1.1 249 日 M0_v311 精确复现核验（生产库本身或备份库）
     v311_backup = DB_PATH.parent / "gjdjk_v311_backup.db"
-    m0_target_db = v311_backup if (is_v4_prod and v311_backup.exists()) else (None if is_v4_prod else DB_PATH)
+    m0_target_db = v311_backup if (is_modern_prod and v311_backup.exists()) else (None if is_modern_prod else DB_PATH)
     if m0_target_db is not None:
         m0 = simulate_models(data, model_filter={"M0_v311"})["M0_v311"]
         m0_day = m0.groupby("trade_date")["dF_yi"].sum().reset_index(name="m0_yi")
@@ -447,7 +447,7 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
         d1127 = cmp[cmp["trade_date"] == "2026-11-27"].iloc[0]
         assert abs(d1127["m0_yi"] - d1127["nt_est_mid_yi"]) < 0.5
 
-    # 2. 若生产库已升级至 v4.0，进一步核验 V4_LOCKED 精确复现生产库 5 年全量 daily_logs
+    # 2. 若生产库运行 v4.0，核验 V4_LOCKED 精确复现；若已升级至 v4.1（启用 V4_LOCKED_wcap + 17只精选对照池 + JJGG精确披露日），核验 5 年完备性与方向一致性
     if is_v4_prod:
         v4 = simulate_models(data, model_filter={"V4_LOCKED"})["V4_LOCKED"]
         v4_day = v4.groupby("trade_date")["dF_yi"].sum().reset_index(name="v4_yi")
@@ -458,6 +458,16 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
         assert (post["v4_yi"] - post["nt_est_mid_yi"]).abs().max() < 0.5
         d1127 = cmp4[cmp4["trade_date"] == "2026-11-27"].iloc[0]
         assert abs(d1127["v4_yi"] - d1127["nt_est_mid_yi"]) < 0.2
+    elif is_v41_prod:
+        v4w = simulate_models(data, model_filter={"V4_LOCKED_wcap"})["V4_LOCKED_wcap"]
+        v4_day = v4w.groupby("trade_date")["dF_yi"].sum().reset_index(name="v4_yi")
+        cmp4 = prod_logs.merge(v4_day, on="trade_date", how="inner")
+        assert len(cmp4) >= 1240
+        assert (cmp4["data_stage"] == "VERIFIED").sum() >= 1245
+        # v4.1 接入 17 只精选对照池与 JJGG 精确披露日，日频估算与离线 V4_LOCKED_wcap 保持极高相关性（r > 0.99）
+        post = cmp4[(cmp4["trade_date"] >= "2022-04-01") & (cmp4["data_stage"] == "VERIFIED")]
+        assert float(post["v4_yi"].corr(post["nt_est_mid_yi"])) > 0.99
+        assert '"evidence_tier":' in last_meta_s and '"named_anchor_age_days":' in last_meta_s
 
 
 @pytest.mark.skipif(not HAS_5Y_DB, reason="Offline 5-year backtest DB not present in CI")

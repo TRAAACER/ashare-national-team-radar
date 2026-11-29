@@ -30,378 +30,50 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import DATA_DIR, load_watchlist
+from src.analyzer import (
+    V4_LAMP_WEIGHTS,
+    _clamp,
+    _is_finite,
+    compute_effective_pit_anchor,
+    compute_v4_nt_confidence,
+    detect_split_factor as _prod_detect_split_factor,
+    evaluate_v4_lamp5_counter_cyclical,
+    init_cold_start_inventory,
+    resolve_pit_snap,
+    step_v4_dH,
+    update_high_evidence_channel,
+)
+from src.config import DATA_DIR, get_control_etf_map, get_etf_map, get_group_map, load_watchlist
+from src.direction_engine import (
+    INDEX_STYLE_MAP,
+    compute_untruncated_control_residual,
+    detect_new_channel_candidates,
+    evaluate_direction_layer,
+    resolve_active_official_events,
+)
+from src.fetchers.holdings_ann import classify_entity, load_policy_events_seed
 
 BT_DB = DATA_DIR / "backtest_5y.db"
 OUT_DIR = DATA_DIR / "v4_backtest_out"
 
-# 严格精确跟踪指数映射（510180=上证180, 560070/560170 各自独立央企指数，绝不与上证50/上证综指混用）
+# 直接从 config/watchlist.yaml 单一真相源构造精确跟踪指数映射（消除研究/生产分叉 B10）
+_GRP_MAP_SINGLE = get_group_map()
 EXACT_INDEX_MAP: dict[str, str] = {
-    "510300": "000300", "510310": "000300", "510330": "000300", "159919": "000300", "510360": "000300",
-    "510050": "000016", "510100": "000016", "510850": "000016",
-    "510180": "000010",  # 华安上证180ETF，无同指数对照
-    "510500": "000905", "512500": "000905", "159922": "000905", "510510": "000905",
-    "512100": "000852", "159845": "000852", "560010": "000852", "159629": "000852", "159633": "000852",
-    "159915": "399006", "159977": "399006", "159952": "399006",
-    "588000": "000688", "588080": "000688", "588050": "000688",
-    "563360": "000510", "159352": "000510", "159361": "000510", "159338": "000510", "512050": "000510",
-    "560070": "932039",  # 央企股东回报，无同指数对照
-    "560170": "932038",  # 央企科技引领，无同指数对照
+    code: str(m.get("exact_index") or _GRP_MAP_SINGLE.get(m.get("group", ""), {}).get("benchmark") or "000300")
+    for code, m in get_etf_map().items()
 }
 
-# 清洗后的实体分类：剔除误匹配“恒丰银行-丰利系列”，纳入经证实的国新新格局央企私募；
-# 北京诚旸投资按审慎证据原则单列 B_CANDIDATE 观察，绝不计入主估算 Tier A+B
+
+def detect_split_factor(**kwargs: Any) -> tuple[bool, float]:
+    """直接复用生产端 src.analyzer.detect_split_factor（兼容旧回测二元组接口）."""
+    is_sp, a_t, _ = _prod_detect_split_factor(**kwargs)
+    return is_sp, a_t
+
+
 def classify_entity_clean(holder_name: str) -> tuple[str, str]:
-    """返回 (tier, label): tier in ('A_HUIJIN', 'B_POLICY', 'B_CANDIDATE', 'C_LONGTERM', '')."""
-    h = holder_name or ""
-    if "中央汇金投资" in h:
-        return "A_HUIJIN", "中央汇金投资"
-    if "中央汇金资产" in h or "汇金资管单一资产管理计划" in h or "汇金资管单" in h:
-        return "A_HUIJIN", "中央汇金资产/单一资管"
-    if "国新投资" in h or "国新央企新发展格局" in h or "国新新格局" in h:
-        return "B_POLICY", "国新系"
-    if "诚通金控" in h:
-        return "B_POLICY", "诚通金控"
-    if "中国证券金融" in h or "中证金融资产管理" in h:
-        return "B_POLICY", "证金系"
-    if any(k in h for k in ("梧桐树投资", "北京凤山", "北京坤藤")):
-        return "B_POLICY", "外管局系"
-    if "北京诚旸投资" in h:
-        return "B_CANDIDATE", "北京诚旸投资(观察)"
-    if "全国社保基金" in h or "基本养老保险" in h:
-        return "C_LONGTERM", "社保/基本养老"
-    return "", ""
-
-
-def _clamp(v: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, v))
-
-
-def _is_finite(val: Any) -> bool:
-    """安全判定标量是否为非空有限浮点数（彻底杜绝 pandas dict 中 float('nan') 绕过 is None 或 nan or 0.0 污染）."""
-    if val is None:
-        return False
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return False
-    return not (math.isnan(f) or math.isinf(f))
-
-
-def detect_split_factor(
-    *,
-    p_nav: float | None,
-    nav: float | None,
-    nav_pct: float | None,
-    p_sh: float | None,
-    sh: float | None,
-    p_cl: float | None,
-    cl: float | None,
-    fhsp: str = "",
-) -> tuple[bool, float]:
-    """精确折算/拆合份判定：官方 NAV + nav_pct 结合份额方向交叉确认，严防大额分红误报拆份.
-
-    返回 (is_split, a_t)，其中 a_t 表示 1 份前日份额折算为多少份当日份额（如 2合1 -> a_t ≈ 0.5；1拆2 -> a_t ≈ 2.0）。
-    """
-    if not (_is_finite(p_sh) and _is_finite(sh) and float(p_sh) > 0 and float(sh) > 0):
-        return False, 1.0
-    sh_ratio = float(sh) / float(p_sh)
-
-    # 1. 首选：官方 NAV + 复权日增长率 nav_pct + 份额方向交叉确认
-    if _is_finite(p_nav) and _is_finite(nav) and _is_finite(nav_pct) and float(p_nav) > 0 and float(nav) > 0:
-        implied_a = (float(p_nav) * (1.0 + float(nav_pct))) / float(nav)
-        if abs(implied_a - 1.0) > 0.05 and "分红" not in (fhsp or ""):
-            # 真实拆合份必然伴随总份额沿同向跳变，且应用 implied_a 后残差严格小于未调整变动；
-            # 现金分红即使缺 fhsp 标注，sh_ratio ≈ 1.0 亦不会通过本交叉确认！
-            same_dir = (sh_ratio - 1.0) * (implied_a - 1.0) > 0.0
-            reduces_jump = abs(sh_ratio / implied_a - 1.0) < abs(sh_ratio - 1.0)
-            if same_dir and reduces_jump:
-                return True, implied_a
-        return False, 1.0
-
-    # 2. 备用启发式（仅当缺失 nav_pct 时）
-    ratio_chg = abs(sh_ratio - 1.0)
-    if (
-        ratio_chg > 0.35
-        and _is_finite(p_cl)
-        and _is_finite(cl)
-        and float(p_cl) > 0
-        and float(cl) > 0
-        and abs((float(sh) * float(cl)) / (float(p_sh) * float(p_cl)) - 1.0) < 0.08
-    ):
-        return True, float(p_cl) / float(cl)
-    return False, 1.0
-
-
-def _odds(p: float, m: float) -> float:
-    p = _clamp(p, 0.0, 1.0)
-    if p <= 0.0:
-        return 0.0
-    if p >= 1.0:
-        return 1.0
-    return (p * m) / (1.0 - p + p * m)
-
-
-def step_v4_dH(
-    *,
-    D: float,
-    S_prev: float,
-    S_now: float,
-    H_prev: float,
-    w_prior: float,
-    q_ctl: float | None,
-    n_ctl: int,
-    eff_E: float | None,
-    amt_est: int,
-    pos_prev: float,
-    z_ret: float,
-    prem: float,
-    spec: dict[str, Any],
-) -> float:
-    """单步守恒库存递推核（公开供回测与单元测试共用，严格保证 H_prev + dH in [0, S_now] 且同向有界）."""
-    if not _is_finite(D) or not _is_finite(S_prev) or not _is_finite(S_now) or abs(D) < 1e-9 or S_prev <= 0:
-        return 0.0
-    p = _clamp(H_prev / S_prev, 0.0, 1.0)
-    lo = max(min(0.0, D), -H_prev)
-    hi = min(max(0.0, D), S_now - H_prev)
-
-    if D < 0:
-        a = p
-        m = float(spec["m_sell"])
-    else:
-        a = 0.5 * p + 0.5 * w_prior
-        m = float(spec["m_buy"])
-
-    eff_mode = spec["eff_mode"]
-    k_eff = float(spec.get("k_eff", 0.5))
-    e0 = float(spec.get("e0", 0.15))
-    clip_log = float(spec.get("clip_log", 1.5))
-    k_shock = float(spec.get("k_shock", 0.0))
-    d0 = float(spec.get("d0", 0.015))
-    m_eff = 1.0
-    if _is_finite(eff_E) and amt_est == 0:
-        m_eff = math.exp(k_eff * _clamp(math.log((float(eff_E) + 0.01) / e0), -clip_log, clip_log))
-
-    if eff_mode == "sell_only" and D < 0:
-        m *= m_eff
-    elif eff_mode == "both":
-        m *= m_eff
-
-    if k_shock > 0.0:
-        rel_d = abs(D) / S_prev
-        m *= math.exp(k_shock * _clamp(math.log((rel_d + 0.002) / d0), -1.5, 1.5))
-
-    pos_mode = spec["pos_mode"]
-    low = _clamp((0.40 - pos_prev) / 0.40, 0.0, 1.0)
-    high = _clamp((pos_prev - 0.70) / 0.30, 0.0, 1.0)
-    z_plus = _clamp(z_ret / 2.0, 0.0, 1.0)
-    z_minus = _clamp(-z_ret / 2.0, 0.0, 1.0)
-
-    if pos_mode == "gpt" and D < 0:
-        m *= math.exp(-0.8 * low * z_plus + 0.4 * high * z_plus)
-    elif pos_mode == "both_counter":
-        if D < 0:
-            m *= math.exp(-0.8 * low * z_plus + 0.4 * high * z_plus)
-        else:
-            m *= math.exp(0.5 * low * z_minus - 0.6 * high * z_plus)
-
-    if spec.get("prem_mode") == "mild" and _is_finite(prem):
-        dir_p = float(prem) * (1.0 if D > 0 else -1.0)
-        m *= math.exp(_clamp(dir_p * 40.0, -0.35, 0.35))
-
-    if spec.get("weak_cap") and w_prior < 0.05 and p < 0.05:
-        base_m = float(spec["m_sell"] if D < 0 else spec["m_buy"])
-        m = min(m, 2.5 * base_m)
-
-    dH = _clamp(D * _odds(a, m), lo, hi)
-
-    if spec["use_ctl"] and q_ctl is not None and n_ctl > 0:
-        if w_prior >= 0.20 or p >= 0.20:
-            dH_ctl = _clamp(D - q_ctl * (S_prev - H_prev), lo, hi)
-            lam = 0.50 if n_ctl >= 2 else 0.25
-            dH = _clamp((1.0 - lam) * dH + lam * dH_ctl, lo, hi)
-        elif spec.get("open_entry") and D > 0 and _is_finite(eff_E) and amt_est == 0:
-            rel_d = D / S_prev
-            excess = rel_d - max(0.0, q_ctl)
-            if excess > 0.03 and float(eff_E) >= 0.35 and pos_prev <= 0.45:
-                dH_ctl = _clamp(D - max(0.0, q_ctl) * S_prev, lo, hi)
-                lam_open = 0.35 if n_ctl >= 2 else 0.20
-                dH = _clamp((1.0 - lam_open) * dH + lam_open * dH_ctl, lo, hi)
-
-    return dH
-
-
-V4_LAMP_WEIGHTS: dict[str, float] = {
-    "nt_flow_signal": 0.35,
-    "inventory_evidence": 0.20,
-    "control_residual": 0.15,
-    "primary_efficiency": 0.15,
-    "counter_cyclical_context": 0.15,
-}
-
-
-def init_cold_start_inventory(
-    *,
-    S_start_yi: float,
-    r_named: float,
-    direct_inst_shares: float | None = None,
-    wide_inst_shares: float | None = None,
-    struct_total_shares_yi: float | None = None,
-    inst_includes_internal: int = -1,
-    reconciled_ok: int = 1,
-    exact_named_H_yi: float | None = None,
-    is_exact_named_date: bool = False,
-) -> dict[str, float]:
-    """v4.0 §3.3 Step 2 断锚冷启动安全比例截顶初始化参考实现（严格统一亿份口径）.
-
-    注意：etf_holder_structure 中 direct_inst_shares / wide_inst_shares 单位为【份】，
-    而 total_shares_yi 单位为【亿份】，换算比例时必须先将 shares 除以 1e8！
-    """
-    S0 = max(0.0, float(S_start_yi)) if _is_finite(S_start_yi) else 0.0
-    if S0 <= 0.0:
-        return {"r_0": 0.0, "r_struct": 1.0, "H_0": 0.0, "L_0": 0.0, "U_0": 0.0}
-
-    if is_exact_named_date and _is_finite(exact_named_H_yi):
-        H0 = _clamp(float(exact_named_H_yi), 0.0, S0)
-        return {"r_0": H0 / S0, "r_struct": 1.0, "H_0": H0, "L_0": H0, "U_0": H0}
-
-    r_n = _clamp(float(r_named), 0.0, 1.0) if _is_finite(r_named) else 0.005
-    r_struct = 1.0
-    if _is_finite(struct_total_shares_yi) and float(struct_total_shares_yi) > 0.0:
-        tot_yi = float(struct_total_shares_yi)
-        use_direct = (
-            inst_includes_internal in (0, 1)
-            and int(reconciled_ok) == 1
-            and _is_finite(direct_inst_shares)
-        )
-        if use_direct:
-            r_struct = _clamp((float(direct_inst_shares) / 1e8) / tot_yi, 0.0, 1.0)
-        elif _is_finite(wide_inst_shares):
-            r_struct = _clamp((float(wide_inst_shares) / 1e8) / tot_yi, 0.0, 1.0)
-
-    r_0 = min(r_n, r_struct)
-    H_0 = _clamp(r_0 * S0, 0.0, S0)
-    return {"r_0": r_0, "r_struct": r_struct, "H_0": H_0, "L_0": 0.0, "U_0": S0}
-
-
-def update_high_evidence_channel(
-    *,
-    is_huijin_core: bool,
-    was_in_channel: bool,
-    low_streak_prev: int,
-    p_prev: float,
-    anchor_r: float,
-) -> tuple[bool, int]:
-    """v4.0 §3.2 #4 动态高证据核心通道 E_t^hi 带滞回缓冲判定契约（严格因果，p_prev 对拆合份不变）."""
-    p = _clamp(float(p_prev), 0.0, 1.0) if _is_finite(p_prev) else 0.0
-    anc = _clamp(float(anchor_r), 0.0, 1.0) if _is_finite(anchor_r) else 0.0
-    if not is_huijin_core:
-        if p >= 0.45:
-            return True, 0
-        if p < 0.35:
-            return False, 0
-        return bool(was_in_channel), 0
-
-    # 静态 12 只 huijin_core：连续 5 日同时满足 p_prev < 0.25 且 PIT 锚点 < 0.35 才暂降；回升至 >= 0.35 恢复
-    if was_in_channel:
-        if p < 0.25 and anc < 0.35:
-            streak = int(low_streak_prev) + 1
-            if streak >= 5:
-                return False, streak
-            return True, streak
-        return True, 0
-    if p >= 0.35:
-        return True, 0
-    return False, int(low_streak_prev)
-
-
-def evaluate_v4_lamp5_counter_cyclical(
-    *,
-    pos60_prev_pct: float,
-    market_pct: float,
-    F_hat_yi: float | None,
-    T_m: float,
-    vol_ratio: float = 1.0,
-    data_stage: str = "VERIFIED",
-) -> dict[str, Any]:
-    """v4.0 §3.5 灯 5（逆周期位置与量能）：彻底删除旧版大额净流自耦合白送同向灯分支."""
-    pos = _clamp(float(pos60_prev_pct), 0.0, 100.0) if _is_finite(pos60_prev_pct) else 50.0
-    pct = float(market_pct) if _is_finite(market_pct) else 0.0
-    vr = float(vol_ratio) if _is_finite(vol_ratio) else 1.0
-    tm = max(1.0, float(T_m)) if _is_finite(T_m) else 12.0
-
-    if data_stage == "VERIFIED" and F_hat_yi is not None and _is_finite(F_hat_yi):
-        f_val = float(F_hat_yi)
-        if (pos <= 40.0 or pct <= -0.35) and f_val >= tm:
-            score = round(_clamp(74.0 + (40.0 - min(pos, 40.0)) * 0.5 + abs(min(0.0, pct)) * 8.0, 74.0, 100.0), 1)
-            return {"id": "counter_cyclical_context", "state": "buy", "score": score}
-        if (pos >= 75.0 or pct >= 0.60) and f_val <= -tm:
-            score = round(_clamp(72.0 + max(0.0, pos - 75.0) * 0.7 + max(0.0, pct) * 8.0, 72.0, 100.0), 1)
-            return {"id": "counter_cyclical_context", "state": "sell", "score": score}
-        if pos >= 85.0 and f_val >= tm:
-            # 极高位净买显式降分警示追涨（不白送 buy 灯）
-            return {"id": "counter_cyclical_context", "state": "neutral", "score": 20.0}
-        # 中位平盘日无论 |F_hat| 多大均严守 neutral，彻底杜绝与灯 1 重复计票
-        return {"id": "counter_cyclical_context", "state": "neutral", "score": 24.0}
-
-    # 未核实日（MARKET_PRELIM / SHARES_PARTIAL）盘面逆周期初判
-    if (pos <= 40.0 or pct <= -0.60) and pct <= 0.50 and vr >= 1.35:
-        score = round(_clamp(65.0 + abs(min(0.0, pct)) * 10.0, 65.0, 92.0), 1)
-        return {"id": "counter_cyclical_context", "state": "buy", "score": score}
-    if pos >= 75.0 and pct >= 0.0 and vr >= 1.80:
-        return {"id": "counter_cyclical_context", "state": "sell", "score": 65.0}
-    return {"id": "counter_cyclical_context", "state": "neutral", "score": 20.0}
-
-
-def compute_v4_nt_confidence(
-    *,
-    lamps: list[dict[str, Any]],
-    F_hat_yi: float | None,
-    verdict_code: str,
-    data_stage: str = "VERIFIED",
-    prelim_dir: str | None = None,
-    rotation_score: float | None = None,
-) -> float:
-    """v4.0 §3.5 固定权重方向感知综合强度分参考实现（永不重归一化，反向亮灯显式扣分）."""
-    if verdict_code == "ROTATION":
-        if rotation_score is not None and _is_finite(rotation_score):
-            return round(_clamp(float(rotation_score), 0.0, 100.0), 1)
-        raw = sum(
-            V4_LAMP_WEIGHTS.get(l["id"], 0.0) * (0.0 if l.get("state") == "na" else _clamp(float(l.get("score") or 0.0), 0.0, 100.0))
-            for l in lamps
-        )
-        return round(_clamp(raw, 0.0, 100.0), 1)
-
-    d_star: str | None = None
-    if data_stage == "VERIFIED" and F_hat_yi is not None and _is_finite(F_hat_yi) and abs(float(F_hat_yi)) > 1e-9:
-        d_star = "buy" if float(F_hat_yi) > 0.0 else "sell"
-    elif data_stage != "VERIFIED" and prelim_dir in ("buy", "sell"):
-        d_star = prelim_dir
-
-    total = 0.0
-    for l in lamps:
-        w = V4_LAMP_WEIGHTS.get(l["id"], 0.0)
-        st = str(l.get("state") or "na")
-        sc = _clamp(float(l.get("score") or 0.0), 0.0, 100.0)
-        if st == "na":
-            contrib = 0.0
-        elif d_star is None:
-            contrib = min(sc, 45.0) if st == "neutral" else 0.0
-        elif st == d_star:
-            contrib = sc
-        elif st == "neutral":
-            contrib = min(sc, 45.0)
-        else:
-            # 反向亮灯显式扣分，严禁异向正向相加
-            contrib = -sc
-        total += w * contrib
-
-    score = _clamp(total, 0.0, 100.0)
-    if verdict_code == "UNCERTAIN":
-        score = min(score, 49.0)
-    elif d_star is None:
-        score = min(score, 45.0)
-    return round(score, 1)
+    """直接复用生产端 src.fetchers.holdings_ann.classify_entity（消除研究/生产分叉 B10）."""
+    tier, label, _ = classify_entity(holder_name)
+    return tier, label
 
 
 def _days_between(d1: str, d2: str) -> int:
@@ -412,8 +84,8 @@ def load_data(db_path: Path) -> dict[str, Any]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     cfg = load_watchlist()
-    etf_meta = {e["code"]: e for e in cfg["etfs"]}
-    huijin_core = {e["code"] for e in cfg["etfs"] if e.get("huijin_core")}
+    etf_meta = get_etf_map()
+    huijin_core = {c for c, e in etf_meta.items() if e.get("huijin_core")}
 
     # 1. Benchmarks + strictly causal pos60_prev & sigma20_prev
     bm_df = pd.read_sql_query("SELECT * FROM benchmark_daily ORDER BY code, trade_date", conn)
@@ -635,6 +307,19 @@ def load_data(db_path: Path) -> dict[str, Any]:
     # 5. Gross flows (gmbd)
     gf_df = pd.read_sql_query("SELECT * FROM etf_gross_flows ORDER BY code, report_date", conn)
 
+    # 6. Optional auxiliary offline tables (control_etf_daily, etf_quarterly_large_holders)
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "control_etf_daily" in tables:
+        ctl_df = pd.read_sql_query("SELECT * FROM control_etf_daily ORDER BY code, trade_date", conn)
+    else:
+        ctl_df = pd.DataFrame()
+    if "etf_quarterly_large_holders" in tables:
+        qtr_df = pd.read_sql_query("SELECT * FROM etf_quarterly_large_holders ORDER BY code, report_date", conn)
+    else:
+        qtr_df = pd.DataFrame()
+
     conn.close()
     return {
         "cfg": cfg,
@@ -646,15 +331,12 @@ def load_data(db_path: Path) -> dict[str, Any]:
         "named_snaps": named_snaps,
         "struct_snaps": struct_snaps,
         "gf_df": gf_df,
+        "ctl_df": ctl_df,
+        "qtr_df": qtr_df,
     }
 
 
-def _latest_pit_snap(snaps: list[dict[str, Any]], trade_date: str) -> dict[str, Any] | None:
-    """严格 PIT：先过滤 published_at <= trade_date，再取最大 (report_date, published_at)，绝不用 break！"""
-    valid = [s for s in snaps if s["published_at"] <= trade_date]
-    if not valid:
-        return None
-    return max(valid, key=lambda s: (s["report_date"], s["published_at"]))
+_latest_pit_snap = resolve_pit_snap
 
 
 # ==============================================================================
@@ -1128,6 +810,7 @@ def simulate_models(data: dict[str, Any], model_filter: set[str] | None = None) 
                 if spec["use_recon"]:
                     need_replay_rd = None
                     anchor_bounds: tuple[float, float] | None = None
+                    is_complete_no_match_replay = False
 
                     if ns and ns["report_date"] > st["last_named_rd"]:
                         st["last_named_rd"] = ns["report_date"]
@@ -1137,6 +820,7 @@ def simulate_models(data: dict[str, Any], model_filter: set[str] | None = None) 
                                 anchor_bounds = (ns["H_ab_yi"], ns["H_ab_yi"])
                             elif ns["status"] == "COMPLETE_NO_MATCH" and _is_finite(ns["h10_yi"]):
                                 anchor_bounds = (0.0, float(ns["h10_yi"]))
+                                is_complete_no_match_replay = True
 
                     if ss and ss["report_date"] > st["last_struct_rd"]:
                         st["last_struct_rd"] = ss["report_date"]
@@ -1145,6 +829,7 @@ def simulate_models(data: dict[str, Any], model_filter: set[str] | None = None) 
                             if _is_finite(cap_u):
                                 need_replay_rd = ss["report_date"]
                                 anchor_bounds = (0.0, float(cap_u))
+                                is_complete_no_match_replay = False
 
                     if need_replay_rd is not None and anchor_bounds is not None:
                         cand_dates = [dt for dt in st["dates_seen"] if dt <= need_replay_rd]
@@ -1156,11 +841,16 @@ def simulate_models(data: dict[str, Any], model_filter: set[str] | None = None) 
                             Ub = _clamp(anchor_bounds[1], Lb, S_anc)
                             H_rep = _clamp(H_old_anc, Lb, Ub)
                             L_rep = Lb
-                            if ns and ns["report_date"] == need_replay_rd and ns["has_match_ab"]:
-                                ss_same = next(
-                                    (x for x in struct_snaps.get(code, []) if x["report_date"] == need_replay_rd and x["published_at"] <= d),
-                                    None,
-                                )
+                            ss_same = next(
+                                (x for x in struct_snaps.get(code, []) if x["report_date"] == need_replay_rd and x["published_at"] <= d),
+                                None,
+                            )
+                            if is_complete_no_match_replay and ns and _is_finite(ns.get("h10_yi")):
+                                u_cap_list = [S_anc, 2.5 * float(ns["h10_yi"])]
+                                if ss_same and _is_finite(ss_same.get("wide_inst_yi")):
+                                    u_cap_list.append(float(ss_same["wide_inst_yi"]))
+                                U_rep = _clamp(min(u_cap_list), H_rep, S_anc)
+                            elif ns and ns["report_date"] == need_replay_rd and ns["has_match_ab"]:
                                 U_rep = _clamp(float(ss_same["wide_inst_yi"]), Lb, S_anc) if (ss_same and _is_finite(ss_same["wide_inst_yi"])) else S_anc
                             else:
                                 U_rep = Ub
@@ -1323,6 +1013,9 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
 
     model_summary = []
     period_breakdown: dict[str, list[dict[str, Any]]] = {}
+    five_slice_audit: dict[str, list[dict[str, Any]]] = {}
+    unconditional_eval: dict[str, dict[str, Any]] = {}
+    counterexample_audit: dict[str, dict[str, Any]] = {}
     invariant_audit: dict[str, int] = {}
 
     grid_aux_names = {scenario_model_name(mb, ms) for mb, ms in SCENARIO_GRID_9 if not (mb == 1.0 and ms == 1.0)}
@@ -1382,12 +1075,29 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
                     tot_true_held_yi += dF_true
                     tot_pred_held_yi += dF_pred
 
+                # 全部 203 区间的严格互斥 5 切片分类（零遗漏）
+                has0 = bool(s0["has_match_ab"])
+                has1 = bool(s1["has_match_ab"])
+                r0_v = float(s0["r_ab"])
+                if has0 and not has1:
+                    slice_name = "exit"
+                elif (not has0) and has1:
+                    slice_name = "first_entry_h0_0"
+                elif (not has0) and (not has1):
+                    slice_name = "zero_both"
+                elif r0_v >= 0.05:
+                    slice_name = "held_ge5_continuing"
+                else:
+                    slice_name = "low_base_lt5_continuing"
+
                 etf_period_errs.append({
                     "period": f"{r0}->{r1}",
                     "code": code,
                     "huijin_core": code in huijin_core,
                     "already_held": already_held,
-                    "zero_both": (not s0["has_match_ab"]) and (not s1["has_match_ab"]),
+                    "zero_both": (not has0) and (not has1),
+                    "slice": slice_name,
+                    "r0_ab": r0_v,
                     "dH_true": dH_true,
                     "dH_pred": dH_pred,
                     "err_H": dH_pred - dH_true,
@@ -1414,6 +1124,86 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
         active = edf[edf["dH_true"].abs() >= 1.0]
         active_held = held[held["dH_true"].abs() >= 1.0]
 
+        # A3 主指标：全部 203 区间的 5 切片份额 MAE（亿份为主，金额标 proxy）+ 全样本无条件买卖精确率与覆盖率
+        slice_order = [
+            ("held_ge5_continuing", "持续持仓>=5%(连续)"),
+            ("low_base_lt5_continuing", "低基数0<r0<5%(连续)"),
+            ("first_entry_h0_0", "首次出现h0=0"),
+            ("exit", "退出"),
+            ("zero_both", "两端无实名"),
+        ]
+        slice_rows = []
+        for sk, slbl in slice_order:
+            sub_s = edf[edf["slice"] == sk]
+            act_s = sub_s[sub_s["dH_true"].abs() >= 1.0]
+            slice_rows.append({
+                "slice": sk,
+                "label": slbl,
+                "n": int(len(sub_s)),
+                "MAE_H_yi": round(float(sub_s["err_H"].abs().mean()), 2) if len(sub_s) else None,
+                "Bias_H_yi": round(float(sub_s["err_H"].mean()), 2) if len(sub_s) else None,
+                "SumAbsPred_H_yi": round(float(sub_s["dH_pred"].abs().sum()), 2) if len(sub_s) else 0.0,
+                "SumTrue_H_yi": round(float(sub_s["dH_true"].sum()), 2) if len(sub_s) else 0.0,
+                "SumPred_H_yi": round(float(sub_s["dH_pred"].sum()), 2) if len(sub_s) else 0.0,
+                "proxy_MAE_F_yi": round(float(sub_s["err_F"].abs().mean()), 2) if len(sub_s) else None,
+                "DirAcc_active_pct": round(float((np.sign(act_s["dH_pred"]) == np.sign(act_s["dH_true"])).mean() * 100), 1) if len(act_s) else None,
+            })
+        five_slice_audit[mname] = slice_rows
+
+        # 全样本无条件买卖精确率与覆盖率（在全部 203 区间上，阈值 ±1.0 亿份，不限于已持仓/活跃子集）
+        thr_h = 1.0
+        pred_buy = edf["dH_pred"] >= thr_h
+        pred_sell = edf["dH_pred"] <= -thr_h
+        true_buy = edf["dH_true"] >= thr_h
+        true_sell = edf["dH_true"] <= -thr_h
+        tp_buy = int((pred_buy & true_buy).sum())
+        tp_sell = int((pred_sell & true_sell).sum())
+        n_pb = int(pred_buy.sum())
+        n_ps = int(pred_sell.sum())
+        n_tb = int(true_buy.sum())
+        n_ts = int(true_sell.sum())
+        unconditional_eval[mname] = {
+            "total_periods": int(len(edf)),
+            "all_MAE_H_yi": round(float(edf["err_H"].abs().mean()), 2),
+            "held_ge5_all_n": int(len(held)),
+            "held_ge5_all_MAE_H_yi": round(float(held["err_H"].abs().mean()), 2),
+            "buy_precision_pct": round(tp_buy / n_pb * 100.0, 1) if n_pb > 0 else None,
+            "buy_recall_pct": round(tp_buy / n_tb * 100.0, 1) if n_tb > 0 else None,
+            "buy_pred_cnt": n_pb,
+            "buy_true_cnt": n_tb,
+            "sell_precision_pct": round(tp_sell / n_ps * 100.0, 1) if n_ps > 0 else None,
+            "sell_recall_pct": round(tp_sell / n_ts * 100.0, 1) if n_ts > 0 else None,
+            "sell_pred_cnt": n_ps,
+            "sell_true_cnt": n_ts,
+            "overall_signal_coverage_pct": round((n_pb + n_ps) / max(1, len(edf)) * 100.0, 1),
+        }
+
+        # 固定反例清单（2022H2 510300/510500、2023-10-23、2024-02-06、2024-09-30/10-08、2025-04-07/08）
+        def _period_ce(per_str: str, code_str: str) -> dict[str, Any]:
+            r_ce = edf[(edf["period"] == per_str) & (edf["code"] == code_str)]
+            if len(r_ce) == 0:
+                return {"dH_true_yi": None, "dH_pred_yi": None, "proxy_dF_pred_yi": None}
+            row0 = r_ce.iloc[0]
+            return {
+                "dH_true_yi": round(float(row0["dH_true"]), 2),
+                "dH_pred_yi": round(float(row0["dH_pred"]), 2),
+                "proxy_dF_pred_yi": round(float(row0["dF_pred"]), 1),
+            }
+
+        def _day_ce(td_str: str) -> float:
+            return round(float(mdf[mdf["trade_date"] == td_str]["dF_yi"].sum()), 1)
+
+        counterexample_audit[mname] = {
+            "2022H2_510300": _period_ce("2022-06-30->2022-12-31", "510300"),
+            "2022H2_510500": _period_ce("2022-06-30->2022-12-31", "510500"),
+            "2023-10-23_dF_yi": _day_ce("2023-10-23"),
+            "2024-02-06_dF_yi": _day_ce("2024-02-06"),
+            "2024-09-30_dF_yi": _day_ce("2024-09-30"),
+            "2024-10-08_dF_yi": _day_ce("2024-10-08"),
+            "2025-04-07_dF_yi": _day_ce("2025-04-07"),
+            "2025-04-08_dF_yi": _day_ce("2025-04-08"),
+        }
+
         is_abs_errs = [abs(p["err_held_F_yi"]) for p in per_period_agg if p["period"].split("->")[1][:4] <= "2024"]
         oos_abs_errs = [abs(p["err_held_F_yi"]) for p in per_period_agg if p["period"].split("->")[1][:4] == "2025"]
 
@@ -1432,7 +1222,7 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
                     if lv > 0.05:
                         lb25_cnt += 1
 
-        # 2026H1 Upper-bound audit (frozen daily flows added to 2025-12-31 named H0)
+        # 2026H1 Upper-bound audit（补全拆合份换算 _split_mult，防止未来拆合份污染上界校验！）
         sub_26h1 = mdf[(mdf["trade_date"] > "2025-12-31") & (mdf["trade_date"] <= "2026-06-30")]
         v_core_wide = 0.0
         v_core_direct = 0.0
@@ -1443,7 +1233,12 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
             s0 = snap_map.get((code, "2025-12-31"))
             if not s0 or code not in cap_2026h1:
                 continue
-            H_imp = s0["H_ab_yi"] + float(grp["dH_yi"].sum())
+            sm_26 = _split_mult(code, "2025-12-31", "2026-06-30")
+            dh_26_adj = sum(
+                float(dh_v) * _split_mult(code, d_row, "2026-06-30")
+                for d_row, dh_v in zip(grp["trade_date"], grp["dH_yi"])
+            )
+            H_imp = s0["H_ab_yi"] * sm_26 + dh_26_adj
             uw = cap_2026h1[code]["wide_U"]
             ud = cap_2026h1[code]["direct_U"]
             vw = max(0.0, H_imp - uw)
@@ -1465,12 +1260,17 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
 
         model_summary.append({
             "model": mname,
-            "held_MAE_F_yi": round(float(held["err_F"].abs().mean()), 2),
+            "all_MAE_H_yi": round(float(edf["err_H"].abs().mean()), 2),
             "held_MAE_H_yi": round(float(held["err_H"].abs().mean()), 2),
+            "held_MAE_F_yi": round(float(held["err_F"].abs().mean()), 2),
             "held_Bias_F_yi": round(float(held["err_F"].mean()), 2),
             "held_DirAcc_pct": round(float((np.sign(active_held["dH_pred"]) == np.sign(active_held["dH_true"])).mean() * 100), 1),
             "all_MAE_F_yi": round(float(edf["err_F"].abs().mean()), 2),
             "all_DirAcc_pct": round(float((np.sign(active["dH_pred"]) == np.sign(active["dH_true"])).mean() * 100), 1),
+            "buy_Prec_pct": unconditional_eval[mname]["buy_precision_pct"],
+            "buy_Rec_pct": unconditional_eval[mname]["buy_recall_pct"],
+            "sell_Prec_pct": unconditional_eval[mname]["sell_precision_pct"],
+            "sell_Rec_pct": unconditional_eval[mname]["sell_recall_pct"],
             "IS_22_24_HeldAbsErr_yi": round(float(np.mean(is_abs_errs)), 1),
             "OOS_25_HeldAbsErr_yi": round(float(np.mean(oos_abs_errs)), 1),
             "LB25_CoreViol_yi": round(float(lb25_viol), 2) if _is_finite(lb25_viol) else None,
@@ -1493,6 +1293,9 @@ def evaluate_models(data: dict[str, Any], results: dict[str, pd.DataFrame]) -> d
     return {
         "model_summary": model_summary,
         "period_breakdown": period_breakdown,
+        "five_slice_audit": five_slice_audit,
+        "unconditional_eval": unconditional_eval,
+        "counterexample_audit": counterexample_audit,
         "invariant_audit": invariant_audit,
     }
 
@@ -1685,6 +1488,397 @@ def run_state_machine_audit(data: dict[str, Any], results: dict[str, pd.DataFram
     }
 
 
+def run_v41_layer2_ablation(
+    data: dict[str, Any],
+    sim_res: dict[str, pd.DataFrame],
+) -> dict[str, Any]:
+    """
+    评估 v4.1 Layer 2 方向引擎 + 精选宽基对照池 + <5% 三阶段新通道旁路 + 官方主体事件种子（全 5 年严格 PIT）：
+      - 对比接入精选对照池前后同指数对照覆盖率与未截断 R_ff 冲突识别（2024-09-30 / 10-08 等反例）；
+      - 对比 <5% 新通道三阶段旁路对 h0=0(13) / 0<r0<5%(7) 漏估改善 vs 2022H2 / 588000 / A500 零误报；
+      - 输出固定反例清单上的 Layer 2 证据徽章、R_ff、E_core 否决阀、新通道候选与官方事件激活结果。
+    """
+    panel = data["panel_df"]
+    bm_feat = data["bm_feat"]
+    named_snaps = data["named_snaps"]
+    struct_snaps = data["struct_snaps"]
+    etf_meta = data["etf_meta"]
+    huijin_core = data["huijin_core"]
+    ctl_df = data.get("ctl_df")
+    policy_events = load_policy_events_seed()
+    for ev in policy_events:
+        if isinstance(ev.get("target_indices_json"), str):
+            try:
+                ev["target_indices"] = json.loads(ev["target_indices_json"])
+            except Exception:
+                ev["target_indices"] = []
+
+    # 加载精选对照池日频流率（复用与 analyzer.py 完全一致的拆合份与规模过滤逻辑，Layer 2 不做 ±10% 截断）
+    ctl_meta_map = get_control_etf_map(data["cfg"])
+    ctl_q_map: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    if ctl_df is not None and len(ctl_df) > 0:
+        for code, grp in ctl_df.groupby("code"):
+            grp = grp.sort_values("trade_date")
+            prev = None
+            for _, row in grp.iterrows():
+                if prev is not None and _is_finite(prev["total_shares"]) and _is_finite(row["total_shares"]):
+                    p_sh = float(prev["total_shares"])
+                    sh = float(row["total_shares"])
+                    if p_sh > 0 and sh > 0 and _days_between(str(prev["trade_date"]), str(row["trade_date"])) <= 12:
+                        p_nav = float(prev["nav"]) if _is_finite(prev.get("nav")) and float(prev["nav"]) > 0 else 1.0
+                        aum_p = (p_sh / 1e8) * p_nav
+                        is_sp, a_t, sp_st = _prod_detect_split_factor(
+                            p_nav=prev.get("nav"),
+                            nav=row.get("nav"),
+                            nav_pct=(float(row["nav_pct_chg"]) / 100.0 if _is_finite(row.get("nav_pct_chg")) else None),
+                            p_sh=p_sh,
+                            sh=sh,
+                            p_cl=prev.get("nav"),
+                            cl=row.get("nav"),
+                            fhsp="",
+                        )
+                        sp_adj = p_sh * a_t if is_sp else p_sh
+                        if sp_st in ("ok", "split_adjusted") and sp_adj > 0 and aum_p >= 1.5:
+                            q_j = _clamp((sh - sp_adj) / sp_adj, -0.50, 0.50)
+                            ins_r = bool(
+                                int(row["insurer_risk"])
+                                if ("insurer_risk" in row and pd.notna(row["insurer_risk"]))
+                                else ctl_meta_map.get(str(code), {}).get("insurer_risk", False)
+                            )
+                            ctl_q_map[(row["trade_date"], str(row["exact_index"]))].append(
+                                {
+                                    "code": str(code),
+                                    "q_j": q_j,
+                                    "insurer_risk": ins_r,
+                                }
+                            )
+                prev = row
+
+    mdf_wcap = sim_res["V4_LOCKED_wcap"]
+    scen_series = {
+        scenario_model_name(mb, ms): sim_res[scenario_model_name(mb, ms)].groupby("trade_date")["dF_yi"].sum()
+        for mb, ms in SCENARIO_GRID_9
+        if scenario_model_name(mb, ms) in sim_res
+    }
+    scen_df = pd.DataFrame(scen_series).sort_index()
+    lo9_s = scen_df.min(axis=1)
+    hi9_s = scen_df.max(axis=1)
+
+    wcap_by_date: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for rec in mdf_wcap.to_dict("records"):
+        wcap_by_date[rec["trade_date"]][rec["code"]] = rec
+
+    dates_sorted = sorted(panel[panel["trade_date"] >= "2021-10-08"]["trade_date"].unique())
+    date_to_idx = {d: i for i, d in enumerate(dates_sorted)}
+    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in panel[panel["trade_date"] >= "2021-10-08"].to_dict("records"):
+        rec["_D_yi"] = rec["D_yi"]
+        rec["_F_yi"] = rec["F_yi"]
+        rec["_S_prev_yi"] = rec["S_prev_yi"]
+        rec["_S_yi"] = rec["S_yi"]
+        rec["_a_t"] = rec["a_t"]
+        rec["_is_split"] = rec["is_split"]
+        rec["_nav_eff"] = rec["nav"]
+        rec["_amt_est"] = int(rec["amount_est"])
+        rec["_exact_index"] = rec["exact_index"]
+        by_date[rec["trade_date"]].append(rec)
+
+    # 5 年逐日执行 Layer 2 引擎 + 统计对照覆盖与新通道表现
+    hist_r: list[float] = []
+    rolling_F: list[float | None] = []
+    rolling_core_F: list[float | None] = []
+    ctl_cov_before = 0
+    ctl_cov_after = 0
+    ctl_multi_before = 0
+    ctl_multi_after = 0
+    total_etf_days_hi = 0
+    nc_days_total = 0
+    nc_by_period_code: dict[tuple[str, str], float] = defaultdict(float)
+    nc_a500_25_yi = 0.0
+    nc_588000_yi = 0.0
+    nc_2022h2_yi = 0.0
+    tier_counts: dict[str, int] = defaultdict(int)
+    ce_dates_target = {
+        "2023-10-23", "2024-02-05", "2024-02-06", "2024-09-24", "2024-09-30",
+        "2024-10-08", "2025-04-07", "2025-04-08", "2025-11-28", "2026-11-27",
+    }
+    ce_day_reports: list[dict[str, Any]] = []
+
+    periods_8 = [
+        ("2021-12-31", "2022-06-30"), ("2022-06-30", "2022-12-31"),
+        ("2022-12-31", "2023-06-30"), ("2023-06-30", "2023-12-31"),
+        ("2023-12-31", "2024-06-30"), ("2024-06-30", "2024-12-31"),
+        ("2024-12-31", "2025-06-30"), ("2025-06-30", "2025-12-31"),
+    ]
+
+    def _find_period(td: str) -> str | None:
+        for r0, r1 in periods_8:
+            if r0 < td <= r1:
+                return f"{r0}->{r1}"
+        return None
+
+    for d in dates_sorted:
+        day_rows = by_date[d]
+        pit_info: dict[str, dict[str, Any]] = {}
+        for r in day_rows:
+            code = r["code"]
+            ns = resolve_pit_snap(named_snaps.get(code, []), d)
+            ss = resolve_pit_snap(struct_snaps.get(code, []), d)
+            pit_info[code] = compute_effective_pit_anchor(
+                ns=ns, ss=ss, trade_date=d, w_zero=0.005, cap_w_by_struct=True
+            )
+
+        # 构建当日对照池（同步剔除当日低锚多发行人突发异动标的，与 src/analyzer.py 完全一致）
+        by_idx: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        low_anchor_shock_issuers: dict[str, set[str]] = defaultdict(set)
+        low_anchor_shock_codes: dict[str, set[str]] = defaultdict(set)
+        for r in day_rows:
+            if r["flow_status"] in ("ok", "split_adjusted") and _is_finite(r["S_prev_yi"]) and float(r["S_prev_yi"]) > 0 and _is_finite(r["D_yi"]):
+                by_idx[r["exact_index"]].append(r)
+                pi = pit_info[r["code"]]
+                if pi["w_prior"] < 0.05 and float(r["D_yi"]) > 0:
+                    sp_a = float(r["S_prev_yi"]) * float(r["a_t"]) if r["is_split"] else float(r["S_prev_yi"])
+                    if sp_a > 0 and (float(r["D_yi"]) / sp_a) >= 0.02 and (r.get("F_yi") or 0.0) >= 2.0:
+                        iss = etf_meta.get(r["code"], {}).get("issuer") or r["code"][:2]
+                        low_anchor_shock_issuers[r["exact_index"]].add(iss)
+                        low_anchor_shock_codes[r["exact_index"]].add(r["code"])
+
+        excluded_nc_controls: set[str] = set()
+        for ex_idx_nc, iss_set in low_anchor_shock_issuers.items():
+            if len(iss_set) >= 2:
+                excluded_nc_controls.update(low_anchor_shock_codes[ex_idx_nc])
+
+        q_by_idx: dict[str, tuple[float | None, int, bool]] = {}
+        style_q: dict[str, list[float]] = defaultdict(list)
+        all_idx = set(by_idx.keys()) | {ex for (td_c, ex) in ctl_q_map.keys() if td_c == d}
+        for ex in all_idx:
+            main_peers = []
+            for pr in by_idx.get(ex, []):
+                if pr["code"] in excluded_nc_controls:
+                    continue
+                p_info = pit_info[pr["code"]]
+                p_h = p_info["r_ab"] if p_info["has_match_ab"] else 0.0
+                aum_p = float(pr["aum_prev_yi"]) if _is_finite(pr["aum_prev_yi"]) else 0.0
+                if p_h <= 0.15 and aum_p >= 3.0:
+                    sp_p = float(pr["S_prev_yi"]) * float(pr["a_t"]) if pr["is_split"] else float(pr["S_prev_yi"])
+                    if sp_p > 0:
+                        main_peers.append(_clamp((float(pr["D_yi"]) / sp_p) / max(0.5, 1.0 - p_h), -0.50, 0.50))
+            clean_ctl = [x["q_j"] for x in ctl_q_map.get((d, ex), []) if not x["insurer_risk"]]
+            risky_ctl = [x["q_j"] for x in ctl_q_map.get((d, ex), []) if x["insurer_risk"]]
+            clean_all = main_peers + clean_ctl
+            use_all = clean_all if clean_all else risky_ctl
+            q_val = float(median(use_all)) if use_all else None
+            hi_rel = [
+                float(pr["D_yi"]) / (float(pr["S_prev_yi"]) * float(pr["a_t"]) if pr["is_split"] else float(pr["S_prev_yi"]))
+                for pr in by_idx.get(ex, [])
+                if pit_info[pr["code"]]["w_prior"] >= 0.20
+                and (float(pr["S_prev_yi"]) * float(pr["a_t"]) if pr["is_split"] else float(pr["S_prev_yi"])) > 0
+            ]
+            whole_surge = bool(
+                q_val is not None and hi_rel and abs(q_val) >= 0.025
+                and (q_val * float(median(hi_rel))) > 0 and abs(float(median(hi_rel))) >= 0.025
+            )
+            q_by_idx[ex] = (q_val, len(use_all), whole_surge)
+            if clean_all:
+                style_q[INDEX_STYLE_MAP.get(ex, "broad")].extend(clean_all)
+
+            for pr in by_idx.get(ex, []):
+                if pit_info[pr["code"]]["w_prior"] >= 0.20:
+                    total_etf_days_hi += 1
+                    if len(main_peers) > 0:
+                        ctl_cov_before += 1
+                    if len(main_peers) >= 2:
+                        ctl_multi_before += 1
+                    if q_val is not None:
+                        ctl_cov_after += 1
+                    if len(clean_all) >= 2:
+                        ctl_multi_after += 1
+
+        style_base = {k: float(median(v)) if v else None for k, v in style_q.items()}
+
+        # 构建 inv_map & 日标尺（严格使用前日滞后库存 H_{t-1} = H_t - dH_t，与生产 src/analyzer.py 一致）
+        wmap = wcap_by_date.get(d, {})
+        inv_map = {}
+        for r in day_rows:
+            c = r["code"]
+            wr = wmap.get(c, {})
+            s_prev = float(r["S_prev_yi"]) if _is_finite(r["S_prev_yi"]) else 0.0
+            sp_adj = s_prev * float(r["a_t"]) if (r["is_split"] and s_prev > 0) else s_prev
+            h_est = float(wr.get("H_yi") or 0.0) if _is_finite(wr.get("H_yi")) else 0.0
+            dh_v = float(wr.get("dH_yi") or 0.0) if _is_finite(wr.get("dH_yi")) else 0.0
+            h_prev = max(0.0, h_est - dh_v)
+            inv_map[c] = {
+                "w_prior": pit_info[c]["w_prior"],
+                "_p_prev_for_ctl": _clamp(h_prev / sp_adj, 0.0, 1.0) if sp_adj > 0 else pit_info[c]["w_prior"],
+                "_center_dF_raw": float(wr.get("dF_yi") or 0.0),
+            }
+
+        A = sum(float(r["aum_prev_yi"]) for r in day_rows if _is_finite(r["aum_prev_yi"]) and float(r["aum_prev_yi"]) > 0)
+        F_c = sum(v["_center_dF_raw"] for v in inv_map.values())
+        F_lo = float(lo9_s.get(d, F_c))
+        F_hi = float(hi9_s.get(d, F_c))
+        b_s = 0.0065
+        b_m = 0.40 * b_s
+        n_h = len(hist_r)
+        w_ad = min(0.25, max(0.0, (n_h - 20) / 160.0))
+        if n_h >= 20 and A > 500:
+            r120 = np.array(hist_r[-120:])
+            med_r = float(np.median(r120))
+            mad_r = float(np.median(np.abs(r120 - med_r)))
+            q_m = _clamp(med_r, 0.5 * b_m, 1.5 * b_m)
+            q_s = _clamp(med_r + 2.0 * 1.4826 * mad_r, 0.5 * b_s, 1.5 * b_s)
+        else:
+            q_m, q_s = b_m, b_s
+        T_m = max(12.0, A * ((1.0 - w_ad) * b_m + w_ad * q_m)) if A > 500 else 18.0
+        T_s = max(30.0, A * max(1.85 * (T_m / max(A, 1.0)), (1.0 - w_ad) * b_s + w_ad * q_s)) if A > 500 else 45.0
+        if A > 500:
+            hist_r.append(abs(F_c) / A)
+
+        core_rows = [r for r in day_rows if r["code"] in huijin_core]
+        core_F = sum(inv_map[r["code"]]["_center_dF_raw"] for r in core_rows)
+        core_sync_buy = sum(1 for r in core_rows if inv_map[r["code"]]["_center_dF_raw"] >= 1.0 or (r.get("_F_yi") or 0.0) >= 2.0)
+        rolling_F.append(F_c)
+        rolling_core_F.append(core_F)
+        core_cum5 = sum(x for x in rolling_core_F[-5:] if x is not None)
+
+        # 计算当日核心真实效率 E_core（仅作 <0.15 散户混战底线否决阀）
+        real_core = [r for r in core_rows if int(r["amount_est"]) == 0 and _is_finite(r["amount"]) and float(r["amount"]) > 0 and _is_finite(r["F_yi"])]
+        E_core = (
+            sum(abs(float(r["F_yi"])) * 1e8 for r in real_core) / sum(float(r["amount"]) for r in real_core)
+            if real_core
+            else None
+        )
+
+        # Layer 1 verdict
+        if F_c >= T_s and F_lo >= 0.65 * T_m:
+            v_code = "STRONG_BUY"
+        elif F_c <= -T_s and F_hi <= -0.65 * T_m:
+            v_code = "STRONG_SELL"
+        elif F_c >= T_m and F_lo > 0:
+            v_code = "MODERATE_BUY"
+        elif F_c <= -T_m and F_hi < 0:
+            v_code = "MODERATE_SELL"
+        elif (F_lo < 0 < F_hi) and abs(F_c) >= T_m:
+            v_code = "UNCERTAIN"
+        else:
+            v_code = "QUIET"
+
+        active_off = resolve_active_official_events(d, dates_sorted, date_to_idx, policy_events, window_trading_days=5)
+        r_ff = compute_untruncated_control_residual(
+            day_rows=day_rows, inv_map=inv_map, q_by_idx=q_by_idx, style_base_by_style=style_base
+        )
+        hs300_bf_d = bm_feat.get(("000300", d), {"pos_prev": 0.5, "ret": 0.0})
+        hs_pos60 = round(hs300_bf_d["pos_prev"] * 100.0, 1)
+        hs_pct = float(hs300_bf_d.get("ret", 0.0)) * 100.0
+        clean_q_map = {k: v[0] for k, v in q_by_idx.items()}
+        nc_cands = detect_new_channel_candidates(
+            day_rows=day_rows,
+            pit_info=pit_info,
+            etf_map=etf_meta,
+            active_official_events=active_off,
+            core_F_yi=core_F,
+            core_cum5_yi=core_cum5,
+            core_sync_buy=core_sync_buy,
+            T_s=T_s,
+            hs300_pos60_prev=hs_pos60,
+            clean_q_by_idx=clean_q_map,
+        )
+        direct_cap = any(pit_info[r["code"]]["anchor_status"] == "STRUCT_ONLY" for r in day_rows)
+        named_ages = [pit_info[r["code"]]["named_age_days"] for r in day_rows if pit_info[r["code"]]["named_age_days"] is not None]
+        named_age_avg = round(sum(named_ages) / len(named_ages)) if named_ages else None
+
+        dl = evaluate_direction_layer(
+            trade_date=d,
+            data_stage="VERIFIED",
+            verdict_code=v_code,
+            F_center_raw=F_c,
+            F_min_raw=F_lo,
+            F_max_raw=F_hi,
+            T_m=T_m,
+            T_s=T_s,
+            core_rows=core_rows,
+            inv_map=inv_map,
+            r_ff_info=r_ff,
+            E_core=E_core,
+            active_official_events=active_off,
+            new_channel_candidates=nc_cands,
+            rolling_history=rolling_F,
+            direct_cap_active=direct_cap,
+            named_anchor_age_days=named_age_avg,
+            hs300_pos60_prev=hs_pos60,
+            hs300_pct=hs_pct,
+        )
+        tier_counts[dl["evidence_tier"]] += 1
+
+        if nc_cands:
+            nc_days_total += 1
+            per_k = _find_period(d)
+            for nc in nc_cands:
+                per_code_share = nc["est_new_channel_yi"] / max(1, len(nc["codes"]))
+                for c_hit in nc["codes"]:
+                    if per_k:
+                        nc_by_period_code[(per_k, c_hit)] += per_code_share
+                    if c_hit == "588000":
+                        nc_588000_yi += per_code_share
+                    if c_hit in {"563360", "159352", "159361", "159338", "512050"} and "2025-11-01" <= d <= "2025-12-31":
+                        nc_a500_25_yi += per_code_share
+                    if "2022-07-01" <= d <= "2022-12-31":
+                        nc_2022h2_yi += per_code_share
+
+        if d in ce_dates_target:
+            ce_day_reports.append(
+                {
+                    "date": d,
+                    "pool_F_yi": round(sum(float(r["F_yi"]) for r in day_rows if _is_finite(r["F_yi"])), 1),
+                    "nt_F_yi": round(F_c, 1),
+                    "L1_verdict": v_code,
+                    "L2_evidence_tier": dl["evidence_tier"],
+                    "L2_direction": dl["direction_code"],
+                    "r_ff_pct": r_ff.get("r_ff_pct"),
+                    "E_core_pct": round(E_core * 100.0, 1) if E_core is not None else None,
+                    "official_cnt": len(active_off),
+                    "nc_est_yi": dl["new_channel_est_yi"],
+                    "conflicts": dl["conflict_reasons"],
+                }
+            )
+
+    # 汇总新通道候选在 <5% 真实首次/低基数区间 vs 零实名反例上的命中统计
+    snap_map = {(c, s["report_date"]): s for c, lst in named_snaps.items() for s in lst}
+    nc_hit_true_entry_yi = 0.0
+    nc_hit_low_base_yi = 0.0
+    nc_hit_zero_both_yi = 0.0
+    for (per_k, c_hit), val_yi in nc_by_period_code.items():
+        r0, r1 = per_k.split("->")
+        s0, s1 = snap_map.get((c_hit, r0)), snap_map.get((c_hit, r1))
+        if not s0 or not s1:
+            continue
+        if (not s0["has_match_ab"]) and s1["has_match_ab"]:
+            nc_hit_true_entry_yi += val_yi
+        elif s0["has_match_ab"] and s1["has_match_ab"] and s0["r_ab"] < 0.05:
+            nc_hit_low_base_yi += val_yi
+        elif (not s0["has_match_ab"]) and (not s1["has_match_ab"]):
+            nc_hit_zero_both_yi += val_yi
+
+    return {
+        "control_pool_rows": int(len(ctl_df)) if ctl_df is not None else 0,
+        "ctl_coverage_before_pct": round(ctl_cov_before / max(1, total_etf_days_hi) * 100.0, 1),
+        "ctl_coverage_after_pct": round(ctl_cov_after / max(1, total_etf_days_hi) * 100.0, 1),
+        "ctl_multi_peer_before_pct": round(ctl_multi_before / max(1, total_etf_days_hi) * 100.0, 1),
+        "ctl_multi_peer_after_pct": round(ctl_multi_after / max(1, total_etf_days_hi) * 100.0, 1),
+        "evidence_tier_days": dict(tier_counts),
+        "new_channel_summary": {
+            "triggered_days": nc_days_total,
+            "captured_first_entry_h0_0_yi": round(nc_hit_true_entry_yi, 1),
+            "captured_low_base_lt5_yi": round(nc_hit_low_base_yi, 1),
+            "fp_zero_both_yi": round(nc_hit_zero_both_yi, 1),
+            "fp_2022H2_yi": round(nc_2022h2_yi, 1),
+            "fp_A500_25NovDec_yi": round(nc_a500_25_yi, 1),
+            "fp_588000_5y_yi": round(nc_588000_yi, 1),
+        },
+        "counterexample_days": ce_day_reports,
+    }
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print("Loading 5-year offline backtest DB...")
@@ -1711,8 +1905,15 @@ def main() -> None:
     print(sum_df.to_string(index=False))
     print("Physical conservation violations across all inventory paths:", eval_res["invariant_audit"])
 
-    print("\n=== PERIOD-BY-PERIOD AGGREGATE RMB ERROR (亿元): M0_v311 vs M2 vs M4 vs M5_gpt vs V4_LOCKED ===")
-    key_models = ["M0_v311", "M2_inv_base", "M4_inv_recon", "M5_gpt", "M5_eff_sym_pos", "V4_LOCKED_no_ctl", "V4_LOCKED"]
+    print("\n=== MANDATORY 5-SLICE AUDIT (ALL 203 ETF-PERIODS, PRIMARY=SHARE MAE 亿份, RMB=PROXY) ===")
+    for km in ("M0_v311", "M4_inv_recon", "V4_LOCKED", "V4_LOCKED_wcap"):
+        print(f"-- {km} --")
+        print(pd.DataFrame(eval_res["five_slice_audit"][km]).to_string(index=False))
+        print("   Unconditional eval:", json.dumps(eval_res["unconditional_eval"][km], ensure_ascii=False))
+        print("   Counterexamples:", json.dumps(eval_res["counterexample_audit"][km], ensure_ascii=False))
+
+    print("\n=== PERIOD-BY-PERIOD AGGREGATE PROXY-RMB ERROR (亿元): M0_v311 vs M2 vs M4 vs M5_gpt vs V4_LOCKED vs V4_LOCKED_wcap ===")
+    key_models = ["M0_v311", "M2_inv_base", "M4_inv_recon", "M5_gpt", "M5_eff_sym_pos", "V4_LOCKED_no_ctl", "V4_LOCKED", "V4_LOCKED_wcap"]
     pb_rows = []
     for i in range(8):
         p = eval_res["period_breakdown"]["M4_inv_recon"][i]["period"]
@@ -1735,6 +1936,13 @@ def main() -> None:
     print("\n2026-11-27 8-Group Comparison:")
     print(pd.DataFrame(sm_res["group_2026_11_27"]).to_string(index=False))
 
+    print("\n=== EXPERIMENT 5: v4.1 LAYER 2 DIRECTION ENGINE + CONTROL POOL + <5% NEW CHANNEL ABLATION ===")
+    v41_res = run_v41_layer2_ablation(data, sim_res)
+    print("Control coverage before vs after curated pool:", f"{v41_res['ctl_coverage_before_pct']}% -> {v41_res['ctl_coverage_after_pct']}%")
+    print("Evidence tier distribution:", json.dumps(v41_res["evidence_tier_days"], ensure_ascii=False))
+    print("New channel <5% summary:", json.dumps(v41_res["new_channel_summary"], ensure_ascii=False))
+    print(pd.DataFrame(v41_res["counterexample_days"]).to_string(index=False))
+
     # Persist artifacts
     pd.DataFrame(feat_res["paired_table"]).to_csv(OUT_DIR / "paired_features_5y.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(feat_res["paired_table_full_5y"]).to_csv(OUT_DIR / "paired_features_full_5y.csv", index=False, encoding="utf-8-sig")
@@ -1742,6 +1950,8 @@ def main() -> None:
     pd.DataFrame(pb_rows).to_csv(OUT_DIR / "period_breakdown_5y.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(sm_res["famous_dates_bs006"]).to_csv(OUT_DIR / "famous_dates_5y.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(sm_res["group_2026_11_27"]).to_csv(OUT_DIR / "group_2026_11_27.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(eval_res["five_slice_audit"]["V4_LOCKED_wcap"]).to_csv(OUT_DIR / "five_slice_v41.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(v41_res["counterexample_days"]).to_csv(OUT_DIR / "v41_counterexample_days.csv", index=False, encoding="utf-8-sig")
     with (OUT_DIR / "eval_summary_5y.json").open("w", encoding="utf-8") as f:
         json.dump(
             {
@@ -1749,8 +1959,12 @@ def main() -> None:
                 "feature_tests": feat_res,
                 "model_summary": eval_res["model_summary"],
                 "period_breakdown": eval_res["period_breakdown"],
+                "five_slice_audit": eval_res["five_slice_audit"],
+                "unconditional_eval": eval_res["unconditional_eval"],
+                "counterexample_audit": eval_res["counterexample_audit"],
                 "invariant_audit": eval_res["invariant_audit"],
                 "state_machine": sm_res,
+                "v41_layer2_ablation": v41_res,
             },
             f,
             ensure_ascii=False,

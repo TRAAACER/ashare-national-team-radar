@@ -196,11 +196,10 @@ def test_analyzer_buy_rotation_split_and_note_preservation(tmp_path: Path) -> No
     assert log_rot["verdict_code"] == "ROTATION"
     assert "→" in log_rot["rotation_desc"]
 
-    # 3. 验证 1拆2 折算防误判：2026-11-23 保持平静，且 510300 显式标记 split & NULL
+    # 3. 验证 1拆2 折算防误判：2026-11-23 无官方 NAV 核实，510300 显式标记启发式 split & NULL，且按 Phase 3 严控不升格 VERIFIED
     log_split = db.get_daily_log("2026-11-23")
     assert log_split is not None
-    assert log_split["data_stage"] == "VERIFIED"
-    assert log_split["verdict_code"] == "QUIET"
+    assert log_split["data_stage"] == "SHARES_PARTIAL"
     assert abs(log_split["total_net_flow_yi"] or 0.0) < 5.0
     etfs_23 = {r["code"]: r for r in db.get_etf_daily_by_date("2026-11-23")}
     assert etfs_23["510300"]["flow_status"] == "split"

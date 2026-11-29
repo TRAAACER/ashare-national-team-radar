@@ -19,7 +19,7 @@ from src.icon_gen import ensure_ico_file
 
 
 USAGE_TXT = """================================================================
-  A股国家队宽基 ETF 动向监控雷达 (GJDJK) · Win11 免安装便携版
+  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.1) · Win11 免安装便携版
 ================================================================
 
 【快速上手】
@@ -37,7 +37,7 @@ USAGE_TXT = """================================================================
 【个人数据与升级】
 - 所有历史数据与个人复盘笔记均保存在本目录的 data\\gjdjk.db 中；
 - 升级新版本时，只需保留旧版的 data\\gjdjk.db 覆盖到新目录即可无缝延续。
-- 如需自定义宽基监控池，可直接编辑本目录的 config\\watchlist.yaml。
+- 如需自定义宽基监控池或官方事件种子，可编辑本目录的 config\\watchlist.yaml 与 config\\policy_events_seed.yaml。
 
 【免责声明】
 本工具所有数据均来自上交所、深交所及公开财经接口，模型估算仅用于数据
@@ -56,7 +56,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def build_release(version: str) -> Path:
-    ver = version.strip() or "v4.0.0"
+    ver = version.strip() or "v4.1.0"
     ico_path = ensure_ico_file()
 
     dist_dir = ROOT_DIR / "dist"
@@ -86,6 +86,8 @@ def build_release(version: str) -> Path:
         str(ico_path),
         "--add-data",
         f"{ROOT_DIR / 'config' / 'watchlist.yaml'};config",
+        "--add-data",
+        f"{ROOT_DIR / 'config' / 'policy_events_seed.yaml'};config",
         "--add-data",
         f"{ROOT_DIR / 'web'};web",
         "--collect-data",
@@ -151,10 +153,11 @@ def build_release(version: str) -> Path:
     print(f"[2/4] Assembling portable package directory {pkg_dir.name}...")
     raw_out.rename(pkg_dir)
 
-    # 在 .exe 同级放置一份可编辑的 config/watchlist.yaml 与中文快捷脚本
+    # 在 .exe 同级放置一份可编辑的 config/watchlist.yaml、policy_events_seed.yaml 与中文快捷脚本
     ext_cfg_dir = pkg_dir / "config"
     ext_cfg_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT_DIR / "config" / "watchlist.yaml", ext_cfg_dir / "watchlist.yaml")
+    shutil.copy2(ROOT_DIR / "config" / "policy_events_seed.yaml", ext_cfg_dir / "policy_events_seed.yaml")
     shutil.copy2(ROOT_DIR / "LICENSE", pkg_dir / "LICENSE")
     shutil.copy2(ROOT_DIR / "README.md", pkg_dir / "README.md")
 
@@ -203,6 +206,6 @@ def build_release(version: str) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v4.0.0", help="Release tag version, e.g. v4.0.0")
+    parser.add_argument("--version", default="v4.1.0", help="Release tag version, e.g. v4.1.0")
     args = parser.parse_args()
     build_release(args.version)
