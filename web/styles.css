@@ -395,6 +395,7 @@ body {
 .verdict-pill.buy { background: var(--red-bg); color: var(--red); border-color: var(--red-border); }
 .verdict-pill.sell { background: var(--green-bg); color: var(--green); border-color: var(--green-border); }
 .verdict-pill.rotation { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+.verdict-pill.pullback { background: #F1F5F9; color: #334155; border: 1px dashed #64748B; }
 .verdict-pill.candidate { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
 .verdict-pill.conflict { background: #FFFBEB; color: #B45309; border: 1px dashed #F59E0B; }
 .verdict-pill.prelim { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
@@ -1392,6 +1393,39 @@ body {
 .evidence-pill.conflict { background: #FEF2F2; color: #991B1B; border: 1px dashed #EF4444; }
 .evidence-pill.insufficient { background: #F8FAFC; color: #475569; border: 1px dashed #CBD5E1; }
 .evidence-pill.quiet { background: #F1F5F9; color: #64748B; border-color: #E2E8F0; }
+
+/* v4.2 严格因果多日波段胶囊与防隔日翻脸提示条 */
+.wave-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+.wave-pill-sm {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.wave-pill.buy { background: #FFF1F2; color: #BE123C; border-color: #FECDD3; }
+.wave-pill.sell { background: #ECFDF5; color: #047857; border-color: #A7F3D0; }
+.wave-pill.neutral { background: #F8FAFC; color: #64748B; border-color: #E2E8F0; }
+
+.whipsaw-callout {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+  line-height: 1.45;
+  background: #F8FAFC;
+  border: 1px dashed #64748B;
+  color: #334155;
+}
+.callout-tag.whipsaw { background: #475569; color: #FFFFFF; }
 
 .direction-meta-strip {
   font-size: 12px;

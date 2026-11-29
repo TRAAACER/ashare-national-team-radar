@@ -1127,7 +1127,7 @@ class Database:
             elif verdict_filter == "SELL":
                 where += " AND verdict_code IN ('STRONG_SELL', 'MODERATE_SELL', 'PRELIM_SELL')"
             elif verdict_filter == "ANOMALY":
-                where += " AND verdict_code NOT IN ('QUIET', 'ISOLATED_FLOW')"
+                where += " AND verdict_code NOT IN ('QUIET', 'ISOLATED_FLOW', 'WAVE_PULLBACK')"
             elif verdict_filter == "ROTATION":
                 where += " AND (verdict_code = 'ROTATION' OR TRIM(COALESCE(rotation_desc, '')) != '')"
             elif verdict_filter == "CONFLICT":

@@ -22,6 +22,7 @@ from src.config import get_control_etf_map, get_etf_map, get_group_map, load_wat
 from src.db import Database
 from src.direction_engine import (
     INDEX_STYLE_MAP,
+    WaveRegimeTracker,
     compute_untruncated_control_residual,
     detect_new_channel_candidates,
     evaluate_direction_layer,
@@ -930,6 +931,7 @@ class NationalTeamAnalyzer:
         target_dates: set[str] | None = None,
         min_log_date: str | None = None,
         lease_owner_id: str | None = None,
+        enable_wave_regime: bool = True,
     ) -> int:
         """
         v4.0 全量严格因果重算引擎：
@@ -1648,11 +1650,12 @@ class NationalTeamAnalyzer:
                 day_etf_inv[d][code] = inv_entry
                 inventory_rows_to_write.append(inv_entry)
 
-        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与逐日日志 ===
+        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与波段防抖 ===
         hist_nt_ratios: list[float] = []
         rolling_F_slots: list[float | None] = []
         rolling_core_F_slots: list[float | None] = []
         rolling_r_ff_slots: list[float | None] = []
+        wave_tracker = WaveRegimeTracker(cooldown_trading_days=5)
         last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
         buy_streak = 0
         sell_streak = 0
@@ -1929,6 +1932,17 @@ class NationalTeamAnalyzer:
                 else []
             )
 
+            wave_context = (
+                wave_tracker.snapshot_for_day(
+                    d,
+                    F_center_raw if data_stage == "VERIFIED" else None,
+                    T_m,
+                    T_s,
+                )
+                if enable_wave_regime
+                else None
+            )
+
             log_obj = self._build_daily_log(
                 trade_date=d,
                 rows=day_rows,
@@ -1967,6 +1981,16 @@ class NationalTeamAnalyzer:
                 new_channel_candidates=new_channel_candidates,
                 grid_keys=grid_keys,
                 center_key=center_key,
+                wave_context=wave_context,
+            )
+            wave_tracker.commit_day(
+                trade_date=d,
+                data_stage=data_stage,
+                F_center_raw=F_center_raw,
+                T_m=T_m,
+                T_s=T_s,
+                final_direction=log_obj["verdict_code"],
+                wave_regime=(log_obj.get("meta") or {}).get("wave_regime") or {},
             )
             daily_logs_all[d] = log_obj
 
@@ -2027,6 +2051,7 @@ class NationalTeamAnalyzer:
         new_channel_candidates: list[dict[str, Any]],
         grid_keys: list[str],
         center_key: str,
+        wave_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # 基准与严格因果 60 日位置
         sh_bm = benchmarks.get("000001") or {}
@@ -2605,14 +2630,19 @@ class NationalTeamAnalyzer:
             hs300_pos60_prev=hs300_pos60_prev,
             hs300_pct=market_pct,
             index_flows=index_flows,
+            wave_context=wave_context,
         )
         decision = direction_layer["decision"]
         final_verdict_code = decision["final_direction"]
         final_verdict_label = decision["final_direction_label"]
 
-        # 当 Layer 2 终判为冲突降级时，限制展示信心分上界 <= 49，与 UNCERTAIN 保持一致语义
+        # 当 Layer 2 终判降级为冲突、波段内回吐或孤立单日脉冲时，同步收紧展示强度分上界，避免文案与分数矛盾
         if final_verdict_code == "CONFLICT" and nt_confidence > 49.0:
             nt_confidence = 49.0
+        elif final_verdict_code == "WAVE_PULLBACK" and nt_confidence > 48.0:
+            nt_confidence = 48.0
+        elif final_verdict_code == "ISOLATED_FLOW" and nt_confidence > 45.0:
+            nt_confidence = 45.0
 
         auto_summary = self._build_concise_summary(
             verdict_code=final_verdict_code,
@@ -2633,8 +2663,8 @@ class NationalTeamAnalyzer:
         )
 
         meta = {
-            "estimator_version": "v4.1.1",
-            "engine_revision": "v4.1.1",
+            "estimator_version": "v4.2.0",
+            "engine_revision": "v4.2.0",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2663,6 +2693,7 @@ class NationalTeamAnalyzer:
             "alert_kind": decision["alert_kind"],
             "official_scope_status": decision["official_scope_status"],
             "decision": decision,
+            "wave_regime": direction_layer["wave_regime"],
             "evidence_tier": direction_layer["evidence_tier"],
             "evidence_badge": direction_layer["evidence_badge"],
             "direction_layer": direction_layer,
@@ -2816,7 +2847,21 @@ class NationalTeamAnalyzer:
                 f"【低基数新通道候选】保守旧锚估算 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
                 f"但低实名锚精确指数出现多发行人同步放量（候选并列估算 +{nc_est:.1f}亿，主体待季/半年报核实）{l2_txt}{tail_txt}。{rev_txt}"
             )
+        if verdict_code == "WAVE_PULLBACK":
+            wr = dl.get("wave_regime") or {}
+            reg_lbl = wr.get("regime_label") or "波段背景"
+            why = wr.get("anti_whipsaw_reason") or "单日反向脉冲暂按波段内回吐/反抽观察，待次日延续确认"
+            return (
+                f"【{reg_lbl} · 波段内回吐/待确认】当日估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，"
+                f"全池 {total_net:+.1f}亿；{why}{l2_txt}{tail_txt}。{rev_txt}"
+            )
         if verdict_code == "ISOLATED_FLOW":
+            wr = dl.get("wave_regime") or {}
+            if wr.get("anti_whipsaw_applied") and wr.get("anti_whipsaw_reason"):
+                return (
+                    f"【孤立单日脉冲】账面估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池 {total_net:+.1f}亿；"
+                    f"{wr['anti_whipsaw_reason']}{l2_txt}{tail_txt}。{rev_txt}"
+                )
             return (
                 f"【局部标的申赎】账面估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池 {total_net:+.1f}亿，"
                 f"但 12 核同步脉冲不足，暂按局部/套利申赎观察处理{l2_txt}{tail_txt}。{rev_txt}"

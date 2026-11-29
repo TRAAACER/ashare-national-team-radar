@@ -378,13 +378,16 @@ def run_comparison() -> dict[str, Any]:
 
     # 在隔离临时副本上跑真实 NationalTeamAnalyzer：
     #   Copy 1: 纯 v4.0 基线（清空 control_etf_daily，使用 Layer 1 accounting_verdict）
-    #   Copy 2: 完整 v4.1.1（同步修正后 policy_events_seed.yaml，同时导出 v4.1.0_top_alerts / v4.1.0_l2_meta / v4.1.1_unified）
+    #   Copy 2: 完整 v4.1.1（enable_wave_regime=False，精确复现 v4.1.1 统一终判）
+    #   Copy 3: 完整 v4.2.0（enable_wave_regime=True，严格因果多日波段状态机 + 防隔日翻脸）
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         db_v40_path = td_p / "v40.db"
         db_v411_path = td_p / "v411.db"
+        db_v420_path = td_p / "v420.db"
         shutil.copy2(PROD_DB, db_v40_path)
         shutil.copy2(PROD_DB, db_v411_path)
+        shutil.copy2(PROD_DB, db_v420_path)
 
         # Copy 1: 清空精选对照池以复现纯 v4.0 对照基线
         conn40 = sqlite3.connect(str(db_v40_path))
@@ -392,16 +395,22 @@ def run_comparison() -> dict[str, Any]:
         conn40.commit()
         conn40.close()
         db40 = Database(db_v40_path)
-        NationalTeamAnalyzer(db40).recompute_all()
+        NationalTeamAnalyzer(db40).recompute_all(enable_wave_regime=False)
         logs_v40 = {x["trade_date"]: x for x in db40.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # Copy 2: 应用修正后种子并全量重算 v4.1.1
+        # Copy 2: 精确复现 v4.1.1（无波段状态机）
         db411 = Database(db_v411_path)
         db411.upsert_announcements(load_policy_events_seed())
-        NationalTeamAnalyzer(db411).recompute_all()
+        NationalTeamAnalyzer(db411).recompute_all(enable_wave_regime=False)
         logs_v411 = {x["trade_date"]: x for x in db411.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # 提取两个版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比
+        # Copy 3: 完整 v4.2.0（启用严格因果多日波段状态机）
+        db420 = Database(db_v420_path)
+        db420.upsert_announcements(load_policy_events_seed())
+        NationalTeamAnalyzer(db420).recompute_all(enable_wave_regime=True)
+        logs_v420 = {x["trade_date"]: x for x in db420.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
+
+        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.2.0 严格一致）
         def _load_q_pred_dH(db_obj: Database) -> dict[tuple[str, str], float]:
             out_dh: dict[tuple[str, str], float] = defaultdict(float)
             with db_obj.connect() as c_db:
@@ -416,14 +425,15 @@ def run_comparison() -> dict[str, Any]:
         pred_dh_v40 = _load_q_pred_dH(db40)
         pred_dh_v411 = _load_q_pred_dH(db411)
 
-    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()))
+    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v420.keys()))
 
-    # 对齐四条完全等覆盖序列
+    # 对齐五条完全等覆盖序列
     series: dict[str, dict[str, dict[str, Any]]] = {
         "v4.0_baseline": {},
         "v4.1.0_top_alerts": {},
         "v4.1.0_l2_meta": {},
         "v4.1.1_unified": {},
+        "v4.2.0_wave_regime": {},
     }
     for d in common_dates:
         l40 = logs_v40[d]
@@ -431,6 +441,9 @@ def run_comparison() -> dict[str, Any]:
         l411 = logs_v411[d]
         m411 = l411.get("meta") or {}
         dec411 = m411.get("decision") or {}
+        l420 = logs_v420[d]
+        m420 = l420.get("meta") or {}
+        dec420 = m420.get("decision") or {}
         d_old, ev_old = _simulate_v410_old_l2_direction(l411)
 
         series["v4.0_baseline"][d] = {
@@ -452,6 +465,11 @@ def run_comparison() -> dict[str, Any]:
             "dir": str(l411["verdict_code"]),
             "tier": str(dec411.get("evidence_tier") or m411.get("evidence_tier") or ""),
             "nt_mid": l411.get("nt_est_mid_yi"),
+        }
+        series["v4.2.0_wave_regime"][d] = {
+            "dir": str(l420["verdict_code"]),
+            "tier": str(dec420.get("evidence_tier") or m420.get("evidence_tier") or ""),
+            "nt_mid": l420.get("nt_est_mid_yi"),
         }
 
     # 辅助：把日期映射到所属季度 (仅覆盖 2021Q4..2025Q4 有完整季报真值的日期)
@@ -483,7 +501,35 @@ def run_comparison() -> dict[str, Any]:
         all_rot = [d for d in common_dates if smap[d]["dir"] == "ROTATION"]
         all_conf = [d for d in common_dates if smap[d]["dir"] in ("CONFLICT", "UNCERTAIN")]
         all_iso = [d for d in common_dates if smap[d]["dir"] == "ISOLATED_FLOW"]
+        all_pb = [d for d in common_dates if smap[d]["dir"] == "WAVE_PULLBACK"]
         all_nc = [d for d in common_dates if smap[d]["dir"] == "ANOMALY_NEW_CHANNEL"]
+
+        # 隔日反向翻转与短窗（<=3日 / <=5日）买/卖翻脸审计
+        flip_1d = 0
+        flip_3d = 0
+        flip_5d = 0
+        last_dir = 0
+        last_dir_idx = -999
+        for idx_d, d in enumerate(common_dates):
+            vc = smap[d]["dir"]
+            cur_d = 1 if vc in buy_codes else (-1 if vc in sell_codes else 0)
+            if cur_d != 0:
+                if last_dir != 0 and cur_d == -last_dir:
+                    gap = idx_d - last_dir_idx
+                    if gap == 1:
+                        flip_1d += 1
+                    if gap <= 3:
+                        flip_3d += 1
+                    if gap <= 5:
+                        flip_5d += 1
+                last_dir = cur_d
+                last_dir_idx = idx_d
+
+        # 关键周期噪声审计：2021-2025 零净减持期误判 SELL / 2026H1 减持波段误判 BUY / 2026年10-11月护盘波段误判 SELL
+        false_sell_21_25 = sum(1 for d in common_dates if d <= "2025-12-31" and smap[d]["dir"] in sell_codes)
+        false_buy_26h1 = sum(1 for d in common_dates if "2026-01-01" <= d <= "2026-06-30" and smap[d]["dir"] in buy_codes)
+        false_sell_26_oct_nov = sum(1 for d in common_dates if "2026-10-01" <= d <= "2026-11-30" and smap[d]["dir"] in sell_codes)
+        nov24_verdict = smap.get("2026-11-24", {}).get("dir", "N/A")
 
         # 审计季频真值上的 BUY 精确率（落入真 NT BUY 季的比例 vs 落入真 FLAT/ZERO 季的误报数）
         q_buy_days = [d for d in audited_q_dates if smap[d]["dir"] in buy_codes]
@@ -518,7 +564,15 @@ def run_comparison() -> dict[str, Any]:
             "rotation_days": len(all_rot),
             "conflict_or_uncertain_days": len(all_conf),
             "isolated_filtered_days": len(all_iso),
+            "wave_pullback_days": len(all_pb),
             "new_channel_candidate_days": len(all_nc),
+            "next_day_direct_flips": flip_1d,
+            "within_3d_flips": flip_3d,
+            "within_5d_flips": flip_5d,
+            "false_sell_2021_2025": false_sell_21_25,
+            "false_buy_2026h1": false_buy_26h1,
+            "false_sell_2026_oct_nov": false_sell_26_oct_nov,
+            "nov24_2026_verdict": nov24_verdict,
             "audited_q_buy_days": len(q_buy_days),
             "audited_q_buy_in_true_buy_q": len(q_buy_in_true_buy_q),
             "audited_q_buy_in_flat_q_fp": len(q_buy_in_flat_q),
@@ -578,7 +632,7 @@ def main() -> None:
     print("\n=== 2. Quarterly Cumulative Share MAE & Sign Accuracy (v4.0 vs v4.1.1) ===")
     print(json.dumps(rep["quarterly_share_mae_eval"], ensure_ascii=False, indent=2))
 
-    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 ===")
+    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.2.0 ===")
     df_cmp = pd.DataFrame(rep["direction_comparison"]).T
     print(df_cmp.to_string())
 

@@ -630,7 +630,7 @@ class SyncService:
                     elif now.hour > 15 or (now.hour == 15 and now.minute >= 15):
                         today_needed = today_stage is None
 
-                # v4.0 -> v4.1.1 升级自动迁移检测：即使主池日志已 VERIFIED，若精选对照池未回填或日志引擎版本过旧，禁止静默跳过！
+                # v4.x -> v4.2.0 升级自动迁移检测：即使主池日志已 VERIFIED，若精选对照池未回填或日志引擎版本过旧，禁止静默跳过！
                 ctl_stats = self.db.get_control_pool_coverage_stats()
                 ctl_map_cfg = get_control_etf_map(self.cfg)
                 needs_ctl_upgrade_backfill = (
@@ -640,7 +640,7 @@ class SyncService:
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.1.1"
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.2.0"
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -1205,7 +1205,7 @@ class SyncService:
                 alerts_to_send.append((dedup_key, log, "ANOMALY_NEW_CHANNEL", final_label, alert_title))
                 continue
 
-            if final_dir in ("ISOLATED_FLOW", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE", "QUIET"):
+            if final_dir in ("WAVE_PULLBACK", "ISOLATED_FLOW", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE", "QUIET"):
                 dedup_key = f"{d}:{stage}"
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue

@@ -1,4 +1,4 @@
-/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.1.1 */
+/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.2.0 */
 
 const state = {
   currentView: "overview",
@@ -159,6 +159,7 @@ function verdictStyleClass(code) {
   if (["STRONG_BUY", "MODERATE_BUY"].includes(code)) return "buy";
   if (["STRONG_SELL", "MODERATE_SELL"].includes(code)) return "sell";
   if (code === "ROTATION") return "rotation";
+  if (code === "WAVE_PULLBACK") return "pullback";
   if (code === "ANOMALY_NEW_CHANNEL") return "candidate";
   if (code === "CONFLICT") return "conflict";
   if (["PRELIM_RESCUE", "PRELIM_SELL", "PRELIM_WATCH", "UNCERTAIN", "SHARES_PARTIAL", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE"].includes(code)) return "prelim";
@@ -405,8 +406,10 @@ function renderHero(latest) {
   if (!latest) {
     $("hero-verdict-pill").textContent = "首次数据回填中";
     $("hero-verdict-pill").className = "verdict-pill prelim";
+    if ($("hero-wave-pill")) $("hero-wave-pill").classList.add("hidden");
     if ($("hero-evidence-pill")) $("hero-evidence-pill").classList.add("hidden");
     if ($("hero-direction-strip")) $("hero-direction-strip").classList.add("hidden");
+    if ($("hero-whipsaw-callout")) $("hero-whipsaw-callout").classList.add("hidden");
     $("hero-summary").textContent = "系统正在自动拉取近 5 年（1,250 个交易日）核心宽基 ETF 行情、官方净值与交易所份额，请留意顶部进度条，完成后将自动呈现全景视图。";
     renderTailBadge(null);
     return;
@@ -416,9 +419,22 @@ function renderHero(latest) {
   pill.textContent = latest.verdict_label || "未见显著可识别信号";
   pill.className = `verdict-pill ${vCls}`;
 
-  // ② 国家队七态证据等级徽章（已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突 / 证据不足 / 平静无信号）
+  // ② 国家队七态证据等级徽章与多日波段背景胶囊（v4.2.0）
   const dl = latest.meta?.direction_layer || null;
   const dec = latest.meta?.decision || dl?.decision || null;
+  const wr = latest.meta?.wave_regime || dl?.wave_regime || null;
+  const waveEl = $("hero-wave-pill");
+  if (waveEl) {
+    if (wr && wr.regime_label && latest.data_stage === "VERIFIED") {
+      const daysTag = wr.regime_days && wr.regime_days >= 2 ? `（第${wr.regime_days}日）` : "";
+      waveEl.classList.remove("hidden");
+      waveEl.textContent = `波段：${wr.regime_label}${daysTag}`;
+      waveEl.className = `wave-pill ${wr.regime_tone || "neutral"}`;
+      waveEl.title = `近5日 ${fmtSignedYi(wr.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wr.cum10_yi, 1)} · 近20日 ${fmtSignedYi(wr.cum20_yi, 1)}`;
+    } else {
+      waveEl.classList.add("hidden");
+    }
+  }
   const evBadge = dec?.evidence_badge || dl?.evidence_badge || latest.meta?.evidence_badge || null;
   const evEl = $("hero-evidence-pill");
   if (evEl) {
@@ -429,6 +445,17 @@ function renderHero(latest) {
       evEl.title = evBadge.desc || "国家队证据等级徽章";
     } else {
       evEl.classList.add("hidden");
+    }
+  }
+
+  // 防隔日翻脸 / 波段内回吐提示条
+  const wsBox = $("hero-whipsaw-callout");
+  if (wsBox) {
+    if (wr && wr.anti_whipsaw_applied && wr.anti_whipsaw_reason) {
+      wsBox.classList.remove("hidden");
+      $("hero-whipsaw-text").textContent = wr.anti_whipsaw_reason;
+    } else {
+      wsBox.classList.add("hidden");
     }
   }
 
@@ -1068,6 +1095,7 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
   const buyCnt = items.filter((x) => ["STRONG_BUY", "MODERATE_BUY"].includes(x.verdict_code)).length;
   const sellCnt = items.filter((x) => ["STRONG_SELL", "MODERATE_SELL"].includes(x.verdict_code)).length;
   const rotCnt = items.filter((x) => x.verdict_code === "ROTATION" || (x.rotation_desc || "").trim()).length;
+  const pullbackCnt = items.filter((x) => x.verdict_code === "WAVE_PULLBACK").length;
   const conflictCnt = items.filter((x) => ["CONFLICT", "UNCERTAIN"].includes(x.verdict_code)).length;
   const candCnt = items.filter((x) => x.verdict_code === "ANOMALY_NEW_CHANNEL").length;
   const noteCnt = items.filter((x) => (x.user_note || "").trim() || (x.user_tags || "").trim()).length;
@@ -1077,7 +1105,7 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
   sumBar.innerHTML = `
     <span>筛选命中 <b>${totalCount}</b> 个交易日${partialTag}</span>
     <span>${scopePrefix}合计净申赎：<b class="${flowColorClass(totalNet)}">${fmtSignedYi(totalNet, 1)}</b></span>
-    <span>疑似买入 <b class="text-red">${buyCnt}</b> 天 · 疑似卖出 <b class="text-green">${sellCnt}</b> 天 · 含调仓 <b class="text-blue">${rotCnt}</b> 天${conflictCnt ? ` · 冲突/分歧 <b>${conflictCnt}</b> 天` : ""}${candCnt ? ` · 新通道候选 <b>${candCnt}</b> 天` : ""}</span>
+    <span>疑似买入 <b class="text-red">${buyCnt}</b> 天 · 疑似卖出 <b class="text-green">${sellCnt}</b> 天 · 含调仓 <b class="text-blue">${rotCnt}</b> 天${pullbackCnt ? ` · 波段回吐/反抽 <b>${pullbackCnt}</b> 天` : ""}${conflictCnt ? ` · 冲突/分歧 <b>${conflictCnt}</b> 天` : ""}${candCnt ? ` · 新通道候选 <b>${candCnt}</b> 天` : ""}</span>
     <span>含个人批注 <b>${noteCnt}</b> 条</span>
   `;
 
@@ -1114,6 +1142,11 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
         tailBadge && tailBadge.active
           ? `<span class="group-chip" style="background:#FEF2F2;color:#DC2626;" title="12核尾盘30分钟成交额占比">${escapeHtml(tailBadge.label || "尾盘异动")}</span>`
           : "";
+      const wrIt = it.meta?.wave_regime || it.meta?.direction_layer?.wave_regime || null;
+      const waveChip =
+        wrIt && (wrIt.regime_code === "BUY_WAVE" || wrIt.regime_code === "SELL_WAVE")
+          ? `<span class="wave-pill wave-pill-sm ${escapeHtml(wrIt.regime_tone || "neutral")}" title="近5日 ${fmtSignedYi(wrIt.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wrIt.cum10_yi, 1)}">${wrIt.regime_code === "BUY_WAVE" ? "增持波段" : "减持波段"}${wrIt.regime_days >= 2 ? `·${wrIt.regime_days}日` : ""}</span>`
+          : "";
       const groupChips = (it.group_flows || [])
         .filter((g) => g.net_flow_yi !== null && Math.abs(g.net_flow_yi) >= 3.0)
         .sort((a, b) => Math.abs(b.net_flow_yi) - Math.abs(a.net_flow_yi))
@@ -1132,6 +1165,7 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
               <span class="j-date">${escapeHtml(it.trade_date)}</span>
               <span class="j-weekday">${getWeekday(it.trade_date)}</span>
               <span class="verdict-pill ${vCls}" style="padding:3px 10px;font-size:12px;">${escapeHtml(it.verdict_label)}</span>
+              ${waveChip}
               <span class="stage-pill ${sb.cls}">${escapeHtml(sb.text)}</span>
               ${tailChip}
               <span class="idx-chip">沪深300 <strong class="${flowColorClass(it.hs300_pct)}">${fmtPct(it.hs300_pct)}</strong></span>
@@ -1176,7 +1210,12 @@ async function openLogDrawer(tradeDate) {
     const { log, etf_details } = await apiGet(`/api/logs/${tradeDate}`);
     $("drawer-date-title").textContent = `${log.trade_date} (${getWeekday(log.trade_date)})`;
     const tailTxt = log.meta?.tail_badge?.active ? ` · ${log.meta.tail_badge.label}` : "";
-    $("drawer-verdict-sub").textContent = `${log.verdict_label} · 信号强度 ${Math.round(log.nt_confidence || 0)} · ${stageBadge(log.data_stage, log.meta).text}${tailTxt}`;
+    const wrDrawer = log.meta?.wave_regime || log.meta?.direction_layer?.wave_regime || null;
+    const waveTxt =
+      wrDrawer && (wrDrawer.regime_code === "BUY_WAVE" || wrDrawer.regime_code === "SELL_WAVE")
+        ? ` · ${wrDrawer.regime_label}${wrDrawer.regime_days >= 2 ? `(${wrDrawer.regime_days}日)` : ""}`
+        : "";
+    $("drawer-verdict-sub").textContent = `${log.verdict_label}${waveTxt} · 信号强度 ${Math.round(log.nt_confidence || 0)} · ${stageBadge(log.data_stage, log.meta).text}${tailTxt}`;
     $("drawer-auto-summary").textContent = log.auto_summary || "";
     $("drawer-etf-title").textContent = `当日 ${(etf_details || []).length} 只宽基 ETF 明细`;
 

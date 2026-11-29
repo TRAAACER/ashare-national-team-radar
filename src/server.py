@@ -95,7 +95,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.1.1")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.2.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -109,7 +109,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         st = sync_service.get_status()
         ai = get_autostart_info()
         st["app_id"] = "GJDJK"
-        st["engine_revision"] = "v4.1.1"
+        st["engine_revision"] = "v4.2.0"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -204,6 +204,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "verdict_label": lg.get("verdict_label"),
                     "nt_confidence": lg.get("nt_confidence"),
                     "evidence_tier": lg_meta.get("evidence_tier"),
+                    "wave_regime_code": (lg_meta.get("wave_regime") or {}).get("regime_code"),
                 }
             )
 
@@ -220,6 +221,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     1 for x in sub if x.get("verdict_code") == "ROTATION" or bool((x.get("rotation_desc") or "").strip())
                 ),
                 "conflict_days": sum(1 for x in sub if x.get("verdict_code") in ("CONFLICT", "UNCERTAIN")),
+                "pullback_days": sum(1 for x in sub if x.get("verdict_code") == "WAVE_PULLBACK"),
                 "candidate_days": sum(1 for x in sub if x.get("verdict_code") == "ANOMALY_NEW_CHANNEL"),
             }
 
@@ -356,6 +358,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "上证涨跌(%)",
                     "沪深300涨跌(%)",
                     "最终方向定性",
+                    "当前波段状态",
                     "证据等级",
                     "原始账面口径",
                     "异常信号强度",
@@ -372,6 +375,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             for it in items:
                 it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
                 ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
+                wr_lbl = (it_meta.get("wave_regime") or {}).get("regime_label") or ""
                 acc_v = it_meta.get("accounting_verdict") or it.get("verdict_code") or ""
                 writer.writerow(
                     [
@@ -380,6 +384,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                         it.get("sh_index_pct", ""),
                         it.get("hs300_pct", ""),
                         _csv_safe_text(it.get("verdict_label", "")),
+                        _csv_safe_text(wr_lbl),
                         _csv_safe_text(ev_lbl),
                         _csv_safe_text(acc_v),
                         it.get("nt_confidence", ""),
@@ -402,7 +407,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.1.1)",
+            "# A股国家队动向每日监控日志 (v4.2.0)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
@@ -411,6 +416,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
             ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
             ev_tag = f" ｜ **证据等级**：{ev_lbl}" if ev_lbl else ""
+            wr_lbl = (it_meta.get("wave_regime") or {}).get("regime_label") or ""
+            wr_tag = f" ｜ **波段**：{wr_lbl}" if wr_lbl else ""
             nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
             nt_rng = (
                 f"{it['nt_est_mid_yi']:+.1f} 亿 [9情景 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}]"
@@ -419,7 +426,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
             hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
             lines.append(f"## {it['trade_date']} · {it.get('verdict_label', '')}（信号强度 {it.get('nt_confidence', 0):.0f}）")
-            lines.append(f"- **状态**：`{it['data_stage']}`{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
+            lines.append(f"- **状态**：`{it['data_stage']}`{wr_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
             if it.get("rotation_desc"):
                 lines.append(f"- **调仓路径**：{it['rotation_desc']}")
             lines.append(f"- **自动摘要**：{it.get('auto_summary', '')}")

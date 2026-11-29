@@ -91,6 +91,8 @@ def _theme_for_verdict(code: str) -> tuple[str, str, str]:
         return "#7C3AED", "#F5F3FF", "#DDD6FE"
     if code in ("CONFLICT", "UNCERTAIN", "SHARES_PARTIAL"):
         return "#D97706", "#FFFBEB", "#FDE68A"
+    if code == "WAVE_PULLBACK":
+        return "#475569", "#F8FAFC", "#CBD5E1"
     return "#334155", "#F1F5F9", "#CBD5E1"
 
 

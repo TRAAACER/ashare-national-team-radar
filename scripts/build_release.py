@@ -19,7 +19,7 @@ from src.icon_gen import ensure_ico_file
 
 
 USAGE_TXT = """================================================================
-  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.1.1) · Win11 免安装便携版
+  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.2.0) · Win11 免安装便携版
 ================================================================
 
 【快速上手】
@@ -56,7 +56,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def build_release(version: str) -> Path:
-    ver = version.strip() or "v4.1.1"
+    ver = version.strip() or "v4.2.0"
     ico_path = ensure_ico_file()
 
     dist_dir = ROOT_DIR / "dist"
@@ -206,6 +206,6 @@ def build_release(version: str) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v4.1.1", help="Release tag version, e.g. v4.1.1")
+    parser.add_argument("--version", default="v4.2.0", help="Release tag version, e.g. v4.2.0")
     args = parser.parse_args()
     build_release(args.version)

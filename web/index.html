@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.1.1 · Win11 桌面版</div>
+          <div class="brand-sub">GJDJK v4.2.0 · Win11 桌面版</div>
         </div>
       </div>
 
@@ -108,7 +108,8 @@
           <div class="hero-left">
             <div class="hero-badges">
               <span class="verdict-pill quiet" id="hero-verdict-pill">加载中...</span>
-              <span class="evidence-pill high hidden" id="hero-evidence-pill" title="② 国家队五级证据等级徽章">--</span>
+              <span class="wave-pill neutral hidden" id="hero-wave-pill" title="严格因果多日波段背景状态机（5/10日累计）">--</span>
+              <span class="evidence-pill high hidden" id="hero-evidence-pill" title="② 国家队七态证据等级徽章">--</span>
               <span class="stage-pill" id="hero-stage-pill">--</span>
               <span class="date-tag" id="hero-date-tag">--</span>
             </div>
@@ -116,6 +117,10 @@
             <p class="hero-summary" id="hero-summary">
               正在读取本地历史数据，首次启动将自动回填近 5 年（1,250 个交易日）行情、官方净值与交易所份额...
             </p>
+            <div class="whipsaw-callout hidden" id="hero-whipsaw-callout">
+              <span class="callout-tag whipsaw">防隔日翻脸 · 波段观察</span>
+              <span id="hero-whipsaw-text"></span>
+            </div>
             <div class="official-callout hidden" id="hero-official-callout">
               <span class="callout-tag official">已官宣 ETF 事件</span>
               <span id="hero-official-text"></span>
@@ -324,6 +329,7 @@
               <button class="pill" data-verdict="BUY">疑似买入</button>
               <button class="pill" data-verdict="SELL">疑似卖出</button>
               <button class="pill" data-verdict="ROTATION">跨宽基调仓</button>
+              <button class="pill" data-verdict="WAVE_PULLBACK">波段回吐/反抽</button>
               <button class="pill" data-verdict="CONFLICT">证据冲突</button>
               <button class="pill" data-verdict="ANOMALY_NEW_CHANNEL">新通道候选</button>
               <button class="pill" data-verdict="UNCERTAIN">情景分歧</button>
@@ -772,12 +778,12 @@
   <div class="modal-backdrop hidden" id="method-modal">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.1 双层架构（Layer 1 守恒核 + Layer 2 方向引擎）与三维呈现说明</h3>
+        <h3>GJDJK v4.2 双层架构（Layer 1 守恒核 + Layer 2 方向引擎与多日波段状态机）与三维呈现说明</h3>
         <button class="btn-icon" id="btn-close-method">✕</button>
       </div>
       <div class="modal-body">
         <p><strong>① 观测净申赎与数据质量</strong>：基于沪深交易所官方每日总份额与东财官方日频单位净值 <code>NAV</code>，采用精确折算因子 <code>a_t = NAV_{t-1}(1+r_t)/NAV_t</code> 叠加份额同向确认识别真实拆合份；严格 12 只汇金核心池齐备（结合 <code>JJGG</code> 官方停复牌/折算公告豁免）+ 沪深 ≥90% 覆盖才升格 <code>VERIFIED</code>，剔除未确认启发式拆份。</p>
-        <p><strong>② Layer 2 独立方向引擎与五级证据徽章</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>（覆盖 17 只精选宽基对照 ETF + <code>SZ50/SZ180/CYB</code> 风格基线 + 动态剔除险资污染与全指数同步暴增降权）、<strong>12 核跨标的同步脉冲</strong>、<strong>5/20 交易日持续性</strong>、<strong>官方主体事件短窗（证监会/国新/诚通/巨潮，仅已执行 ETF 事件激活 1~5 交易日）</strong> 与 <strong><code>E &lt; 15%</code> 散户混战底线否决阀</strong>（绝不把原始 E 或 Δlog E 作正向身份加分），输出五级证据徽章：<code>已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突</code>。对 <code>w_prior &lt; 5%</code> 启用三阶段新通道旁路提示，与保守旧锚估算并列呈现。</p>
+        <p><strong>② Layer 2 独立方向引擎、七态证据徽章与多日波段防抖 (v4.2)</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>（覆盖 17 只精选宽基对照 ETF + <code>SZ50/SZ180/CYB</code> 风格基线）、<strong>12 核跨宽基同步脉冲</strong>、<strong>官方已执行 ETF 事件短窗（1~5 交易日且校验方向+范围）</strong> 与 <strong><code>E &lt; 15%</code> 散户混战底线否决阀</strong>，输出七态证据徽章。同时启用<strong>严格因果（零前视 PIT）多日波段状态机</strong>：国家队按多日/多周波段运作而非隔日买卖翻脸，单日反向波动先按 <code>WAVE_PULLBACK</code>（波段内回吐/反抽）观察且不弹反向告警，仅当<strong>官宣匹配</strong>、<strong>连续 ≥2 日反向推进</strong>或<strong>单日 ≥3×强线且扭转 5 日累计</strong>时才确认波段切换；常态震荡下无多日延续的孤立温和日降级为 <code>ISOLATED_FLOW</code>。</p>
         <p><strong>③ Layer 1 守恒估算中心与 9 情景参数敏感性区间</strong>：延续 <code>V4_LOCKED_wcap</code> 守恒库存递推（<code>w_prior = min(w_prior, r_struct)</code>，实名锚与结构锚双时钟独立追踪），在全部 9 条情景路径 <code>(m_buy, m_sell) ∈ {0.5, 1.0, 2.0}²</code> 上严格满足 <code>0 ≤ L_t ≤ H_t ≤ U_t ≤ S_t</code>。五维信号灯表征「异动共振强度」，灯 4 改口为「一级集中度参考（散户否决参考）」。</p>
         <p><strong>可观测物理边界诚实声明</strong>：日频一级份额数据仅刻画「可由一级市场净申赎观测到的国家队动向」，无法捕捉二级市场直接扫货换手；9 情景包络是<strong>显式模型情景区间</strong>而非统计学 95% 置信区间；池外宽基雷达与观察候选层（北京诚旸投资）均不计入国家队估算金额。</p>
       </div>
