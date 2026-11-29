@@ -1,4 +1,4 @@
-/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.2.0 */
+/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.3.0 */
 
 const state = {
   currentView: "overview",
@@ -238,7 +238,7 @@ async function pollStatus() {
     $("sidebar-latest-date").textContent = `最新交易日：${st.latest_trade_date || "尚无数据"}`;
     const ai = st.autostart_info || {};
     $("sidebar-autostart").textContent = ai.enabled
-      ? `定时巡检：每日 ${ai.schedule_time || "22:30"}`
+      ? `定时巡检：周一至五 ${ai.schedule_time || "22:30"}`
       : "定时巡检：未开启";
 
     // 渲染顶部数据源健康预警条（仅有严重 error/warning 故障时显现，平时完全隐藏）
@@ -426,11 +426,20 @@ function renderHero(latest) {
   const waveEl = $("hero-wave-pill");
   if (waveEl) {
     if (wr && wr.regime_label && latest.data_stage === "VERIFIED") {
-      const daysTag = wr.regime_days && wr.regime_days >= 2 ? `（第${wr.regime_days}日）` : "";
+      const daysTag = wr.regime_days && wr.regime_days >= 2 ? `·第${wr.regime_days}日` : "";
+      const c5Tag = wr.cum5_yi !== null && wr.cum5_yi !== undefined ? `（5日 ${fmtSignedYi(wr.cum5_yi, 1)}）` : "";
+      const tmLabels = {
+        WEEKLY_WAVE: "周度确认",
+        FLASH_EXTREME: "单日突击急报",
+        WEEKLY_WAVE_AND_FLASH: "周度+突击共振",
+        FLASH_OFFICIAL: "官宣急报",
+        WAVE_REVERSAL: "波段切换",
+      };
+      const tmTxt = tmLabels[wr.trigger_mode] ? ` · ${tmLabels[wr.trigger_mode]}` : "";
       waveEl.classList.remove("hidden");
-      waveEl.textContent = `波段：${wr.regime_label}${daysTag}`;
+      waveEl.textContent = `${wr.regime_label}${daysTag}${c5Tag}${tmTxt}`;
       waveEl.className = `wave-pill ${wr.regime_tone || "neutral"}`;
-      waveEl.title = `近5日 ${fmtSignedYi(wr.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wr.cum10_yi, 1)} · 近20日 ${fmtSignedYi(wr.cum20_yi, 1)}`;
+      waveEl.title = `双速门槛：周度5日 ±${wr.weekly_threshold_yi ?? "--"}亿 / 单日急报 ±${wr.flash_threshold_yi ?? "--"}亿 ｜ 近5日 ${fmtSignedYi(wr.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wr.cum10_yi, 1)} · 近20日 ${fmtSignedYi(wr.cum20_yi, 1)}`;
     } else {
       waveEl.classList.add("hidden");
     }

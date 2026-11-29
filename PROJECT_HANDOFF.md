@@ -2,7 +2,7 @@
 
 > **本文档用途**：面向后续接手维护的开发者、AI Agent 或换机迁移时的本人。脱离历史对话上下文后，仅凭本文件与 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 即可完整理解本项目的设计红线、v4.1 双层量化引擎与方向判别机制、外部数据源特性、并发架构、5 年实证结果及日常运维方式。
 >
-> **最后更新**：2026-11-29（当前版本：**v4.2.0**，自动化回归测试 **82/82 通过**（含 `<2 MB` 冻结 CI 夹具零跳过实跑、12 项 v4.1.1 统一终判回归与 7 项 v4.2.0 因果波段状态机回归），生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`，隔日直接反转 **0 次**）
+> **最后更新**：2026-11-29（当前版本：**v4.3.0**，自动化回归测试 **83/83 通过**（含 `<2 MB` 冻结 CI 夹具零跳过实跑、12 项 v4.1.1 统一终判回归与 8 项 v4.2/v4.3 双速波段回归），生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`，隔日直接反转 **0 次**，审计季频买盘精确率 **68.82%**）
 
 ---
 
@@ -188,10 +188,12 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
   - **统一终判决策契约（单一真源）**：[src/direction_engine.py](src/direction_engine.py) 输出唯一 `decision`（`final_direction` / `evidence_tier` / `alert_kind` / `official_scope_status`）统一治理 `daily_logs.verdict_code`、桌面/Webhook 告警、看板 Hero 主胶囊、窗口统计与日志导出；`CONFLICT` 严格优先且绝不被官宣短窗覆盖，补齐七态证据等级（新增 `INSUFFICIENT_EVIDENCE` / `NO_SIGNAL`，消除 543 个平静日误标 `HIGH_EVIDENCE_CORE`）；`ANOMALY_NEW_CHANNEL` 支持独立候选告警与去重（且不覆盖真救市 `MODERATE_BUY` 主结论）；
   - **官方事件范围与方向校验 + 种子纠偏**：拆分纠偏 2025-04-07 国新已执行公告与 2025-04-08 800 亿再贷款计划公告，新增 `A_BROAD / SOE_THEME / HK_THEME` 范围与方向对齐校验（`2024-06-19` 港股主题不再误标 `OFFICIAL_CONFIRMED`），修复 `"将以"/"答记者问"` 解析与静态种子 DB 原位迁移；
   - **对照池严格连续性、升级迁移与脚本加固**：`control_etf_daily` 强制相邻交易日连续性且移除 `p_nav=1.0` 兜底，消除主池对照当日正流入选择偏差，12 核同步新增跨宽基组去重，新通道无真实成交额禁止绕过 `E>=0.20`；补齐 v4.0→v4.1 升级自动对照池回补门控、历史公告 `until_date` 零前视截断、季频日内真实抵消率 `K_c/C = (C - Σmax(D_t,0))/C`、0~3 交易日窄窗停牌豁免、季报 PDF 失败回退通道 2 与分片原子写入。
-- **v4.2.0（当前版）**：
-  - **严格因果多日波段状态机与防隔日翻脸（[src/direction_engine.py](src/direction_engine.py) `WaveRegimeTracker`）**：解决国家队模型隔日买/卖翻脸违背实战常理的核心痛点。基于严格 PIT 5 日优先 / 10 日兜底累计净额与 5 交易日冷却窗，将波段内单日反向做市商/套利回吐拦为 `WAVE_PULLBACK`（不弹反向告警、封顶强度分 `<=48`），仅当官宣匹配、连续 ≥2 日同向推进扭转 5 日累计（或 2 日合计 ≥1.8×强线）、或单日 ≥3×强线打穿 5 日累计时才确认真实波段切换；常态震荡下缺乏多日延续的孤立温和日降级为 `ISOLATED_FLOW`；内置 >25 自然日稀疏夹具断档自重置。
-  - **看板波段可视化、导出与自动升级迁移**：前端 Hero 卡片新增多日波段背景胶囊（`持续增持/护盘波段` / `持续减持/降温波段` / `常态震荡`）与防隔日翻脸说明条，历史日志页新增 `波段回吐/反抽` 筛选与波段角标，CSV/Markdown 导出新增「当前波段状态」列；[src/sync_service.py](src/sync_service.py) 检测旧版 `engine_revision != "v4.2.0"` 时自动触发全量重算无缝升级（100% 保留 `user_notes`）。
-  - **5 年全量端到端实证（[scripts/eval_direction_accuracy.py](scripts/eval_direction_accuracy.py)，1,249 个核实日）**：隔日直接反转 `44(v4.0) / 42(v4.1.1) → 0(v4.2.0)`，5 日内反转 `93 / 91 → 10`（`-89.0%`）；审计季频买盘精确率 `44.85%(v4.0) / 49.18%(v4.1.1) → 56.16%(v4.2.0)`（`+6.98 pp`），平淡季买盘误报 `93 → 64`；2021–2025 误判卖日 `99 → 64`，2026H1 误判买日 `13 → 4`，`2026-11-24` 千亿护盘波段回吐由 `MODERATE_SELL` 精准转为 `WAVE_PULLBACK`；强护盘标杆召回保持 `21/21 = 100.0%`，924 狂热日单边拦截 `100%`；全量回归扩至 **82/82 全绿**。
+- **v4.2.0**：
+  - **严格因果多日波段状态机与防隔日翻脸（[src/direction_engine.py](src/direction_engine.py) `WaveRegimeTracker`）**：解决国家队模型隔日买/卖翻脸痛点；5 年 1,249 个核实日隔日反转 `42 → 0` 次，审计季频买盘精确率 `49.18% → 56.16%`，2026-11-24 转为 `WAVE_PULLBACK`。
+- **v4.3.0（当前版）**：
+  - **双速架构（滚动 5 日周度波段主判断 + 单日极端突击/官宣急报）**：把「观测窗口长度（5 日周度）」与「刷新频率（每日盘后滚动）」解耦——慢速主通道要求近 5 个交易日滚动累计达 `±1.8×强线`、9 情景包络同号且无 5 日 `R_ff` 冲突方确认周度波段；快速急报通道对单日 `≥2.0×强线` 极端扫货/砸盘或官宣匹配零延迟触发（绝不错过周一/周四重大拐点并 100% 守住 924 单日冲突拦截）；未形成周度波段且未达急报线的孤立单日脉冲归为 `ISOLATED_FLOW` 静默观察。
+  - **周一至周五 22:30 静默巡检 + 精准买卖弹窗**：[src/autostart.py](src/autostart.py) 升级为 `-Weekly -DaysOfWeek Monday..Friday -At '22:30'` 工作日触发器；[src/sync_service.py](src/sync_service.py) 对所有经双速确认的买入/卖出信号弹窗并标注触发模式（`周度波段` / `单日突击急报` / `官宣急报`），无确认买卖时静默退出。
+  - **5 年全量端到端实证（[scripts/eval_direction_accuracy.py](scripts/eval_direction_accuracy.py)，1,249 个核实日）**：审计季频买盘精确率 **`44.85%(v4.0) → 49.18%(v4.1.1) → 56.16%(v4.2.0) → 68.82%(v4.3.0)`**（较 v4.0 `+23.97 pp`），平淡季买盘误报 `107 → 29` 天（`-72.9%`），2022H2 零增持期误判买 `24 → 8` 天，2021–2025 误判卖 `98 → 30` 天（`-69.4%`），2026H1 误判买仅 `3` 天；隔日反转 `0` 次、5 日内反转 `93 → 7` 次（`-92.5%`）；全量回归 **83/83 全绿**。
 
 ---
 
@@ -212,7 +214,7 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
 
 ### 8.2 开发、迁移与验收命令速查
 ```powershell
-# 1. 运行全部 82 项自动化回归、冻结夹具与规格检验测试
+# 1. 运行全部 83 项自动化回归、冻结夹具与规格检验测试
 .\.venv\Scripts\python.exe -m pytest -v
 
 # 2. 检查前端 JS 语法
@@ -227,11 +229,11 @@ node --check web/app.js
 # 5. 模拟每晚 22:30 定时巡检（跑完即退出，0 MB 驻留）
 .\.venv\Scripts\python.exe app.py --scheduled-check --delay 0
 
-# 6. 独立季频实名链与 v4.0 vs v4.1.0 vs v4.1.1 vs v4.2.0 方向精确率对比回测
+# 6. 独立季频实名链与 v4.0 vs v4.1.0 vs v4.1.1 vs v4.3.0 方向精确率对比回测
 .\.venv\Scripts\python.exe scripts/eval_direction_accuracy.py
 
 # 7. 构建并自检 Win64 免安装便携版 ZIP
-.\.venv\Scripts\python.exe scripts/build_release.py --version v4.2.0
+.\.venv\Scripts\python.exe scripts/build_release.py --version v4.3.0
 
 # 8. 查看当前 Win11 计划任务状态
 Get-ScheduledTask -TaskName "GJDJK_DailyCheck" | Format-List TaskName, State, Actions, Triggers

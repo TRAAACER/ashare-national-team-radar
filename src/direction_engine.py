@@ -113,14 +113,24 @@ def _cal_days_between(d1: str, d2: str) -> int:
 
 class WaveRegimeTracker:
     """
-    严格因果（零前视 PIT）多日波段状态机与隔日反向防抖器（v4.2.0）：
-      - 反映国家队按多日/多周波段运作的现实规律，消除做市商(AP)/期现套利导致的 T+1 隔日买/卖翻脸；
-      - 仅依赖 <= trade_date 的历史 VERIFIED 净额与已确认方向状态，严格满足 SQL 前缀截断零泄露；
+    严格因果（零前视 PIT）双速架构状态机（v4.3.0）：
+      - 慢变量（主判断）：每日滚动 5 个交易日周度波段窗口（cum5_mid / cum5_low / cum5_high / cum5_rff），
+        达到 ±1.8*T_s、9 情景同号且无 5 日 R_ff 冲突时确立周度波段；
+      - 快变量（日度急报）：单日极端突击 >= 2.0*T_s 或官宣匹配日零延迟突破，绝不错过周一/周四重大拐点；
+      - 隔日防抖：波段内单日反向回吐/反抽标为 WAVE_PULLBACK 静默观察；未达周度波段且未达单日急报线的单日脉冲标为 ISOLATED_FLOW 静默；
+      - 仅依赖 <= trade_date 的历史 VERIFIED 净额与已确认状态，严格满足 SQL 前缀截断零泄露；
       - 自动识别稀疏夹具跨月断档（日历间隔 > 25 天自动重置短期记忆，防止跨窗污染）。
     """
 
-    def __init__(self, cooldown_trading_days: int = 5) -> None:
+    def __init__(
+        self,
+        cooldown_trading_days: int = 5,
+        weekly_wave_mult: float = 1.8,
+        flash_mult: float = 2.0,
+    ) -> None:
         self.cooldown_trading_days = max(2, int(cooldown_trading_days))
+        self.weekly_wave_mult = float(weekly_wave_mult)
+        self.flash_mult = float(flash_mult)
         self.day_idx: int = 0
         self.last_date: str | None = None
         self.last_confirmed_dir: int = 0          # +1 buy, -1 sell, 0 none
@@ -131,8 +141,8 @@ class WaveRegimeTracker:
         self.opp_dir: int = 0                     # 当前待确认反向脉冲方向 (+1 / -1)
         self.regime_code: str = "NEUTRAL"         # BUY_WAVE / SELL_WAVE / NEUTRAL
         self.regime_days: int = 0
-        # 严格带日期的 VERIFIED 滚动历史 [(trade_date, F_center_raw), ...]
-        self.verified_history: list[tuple[str, float]] = []
+        # 严格带日期的 VERIFIED 滚动历史 [(trade_date, mid, low, high, r_ff_yi_or_None), ...]
+        self.verified_history: list[tuple[str, float, float, float, float | None]] = []
 
     def _reset_on_sparse_gap(self, trade_date: str) -> None:
         if self.last_date and _cal_days_between(self.last_date, trade_date) > 25:
@@ -145,37 +155,76 @@ class WaveRegimeTracker:
             self.regime_code = "NEUTRAL"
             self.regime_days = 0
 
-    def _recent_sum(self, trade_date: str, n_slots: int, max_cal_days: int) -> float:
-        vals = [
-            v for (d_s, v) in self.verified_history[-n_slots:]
-            if 0 <= _cal_days_between(d_s, trade_date) <= max_cal_days
+    def _recent_entries(
+        self, trade_date: str, n_slots: int, max_cal_days: int
+    ) -> list[tuple[str, float, float, float, float | None]]:
+        if n_slots <= 0:
+            return []
+        return [
+            item
+            for item in self.verified_history[-n_slots:]
+            if 0 <= _cal_days_between(item[0], trade_date) <= max_cal_days
         ]
-        return float(sum(vals))
 
-    def snapshot_for_day(self, trade_date: str, F_center_raw: float | None, T_m: float, T_s: float) -> dict[str, Any]:
-        """在当日评估前生成严格因果波段上下文快照（不修改内部状态，评估完后再 commit）."""
+    def snapshot_for_day(
+        self,
+        trade_date: str,
+        F_center_raw: float | None,
+        T_m: float,
+        T_s: float,
+        F_min_raw: float | None = None,
+        F_max_raw: float | None = None,
+        r_ff_yi: float | None = None,
+    ) -> dict[str, Any]:
+        """在当日评估前生成严格因果双速周度波段上下文快照（不修改内部状态，评估完后再 commit）."""
         self._reset_on_sparse_gap(trade_date)
-        cum5_prev = self._recent_sum(trade_date, 5, 28)
-        cum10_prev = self._recent_sum(trade_date, 10, 42)
-        cum20_prev = self._recent_sum(trade_date, 20, 60)
+        rec5_prev = self._recent_entries(trade_date, 5, 28)
+        rec10_prev = self._recent_entries(trade_date, 10, 42)
+        rec20_prev = self._recent_entries(trade_date, 20, 60)
+        cum5_prev = float(sum(x[1] for x in rec5_prev))
+        cum10_prev = float(sum(x[1] for x in rec10_prev))
+        cum20_prev = float(sum(x[1] for x in rec20_prev))
         prev1_val = (
             self.verified_history[-1][1]
             if self.verified_history and _cal_days_between(self.verified_history[-1][0], trade_date) <= 15
             else 0.0
         )
-        cur_f = float(F_center_raw) if F_center_raw is not None else 0.0
-        cum5_now = self._recent_sum(trade_date, 4, 28) + cur_f if F_center_raw is not None else cum5_prev
-        cum10_now = self._recent_sum(trade_date, 9, 42) + cur_f if F_center_raw is not None else cum10_prev
-        cum20_now = self._recent_sum(trade_date, 19, 60) + cur_f if F_center_raw is not None else cum20_prev
+        if F_center_raw is not None:
+            cur_f = float(F_center_raw)
+            cur_lo = float(F_min_raw) if F_min_raw is not None else cur_f
+            cur_hi = float(F_max_raw) if F_max_raw is not None else cur_f
+            rec4 = self._recent_entries(trade_date, 4, 28)
+            rec9 = self._recent_entries(trade_date, 9, 42)
+            rec19 = self._recent_entries(trade_date, 19, 60)
+            cum5_now = float(sum(x[1] for x in rec4)) + cur_f
+            cum5_low_now = float(sum(x[2] for x in rec4)) + cur_lo
+            cum5_high_now = float(sum(x[3] for x in rec4)) + cur_hi
+            rff_vals = [x[4] for x in rec4 if x[4] is not None]
+            if r_ff_yi is not None and _is_finite(r_ff_yi):
+                rff_vals.append(float(r_ff_yi))
+            cum5_rff_yi: float | None = round(sum(rff_vals), 1) if rff_vals else None
+            cum5_rff_valid = len(rff_vals)
+            cum10_now = float(sum(x[1] for x in rec9)) + cur_f
+            cum20_now = float(sum(x[1] for x in rec19)) + cur_f
+        else:
+            cum5_now = cum5_prev
+            cum5_low_now = float(sum(x[2] for x in rec5_prev))
+            cum5_high_now = float(sum(x[3] for x in rec5_prev))
+            rff_vals = [x[4] for x in rec5_prev if x[4] is not None]
+            cum5_rff_yi = round(sum(rff_vals), 1) if rff_vals else None
+            cum5_rff_valid = len(rff_vals)
+            cum10_now = cum10_prev
+            cum20_now = cum20_prev
 
-        # 基于截至 t-1 的 5日优先、10日兜底累计确定前序背景波段（防止陈旧 10日累计压过已扭转的 5日波段）
-        if cum5_prev >= 1.5 * T_s:
+        w_mult = self.weekly_wave_mult
+        # 基于截至 t-1 的 5日优先、10日兜底累计确定前序背景波段
+        if cum5_prev >= w_mult * T_s:
             wave_prev = 1
-        elif cum5_prev <= -1.5 * T_s:
+        elif cum5_prev <= -w_mult * T_s:
             wave_prev = -1
-        elif cum10_prev >= 2.5 * T_s:
+        elif cum10_prev >= (w_mult + 1.0) * T_s:
             wave_prev = 1
-        elif cum10_prev <= -2.5 * T_s:
+        elif cum10_prev <= -(w_mult + 1.0) * T_s:
             wave_prev = -1
         else:
             wave_prev = 0
@@ -195,11 +244,17 @@ class WaveRegimeTracker:
         return {
             "enabled": True,
             "day_idx": self.day_idx,
+            "weekly_wave_mult": w_mult,
+            "flash_mult": self.flash_mult,
             "prev1_yi": round(prev1_val, 1),
             "cum5_prev_yi": round(cum5_prev, 1),
             "cum10_prev_yi": round(cum10_prev, 1),
             "cum20_prev_yi": round(cum20_prev, 1),
             "cum5_now_yi": round(cum5_now, 1),
+            "cum5_low_yi": round(cum5_low_now, 1),
+            "cum5_high_yi": round(cum5_high_now, 1),
+            "cum5_rff_yi": cum5_rff_yi,
+            "cum5_rff_valid": cum5_rff_valid,
             "cum10_now_yi": round(cum10_now, 1),
             "cum20_now_yi": round(cum20_now, 1),
             "wave_prev": wave_prev,
@@ -223,6 +278,9 @@ class WaveRegimeTracker:
         T_s: float,
         final_direction: str,
         wave_regime: dict[str, Any],
+        F_min_raw: float | None = None,
+        F_max_raw: float | None = None,
+        r_ff_yi: float | None = None,
     ) -> None:
         """在当日终判完成后严格因果推进状态机（供 t+1 使用）."""
         self.day_idx += 1
@@ -231,7 +289,10 @@ class WaveRegimeTracker:
             return
 
         cur_f = float(F_center_raw)
-        self.verified_history.append((trade_date, cur_f))
+        cur_lo = float(F_min_raw) if F_min_raw is not None else cur_f
+        cur_hi = float(F_max_raw) if F_max_raw is not None else cur_f
+        cur_rff = float(r_ff_yi) if (r_ff_yi is not None and _is_finite(r_ff_yi)) else None
+        self.verified_history.append((trade_date, cur_f, cur_lo, cur_hi, cur_rff))
         if len(self.verified_history) > 60:
             self.verified_history = self.verified_history[-60:]
 
@@ -1008,31 +1069,84 @@ def evaluate_direction_layer(
         dir_label = label_map.get(verdict_code, accounting_verdict_label or VERDICT_LABELS_MAP.get(verdict_code, "未见显著可识别信号"))
         alert_kind = "directional" if verdict_code in ("STRONG_BUY", "STRONG_SELL", "ROTATION") else "none"
 
-    # 8. 严格因果多日波段状态机与隔日反向防抖（v4.2.0）：
-    #    消灭“今天买、明天卖、后天又买”的非现实隔日翻脸；不修改 Layer 1 净额，仅做方向防抖与波段定性
+    # 8. 严格因果双速架构（v4.3.0）：
+    #    - 慢变量（主判断）：每日滚动 5 日周度波段（|cum5| >= 1.8*T_s、9情景同号且无 5 日 R_ff 冲突）
+    #    - 快变量（日度急报）：单日极端突击 >= 2.0*T_s 或匹配官方已执行 ETF 事件（零延迟破例确认）
+    #    - 未形成周度波段且未达急报线的孤立单日信号降级 ISOLATED_FLOW 静默；反向波段回吐标 WAVE_PULLBACK 静默；
+    #    - 凡经双速确认的有效买入/卖出信号，统一设置 alert_kind="directional" 弹窗提醒！
     wctx = wave_context if (wave_context and wave_context.get("enabled")) else None
     anti_whipsaw_applied = False
     anti_whipsaw_reason = ""
     pending_reversal_dir: str | None = None
     pending_reversal_days = 0
+    trigger_mode = "NONE"
 
     if wctx is not None and data_stage == "VERIFIED" and F_center_raw is not None:
         cur_f = float(F_center_raw)
+        cur_lo = float(F_min_raw) if F_min_raw is not None else cur_f
+        cur_hi = float(F_max_raw) if F_max_raw is not None else cur_f
+        w_mult = float(wctx.get("weekly_wave_mult") or 1.8)
+        fl_mult = float(wctx.get("flash_mult") or 2.0)
+        weekly_thr = w_mult * T_s
+        flash_thr = fl_mult * T_s
         cum5_prev = float(wctx.get("cum5_prev_yi") or 0.0)
         cum10_prev = float(wctx.get("cum10_prev_yi") or 0.0)
         cum5_now = float(wctx.get("cum5_now_yi") or 0.0)
+        cum5_low_now = float(wctx.get("cum5_low_yi") if wctx.get("cum5_low_yi") is not None else cum5_now)
+        cum5_high_now = float(wctx.get("cum5_high_yi") if wctx.get("cum5_high_yi") is not None else cum5_now)
+        cum5_rff_yi = wctx.get("cum5_rff_yi")
+        cum5_rff_valid = int(wctx.get("cum5_rff_valid") or 0)
         cum10_now = float(wctx.get("cum10_now_yi") or 0.0)
         cum20_now = float(wctx.get("cum20_now_yi") or 0.0)
-        prev1_yi = float(wctx.get("prev1_yi") or 0.0)
         wave_prev = int(wctx.get("wave_prev") or 0)
         last_conf_dir = int(wctx.get("last_confirmed_dir") or 0)
         opp_streak_prev = int(wctx.get("opp_streak_prev") or 0)
         opp_cum_prev = float(wctx.get("opp_cum_prev_yi") or 0.0)
         opp_dir_prev = int(wctx.get("opp_dir_prev") or 0)
 
+        # 5日 R_ff 冲突检测（与 5日累计主方向剧烈反号则不确认周度波段）
+        cum5_rff_conflict_buy = bool(
+            cum5_rff_valid >= 1
+            and cum5_rff_yi is not None
+            and float(cum5_rff_yi) <= -0.35 * abs(cum5_now)
+            and float(cum5_rff_yi) <= -T_m
+        )
+        cum5_rff_conflict_sell = bool(
+            cum5_rff_valid >= 1
+            and cum5_rff_yi is not None
+            and float(cum5_rff_yi) >= 0.35 * abs(cum5_now)
+            and float(cum5_rff_yi) >= T_m
+        )
+
+        # Speed 1：滚动 5 日周度波段状态
+        if not conflict_reasons and cum5_now >= weekly_thr and cum5_low_now > 0.0 and not cum5_rff_conflict_buy:
+            weekly_wave = "BUY_WAVE"
+        elif not conflict_reasons and cum5_now <= -weekly_thr and cum5_high_now < 0.0 and not cum5_rff_conflict_sell:
+            weekly_wave = "SELL_WAVE"
+        else:
+            weekly_wave = "NEUTRAL"
+
+        # Speed 2：单日极端突击 / 官宣匹配急报通道
+        off_buy_matched = has_matched_official and any(
+            str(e.get("action") or "增持") != "减持" for e in matched_official_events
+        )
+        off_sell_matched = has_matched_official and any(
+            str(e.get("action") or "") == "减持" for e in matched_official_events
+        )
+        flash_buy = bool(
+            not conflict_reasons
+            and (off_buy_matched or (cur_f >= flash_thr and cur_lo >= 0.65 * T_m))
+        )
+        flash_sell = bool(
+            not conflict_reasons
+            and (off_sell_matched or (cur_f <= -flash_thr and cur_hi <= -0.65 * T_m))
+        )
+
         if dir_code in DIRECTIONAL_CORE_CODES:
             cur_dir = 1 if dir_code in BUY_DIRECTION_CODES else -1
-            is_strong = dir_code in ("STRONG_BUY", "STRONG_SELL")
+            is_flash = (cur_dir == 1 and flash_buy) or (cur_dir == -1 and flash_sell)
+            is_off_flash = (cur_dir == 1 and off_buy_matched) or (cur_dir == -1 and off_sell_matched)
+            in_weekly_wave = (cur_dir == 1 and weekly_wave == "BUY_WAVE") or (cur_dir == -1 and weekly_wave == "SELL_WAVE")
             recent_opp = last_conf_dir == -cur_dir
             against_wave = wave_prev == -cur_dir
 
@@ -1043,8 +1157,8 @@ def evaluate_direction_layer(
                 # (1) 官宣已执行 ETF 事件匹配；(2) 连续 >=2 日同向推进且扭转 5 日累计或 2 日合计 >= 1.8*T_s；
                 # (3) 极端单日冲击 >= 3.0*T_s 且一步将 5 日累计打穿 >= T_s
                 reversal_confirmed = bool(
-                    has_matched_official
-                    or (opp_streak_now >= 2 and (cur_dir * cum5_now > 0.0 or cur_dir * opp_cum_now >= 1.8 * T_s))
+                    is_off_flash
+                    or (opp_streak_now >= 2 and (cur_dir * cum5_now > 0.0 or cur_dir * opp_cum_now >= weekly_thr))
                     or (abs(cur_f) >= 3.0 * T_s and cur_dir * cum5_now >= T_s)
                 )
                 if not reversal_confirmed:
@@ -1053,16 +1167,16 @@ def evaluate_direction_layer(
                     pending_reversal_dir = "buy" if cur_dir == 1 else "sell"
                     pending_reversal_days = opp_streak_now
                     if against_wave and wave_prev == 1 and cur_dir == -1:
-                        dir_label = "增持波段内单日回吐（未破护盘波段）"
+                        dir_label = "增持波段内单日回吐（未破周度护盘波段）"
                         anti_whipsaw_reason = (
-                            f"近5日累计 {cum5_now:+.1f}亿（前5日 {cum5_prev:+.1f}亿）仍处增持护盘波段，"
-                            f"单日流出 {cur_f:+.1f}亿 暂按波段内消化/做市商库存回吐观察，需连续2日确认才判波段转卖"
+                            f"近5日累计 {cum5_now:+.1f}亿（前5日 {cum5_prev:+.1f}亿）仍处周度增持护盘波段，"
+                            f"单日流出 {cur_f:+.1f}亿 暂按波段内消化/做市商库存回吐静默观察，需连续2日确认才判转卖"
                         )
                     elif against_wave and wave_prev == -1 and cur_dir == 1:
-                        dir_label = "减持波段内单日反抽（未破降温波段）"
+                        dir_label = "减持波段内单日反抽（未破周度降温波段）"
                         anti_whipsaw_reason = (
-                            f"近5日累计 {cum5_now:+.1f}亿（前10日 {cum10_prev:+.1f}亿）仍处减持降温波段，"
-                            f"单日流入 {cur_f:+.1f}亿 暂按波段内反抽/套利回补观察，需连续2日确认才判波段转买"
+                            f"近5日累计 {cum5_now:+.1f}亿（前10日 {cum10_prev:+.1f}亿）仍处周度减持降温波段，"
+                            f"单日流入 {cur_f:+.1f}亿 暂按波段内反抽/套利回补静默观察，需连续2日确认才判转买"
                         )
                     elif cur_dir == 1:
                         dir_label = "反向买入脉冲待确认（防隔日翻脸）"
@@ -1080,53 +1194,56 @@ def evaluate_direction_layer(
                     alert_kind = "none"
                     reason_codes.append("ANTI_WHIPSAW_WAVE_PULLBACK")
                 else:
+                    trigger_mode = "FLASH_OFFICIAL" if is_off_flash else "WAVE_REVERSAL"
+                    alert_kind = "directional"
                     reason_codes.append("WAVE_REVERSAL_CONFIRMED")
-            elif not has_matched_official:
-                # 温和信号延续性门控：常态震荡下孤立一天的温和流入/流出无 5 日或前日延续 -> 降级为局部/孤立单日脉冲
-                if not is_strong:
-                    has_continuity = bool(
-                        cur_dir * cum5_now >= 0.8 * T_s
-                        or cur_dir * prev1_yi >= 0.45 * T_m
-                        or wave_prev == cur_dir
-                        or last_conf_dir == cur_dir
-                    )
-                    if not has_continuity:
-                        anti_whipsaw_applied = True
-                        dir_code = "ISOLATED_FLOW"
-                        dir_label = "孤立单日申赎脉冲 · 暂无波段延续"
-                        anti_whipsaw_reason = (
-                            f"常态震荡下孤立单日温和波动 {cur_f:+.1f}亿（5日累计 {cum5_now:+.1f}亿、前日 {prev1_yi:+.1f}亿），"
-                            "缺乏多日延续印证，暂按常规机构/套利脉冲观察"
-                        )
-                        ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
-                        alert_kind = "none"
-                        reason_codes.append("NO_MULTIDAY_CONTINUITY")
-                # 非波段同向的强信号若 5 日累计仍反号且非 >=2*T_s 极端冲击 -> 待次日确认
-                elif wave_prev != cur_dir and abs(cur_f) < 2.0 * T_s and cur_dir * cum5_now <= 0.0:
-                    anti_whipsaw_applied = True
-                    dir_code = "WAVE_PULLBACK"
-                    pending_reversal_dir = "buy" if cur_dir == 1 else "sell"
-                    pending_reversal_days = 1
-                    dir_label = "反向脉冲待确认（5日累计尚未转正）" if cur_dir == 1 else "反向脉冲待确认（5日累计尚未转负）"
-                    anti_whipsaw_reason = (
-                        f"单日流动 {cur_f:+.1f}亿 但 5 日累计仍为 {cum5_now:+.1f}亿（尚未扭转），"
-                        "暂作反向脉冲观察，避免震荡期单日毛刺误判"
-                    )
-                    ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
-                    alert_kind = "none"
-                    reason_codes.append("CUM5_NOT_FLIPPED")
+            elif is_flash or in_weekly_wave:
+                # 经双速引擎确认的有效买入/卖出：全部触发方向弹窗提醒！
+                if is_off_flash:
+                    trigger_mode = "FLASH_OFFICIAL"
+                    reason_codes.append("DUAL_SPEED_FLASH_OFFICIAL")
+                elif is_flash and not in_weekly_wave:
+                    trigger_mode = "FLASH_EXTREME"
+                    reason_codes.append("DUAL_SPEED_FLASH_EXTREME")
+                elif is_flash:
+                    trigger_mode = "WEEKLY_WAVE_AND_FLASH"
+                    reason_codes.append("DUAL_SPEED_WEEKLY_AND_FLASH")
+                else:
+                    trigger_mode = "WEEKLY_WAVE"
+                    reason_codes.append("DUAL_SPEED_WEEKLY_WAVE")
+                alert_kind = "directional"
+            else:
+                # 双速降噪核心：未形成滚动5日周度波段(|cum5|<1.8*T_s)且未达单日极端急报线(<2.0*T_s) -> 静默归类 ISOLATED_FLOW
+                anti_whipsaw_applied = True
+                dir_code = "ISOLATED_FLOW"
+                dir_label = "单日脉冲 · 未形成周度波段"
+                c5_conflict_note = (
+                    f"（近5日自由流通对照残差 R_ff={cum5_rff_yi:+.1f}亿 与累计方向冲突）"
+                    if ((cur_dir == 1 and cum5_rff_conflict_buy) or (cur_dir == -1 and cum5_rff_conflict_sell))
+                    else ""
+                )
+                anti_whipsaw_reason = (
+                    f"单日估算 {cur_f:+.1f}亿 未达极端急报线(±{flash_thr:.0f}亿)，"
+                    f"且近5日累计 {cum5_now:+.1f}亿 尚未形成周度波段(±{weekly_thr:.0f}亿){c5_conflict_note}，暂静默观察不弹窗"
+                )
+                ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
+                alert_kind = "none"
+                reason_codes.append("NO_WEEKLY_WAVE_SUPPORT")
 
-        # 确定当日最终波段背景状态（5日累计/确认方向优先，10日累计兜底，杜绝 10日滞后与当日确认方向矛盾）
-        if cum5_now >= 1.5 * T_s or (dir_code in BUY_DIRECTION_CODES and cum5_now > 0.0):
-            reg_code, reg_label, reg_tone = "BUY_WAVE", "持续增持/护盘波段", "buy"
-        elif cum5_now <= -1.5 * T_s or (dir_code in SELL_DIRECTION_CODES and cum5_now < 0.0):
-            reg_code, reg_label, reg_tone = "SELL_WAVE", "持续减持/降温波段", "sell"
-        elif cum10_now >= 2.5 * T_s:
-            reg_code, reg_label, reg_tone = "BUY_WAVE", "持续增持/护盘波段", "buy"
-        elif cum10_now <= -2.5 * T_s:
-            reg_code, reg_label, reg_tone = "SELL_WAVE", "持续减持/降温波段", "sell"
+        # 确定当日最终周度波段背景状态（单日 CONFLICT 绝不标 BUY_WAVE，避免看板矛盾）
+        if conflict_reasons:
+            reg_code, reg_label, reg_tone = "NEUTRAL", "证据冲突（暂不确立波段）", "neutral"
+        elif weekly_wave == "BUY_WAVE" or (dir_code in BUY_DIRECTION_CODES and cum5_now > 0.0):
+            reg_code, reg_label, reg_tone = "BUY_WAVE", "滚动周度 · 增持/护盘波段", "buy"
+        elif weekly_wave == "SELL_WAVE" or (dir_code in SELL_DIRECTION_CODES and cum5_now < 0.0):
+            reg_code, reg_label, reg_tone = "SELL_WAVE", "滚动周度 · 减持/降温波段", "sell"
+        elif cum10_now >= (w_mult + 1.0) * T_s and not cum5_rff_conflict_buy:
+            reg_code, reg_label, reg_tone = "BUY_WAVE", "中短期 · 增持波段延续", "buy"
+        elif cum10_now <= -(w_mult + 1.0) * T_s and not cum5_rff_conflict_sell:
+            reg_code, reg_label, reg_tone = "SELL_WAVE", "中短期 · 减持波段延续", "sell"
         else:
-            reg_code, reg_label, reg_tone = "NEUTRAL", "常态震荡（无单边波段）", "neutral"
+            reg_code, reg_label, reg_tone = "NEUTRAL", "周度常态震荡（无单边波段）", "neutral"
+
         prev_reg = str(wctx.get("prev_regime_code") or "NEUTRAL")
         prev_reg_days = int(wctx.get("prev_regime_days") or 0)
         reg_days = (prev_reg_days + 1 if reg_code == prev_reg else 1) if reg_code != "NEUTRAL" else 0
@@ -1135,7 +1252,14 @@ def evaluate_direction_layer(
             "regime_label": reg_label,
             "regime_tone": reg_tone,
             "regime_days": reg_days,
+            "trigger_mode": trigger_mode,
+            "weekly_threshold_yi": round(weekly_thr, 1),
+            "flash_threshold_yi": round(flash_thr, 1),
             "cum5_yi": round(cum5_now, 1),
+            "cum5_low_yi": round(cum5_low_now, 1),
+            "cum5_high_yi": round(cum5_high_now, 1),
+            "cum5_rff_yi": cum5_rff_yi,
+            "cum5_rff_conflict": bool(cum5_rff_conflict_buy or cum5_rff_conflict_sell),
             "cum10_yi": round(cum10_now, 1),
             "cum20_yi": round(cum20_now, 1),
             "anti_whipsaw_applied": anti_whipsaw_applied,
@@ -1145,18 +1269,25 @@ def evaluate_direction_layer(
         }
     else:
         # 无波段上下文（独立单元测试或非 VERIFIED 日）回退轻量展示态
-        if data_stage == "VERIFIED" and cum5 >= 1.5 * T_s:
-            r_c, r_l, r_t = "BUY_WAVE", "持续增持/护盘波段", "buy"
-        elif data_stage == "VERIFIED" and cum5 <= -1.5 * T_s:
-            r_c, r_l, r_t = "SELL_WAVE", "持续减持/降温波段", "sell"
+        if data_stage == "VERIFIED" and not conflict_reasons and cum5 >= 1.8 * T_s:
+            r_c, r_l, r_t = "BUY_WAVE", "滚动周度 · 增持/护盘波段", "buy"
+        elif data_stage == "VERIFIED" and not conflict_reasons and cum5 <= -1.8 * T_s:
+            r_c, r_l, r_t = "SELL_WAVE", "滚动周度 · 减持/降温波段", "sell"
         else:
-            r_c, r_l, r_t = "NEUTRAL", "常态震荡（无单边波段）", "neutral"
+            r_c, r_l, r_t = "NEUTRAL", "周度常态震荡（无单边波段）", "neutral"
         wave_regime = {
             "regime_code": r_c,
             "regime_label": r_l,
             "regime_tone": r_t,
             "regime_days": 0,
+            "trigger_mode": trigger_mode,
+            "weekly_threshold_yi": round(1.8 * T_s, 1),
+            "flash_threshold_yi": round(2.0 * T_s, 1),
             "cum5_yi": cum5,
+            "cum5_low_yi": cum5,
+            "cum5_high_yi": cum5,
+            "cum5_rff_yi": r_ff_cum5,
+            "cum5_rff_conflict": False,
             "cum10_yi": cum5,
             "cum20_yi": cum20,
             "anti_whipsaw_applied": False,
@@ -1181,6 +1312,7 @@ def evaluate_direction_layer(
         "official_scope_status": official_scope_status,
         "wave_regime_code": wave_regime["regime_code"],
         "wave_regime_label": wave_regime["regime_label"],
+        "trigger_mode": trigger_mode,
         "anti_whipsaw_applied": anti_whipsaw_applied,
         "overridden_by_layer2": bool(dir_code != verdict_code),
         "reason_codes": reason_codes,

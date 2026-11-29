@@ -95,7 +95,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.2.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.3.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -109,7 +109,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         st = sync_service.get_status()
         ai = get_autostart_info()
         st["app_id"] = "GJDJK"
-        st["engine_revision"] = "v4.2.0"
+        st["engine_revision"] = "v4.3.0"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -407,7 +407,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.2.0)",
+            "# A股国家队动向每日监控日志 (v4.3.0)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",

@@ -1650,12 +1650,12 @@ class NationalTeamAnalyzer:
                 day_etf_inv[d][code] = inv_entry
                 inventory_rows_to_write.append(inv_entry)
 
-        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与波段防抖 ===
+        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与双速周度波段 ===
         hist_nt_ratios: list[float] = []
         rolling_F_slots: list[float | None] = []
         rolling_core_F_slots: list[float | None] = []
         rolling_r_ff_slots: list[float | None] = []
-        wave_tracker = WaveRegimeTracker(cooldown_trading_days=5)
+        wave_tracker = WaveRegimeTracker(cooldown_trading_days=5, weekly_wave_mult=1.8, flash_mult=2.0)
         last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
         buy_streak = 0
         sell_streak = 0
@@ -1932,12 +1932,20 @@ class NationalTeamAnalyzer:
                 else []
             )
 
+            r_ff_val_today = (
+                float(r_ff_info["r_ff_yi"])
+                if data_stage == "VERIFIED" and r_ff_info.get("available") and r_ff_info.get("r_ff_yi") is not None
+                else None
+            )
             wave_context = (
                 wave_tracker.snapshot_for_day(
                     d,
                     F_center_raw if data_stage == "VERIFIED" else None,
                     T_m,
                     T_s,
+                    F_min_raw=F_min_raw if data_stage == "VERIFIED" else None,
+                    F_max_raw=F_max_raw if data_stage == "VERIFIED" else None,
+                    r_ff_yi=r_ff_val_today,
                 )
                 if enable_wave_regime
                 else None
@@ -1991,6 +1999,9 @@ class NationalTeamAnalyzer:
                 T_s=T_s,
                 final_direction=log_obj["verdict_code"],
                 wave_regime=(log_obj.get("meta") or {}).get("wave_regime") or {},
+                F_min_raw=F_min_raw,
+                F_max_raw=F_max_raw,
+                r_ff_yi=r_ff_val_today,
             )
             daily_logs_all[d] = log_obj
 
@@ -2663,8 +2674,8 @@ class NationalTeamAnalyzer:
         )
 
         meta = {
-            "estimator_version": "v4.2.0",
-            "engine_revision": "v4.2.0",
+            "estimator_version": "v4.3.0",
+            "engine_revision": "v4.3.0",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2879,6 +2890,17 @@ class NationalTeamAnalyzer:
         if verdict_code == "UNCERTAIN":
             return f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，暂不作单边定性；全池净申赎 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
 
+        wr_d = dl.get("wave_regime") or {}
+        tm_code = str(wr_d.get("trigger_mode") or "")
+        tm_map = {
+            "WEEKLY_WAVE": f"【滚动5日周度波段确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+            "FLASH_EXTREME": "【单日极端突击急报】",
+            "WEEKLY_WAVE_AND_FLASH": f"【周度波段+单日突击共振 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+            "FLASH_OFFICIAL": "【官宣匹配急报】",
+            "WAVE_REVERSAL": f"【连续2日波段切换确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+        }
+        tm_prefix = tm_map.get(tm_code, "")
+
         streak_txt = ""
         if streak_info.get("buy_streak", 0) >= 3:
             streak_txt = f"；已连买 {streak_info['buy_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
@@ -2886,6 +2908,6 @@ class NationalTeamAnalyzer:
             streak_txt = f"；已连卖 {streak_info['sell_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
 
         return (
-            f"国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
+            f"{tm_prefix}国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
             f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
         )

@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.2.0 · Win11 桌面版</div>
+          <div class="brand-sub">GJDJK v4.3.0 · Win11 桌面版</div>
         </div>
       </div>
 
@@ -118,7 +118,7 @@
               正在读取本地历史数据，首次启动将自动回填近 5 年（1,250 个交易日）行情、官方净值与交易所份额...
             </p>
             <div class="whipsaw-callout hidden" id="hero-whipsaw-callout">
-              <span class="callout-tag whipsaw">防隔日翻脸 · 波段观察</span>
+              <span class="callout-tag whipsaw">双速防抖 · 静默观察</span>
               <span id="hero-whipsaw-text"></span>
             </div>
             <div class="official-callout hidden" id="hero-official-callout">
@@ -488,13 +488,13 @@
         <div class="settings-grid">
           <!-- Win11 晚间定时自动巡检与同步 -->
           <div class="card settings-card">
-            <h3 class="card-title">Win11 零后台常驻 · 盘后定时自动巡检</h3>
-            <p class="card-desc">不占托盘与内存：每天晚上等交易所公布官方 ETF 份额后自动静默跑一次核实；有真异动或数据源故障才弹大号卡片，无事直接退出（若当晚关机错过，下次开机自动补跑）。4月初年报 / 9月初半年报实名底牌亦会全自动检查更新。</p>
+            <h3 class="card-title">Win11 零后台常驻 · 周一至周五盘后定时巡检</h3>
+            <p class="card-desc">不占托盘与内存：周一至周五晚上等交易所公布官方 ETF 份额后自动静默跑一次核实；经双速引擎确认买入/卖出（或数据源故障）才弹大号卡片，无事直接静默退出（若当晚关机错过，下次开机自动补跑）。4月初年报 / 9月初半年报实名底牌亦会全自动检查更新。</p>
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">每日盘后自动定时巡检（推荐开启）</div>
-                <div class="setting-hint" id="set-autostart-hint">写入 Win11 原生任务计划程序（免管理员权限），默认每晚 22:30 核实官方结论，错过自动开机补跑</div>
+                <div class="setting-label">周一至周五盘后自动定时巡检（推荐开启）</div>
+                <div class="setting-hint" id="set-autostart-hint">写入 Win11 原生任务计划程序（免管理员权限），默认周一至周五 22:30 核实官方结论，错过自动开机补跑</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-autostart" />
@@ -504,7 +504,7 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">每日自动巡检时间（建议 22:00 ~ 23:00）</div>
+                <div class="setting-label">工作日自动巡检时间（建议 22:00 ~ 23:00）</div>
                 <div class="setting-hint">上交所/深交所通常在 20:00 ~ 22:00 公布当日 ETF 份额（放量日可能稍晚），默认 22:30 确保拿到正式核实结论</div>
               </div>
               <input type="time" id="set-schedule-time" class="text-input input-num" value="22:30" />
@@ -778,12 +778,12 @@
   <div class="modal-backdrop hidden" id="method-modal">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.2 双层架构（Layer 1 守恒核 + Layer 2 方向引擎与多日波段状态机）与三维呈现说明</h3>
+        <h3>GJDJK v4.3 双层双速架构（Layer 1 守恒核 + Layer 2 滚动周度波段与日度急报）说明</h3>
         <button class="btn-icon" id="btn-close-method">✕</button>
       </div>
       <div class="modal-body">
         <p><strong>① 观测净申赎与数据质量</strong>：基于沪深交易所官方每日总份额与东财官方日频单位净值 <code>NAV</code>，采用精确折算因子 <code>a_t = NAV_{t-1}(1+r_t)/NAV_t</code> 叠加份额同向确认识别真实拆合份；严格 12 只汇金核心池齐备（结合 <code>JJGG</code> 官方停复牌/折算公告豁免）+ 沪深 ≥90% 覆盖才升格 <code>VERIFIED</code>，剔除未确认启发式拆份。</p>
-        <p><strong>② Layer 2 独立方向引擎、七态证据徽章与多日波段防抖 (v4.2)</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>（覆盖 17 只精选宽基对照 ETF + <code>SZ50/SZ180/CYB</code> 风格基线）、<strong>12 核跨宽基同步脉冲</strong>、<strong>官方已执行 ETF 事件短窗（1~5 交易日且校验方向+范围）</strong> 与 <strong><code>E &lt; 15%</code> 散户混战底线否决阀</strong>，输出七态证据徽章。同时启用<strong>严格因果（零前视 PIT）多日波段状态机</strong>：国家队按多日/多周波段运作而非隔日买卖翻脸，单日反向波动先按 <code>WAVE_PULLBACK</code>（波段内回吐/反抽）观察且不弹反向告警，仅当<strong>官宣匹配</strong>、<strong>连续 ≥2 日反向推进</strong>或<strong>单日 ≥3×强线且扭转 5 日累计</strong>时才确认波段切换；常态震荡下无多日延续的孤立温和日降级为 <code>ISOLATED_FLOW</code>。</p>
+        <p><strong>② Layer 2 双速引擎（滚动 5 日周度主判断 + 日度极端急报，v4.3）</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>、<strong>12 核跨宽基同步脉冲</strong>、<strong>官方已执行 ETF 事件短窗（1~5 交易日且校验方向+范围）</strong> 与 <strong><code>E &lt; 15%</code> 散户否决阀</strong>，并采用严格零前视双速决策：<strong>慢速主通道</strong>要求近 5 个交易日滚动累计达 <code>±1.8×强线</code>、9 情景同号且无 5 日 <code>R_ff</code> 冲突方确立周度波段；<strong>快速急报通道</strong>在单日出现 <code>≥2.0×强线</code> 极端扫货/砸盘或官宣匹配时零延迟触发（绝不错过重大拐点）。未形成周度波段且未达急报线的单日脉冲归为 <code>ISOLATED_FLOW</code> 静默退出，波段内反向回吐归为 <code>WAVE_PULLBACK</code> 静默防隔日翻脸；周一至周五 22:30 自动静默巡检，仅在有确认买入/卖出（或重大冲突/新通道候选）时弹窗。</p>
         <p><strong>③ Layer 1 守恒估算中心与 9 情景参数敏感性区间</strong>：延续 <code>V4_LOCKED_wcap</code> 守恒库存递推（<code>w_prior = min(w_prior, r_struct)</code>，实名锚与结构锚双时钟独立追踪），在全部 9 条情景路径 <code>(m_buy, m_sell) ∈ {0.5, 1.0, 2.0}²</code> 上严格满足 <code>0 ≤ L_t ≤ H_t ≤ U_t ≤ S_t</code>。五维信号灯表征「异动共振强度」，灯 4 改口为「一级集中度参考（散户否决参考）」。</p>
         <p><strong>可观测物理边界诚实声明</strong>：日频一级份额数据仅刻画「可由一级市场净申赎观测到的国家队动向」，无法捕捉二级市场直接扫货换手；9 情景包络是<strong>显式模型情景区间</strong>而非统计学 95% 置信区间；池外宽基雷达与观察候选层（北京诚旸投资）均不计入国家队估算金额。</p>
       </div>

@@ -640,7 +640,7 @@ class SyncService:
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.2.0"
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.3.0"
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -1214,17 +1214,26 @@ class SyncService:
                     alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
                 continue
 
-            # 有效单边方向 / 调仓信号
+            # 有效单边方向 / 调仓信号（v4.3.0 双速确认后的 BUY/SELL 均满足周度波段或单日急报门槛，统一触发弹窗）
             dedup_key = f"{d}:{stage}"
             if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                 continue
             is_anomaly = (
                 alert_kind == "directional"
-                or final_dir in ("STRONG_BUY", "STRONG_SELL", "ROTATION")
+                or final_dir in ("STRONG_BUY", "MODERATE_BUY", "STRONG_SELL", "MODERATE_SELL", "ROTATION")
                 or (nt_mid is not None and abs(float(nt_mid)) >= alert_flow_yi and not_cross_zero)
             )
             if is_anomaly or daily_summary_on:
-                ev_suffix = f" · {ev_badge_lbl}" if ev_badge_lbl else ""
+                tm_code = str(decision.get("trigger_mode") or (meta.get("wave_regime") or {}).get("trigger_mode") or "")
+                tm_short = {
+                    "WEEKLY_WAVE": "周度波段",
+                    "FLASH_EXTREME": "单日突击急报",
+                    "WEEKLY_WAVE_AND_FLASH": "周度+突击共振",
+                    "FLASH_OFFICIAL": "官宣急报",
+                    "WAVE_REVERSAL": "波段切换",
+                }.get(tm_code, "")
+                suffix_parts = [p for p in (tm_short, ev_badge_lbl) if p]
+                ev_suffix = f" · {' / '.join(suffix_parts)}" if suffix_parts else ""
                 alert_title = f"【{final_label}】{d} (份额已核实{ev_suffix})"
                 alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
 

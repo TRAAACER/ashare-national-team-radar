@@ -404,13 +404,13 @@ def run_comparison() -> dict[str, Any]:
         NationalTeamAnalyzer(db411).recompute_all(enable_wave_regime=False)
         logs_v411 = {x["trade_date"]: x for x in db411.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # Copy 3: 完整 v4.2.0（启用严格因果多日波段状态机）
-        db420 = Database(db_v420_path)
-        db420.upsert_announcements(load_policy_events_seed())
-        NationalTeamAnalyzer(db420).recompute_all(enable_wave_regime=True)
-        logs_v420 = {x["trade_date"]: x for x in db420.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
+        # Copy 3: 完整 v4.3.0（启用严格因果双速滚动5日周度波段 + 单日极端突击急报）
+        db430 = Database(db_v420_path)
+        db430.upsert_announcements(load_policy_events_seed())
+        NationalTeamAnalyzer(db430).recompute_all(enable_wave_regime=True)
+        logs_v430 = {x["trade_date"]: x for x in db430.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.2.0 严格一致）
+        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.3.0 严格一致）
         def _load_q_pred_dH(db_obj: Database) -> dict[tuple[str, str], float]:
             out_dh: dict[tuple[str, str], float] = defaultdict(float)
             with db_obj.connect() as c_db:
@@ -425,7 +425,7 @@ def run_comparison() -> dict[str, Any]:
         pred_dh_v40 = _load_q_pred_dH(db40)
         pred_dh_v411 = _load_q_pred_dH(db411)
 
-    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v420.keys()))
+    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v430.keys()))
 
     # 对齐五条完全等覆盖序列
     series: dict[str, dict[str, dict[str, Any]]] = {
@@ -433,7 +433,7 @@ def run_comparison() -> dict[str, Any]:
         "v4.1.0_top_alerts": {},
         "v4.1.0_l2_meta": {},
         "v4.1.1_unified": {},
-        "v4.2.0_wave_regime": {},
+        "v4.3.0_dual_speed": {},
     }
     for d in common_dates:
         l40 = logs_v40[d]
@@ -441,9 +441,9 @@ def run_comparison() -> dict[str, Any]:
         l411 = logs_v411[d]
         m411 = l411.get("meta") or {}
         dec411 = m411.get("decision") or {}
-        l420 = logs_v420[d]
-        m420 = l420.get("meta") or {}
-        dec420 = m420.get("decision") or {}
+        l430 = logs_v430[d]
+        m430 = l430.get("meta") or {}
+        dec430 = m430.get("decision") or {}
         d_old, ev_old = _simulate_v410_old_l2_direction(l411)
 
         series["v4.0_baseline"][d] = {
@@ -466,10 +466,10 @@ def run_comparison() -> dict[str, Any]:
             "tier": str(dec411.get("evidence_tier") or m411.get("evidence_tier") or ""),
             "nt_mid": l411.get("nt_est_mid_yi"),
         }
-        series["v4.2.0_wave_regime"][d] = {
-            "dir": str(l420["verdict_code"]),
-            "tier": str(dec420.get("evidence_tier") or m420.get("evidence_tier") or ""),
-            "nt_mid": l420.get("nt_est_mid_yi"),
+        series["v4.3.0_dual_speed"][d] = {
+            "dir": str(l430["verdict_code"]),
+            "tier": str(dec430.get("evidence_tier") or m430.get("evidence_tier") or ""),
+            "nt_mid": l430.get("nt_est_mid_yi"),
         }
 
     # 辅助：把日期映射到所属季度 (仅覆盖 2021Q4..2025Q4 有完整季报真值的日期)
@@ -632,7 +632,7 @@ def main() -> None:
     print("\n=== 2. Quarterly Cumulative Share MAE & Sign Accuracy (v4.0 vs v4.1.1) ===")
     print(json.dumps(rep["quarterly_share_mae_eval"], ensure_ascii=False, indent=2))
 
-    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.2.0 ===")
+    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.3.0 ===")
     df_cmp = pd.DataFrame(rep["direction_comparison"]).T
     print(df_cmp.to_string())
 

@@ -1,4 +1,4 @@
-"""Win11 零后台常驻定时巡检管理（原生任务计划程序：默认每晚 22:30 交易所份额公布后运行，错过关机则下次开机自动补跑）."""
+"""Win11 零后台常驻定时巡检管理（原生任务计划程序：默认周一至周五 22:30 交易所份额公布后运行，错过关机则下次开机自动补跑）."""
 
 from __future__ import annotations
 
@@ -166,15 +166,15 @@ Write-Output 'OK'
     ps_reg = f"""
 $ErrorActionPreference = 'Stop'
 $act = New-ScheduledTaskAction -Execute '{exec_ps}' -Argument '{arg_ps}' -WorkingDirectory '{workdir}'
-$trg = New-ScheduledTaskTrigger -Daily -At '{clean_time}'
+$trg = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At '{clean_time}'
 $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Description 'A股国家队动向监控(GJDJK)：每日盘后官方份额公布后自动静默巡检，错过关机下次开机自动补跑，零后台常驻' -Force | Out-Null
+Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Description 'A股国家队动向监控(GJDJK)：周一至周五盘后官方份额公布后自动静默巡检，有买入/卖出确认才弹窗，错过关机下次开机自动补跑，零后台常驻' -Force | Out-Null
 Write-Output 'OK'
 """
     try:
         res = _run_ps(ps_reg)
         if res.returncode == 0 and "OK" in res.stdout:
-            return True, f"已设置每日 {clean_time} 自动盘后巡检（错过关机时下次开机自动补跑，零后台常驻）"
+            return True, f"已设置周一至周五 {clean_time} 自动盘后巡检（有确认买卖才弹窗，无则静默退出；错过关机时下次开机自动补跑）"
         err = (res.stderr or res.stdout or "注册计划任务失败").strip()
         logger.warning("Register scheduled task failed: %s", err)
         return False, err
