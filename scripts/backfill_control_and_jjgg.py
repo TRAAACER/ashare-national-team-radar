@@ -80,36 +80,69 @@ def backfill_control_pool(
     ctl_sh = {c for c, e in ctl_map.items() if e.get("exchange") == "SH"}
     ctl_sz = {c for c, e in ctl_map.items() if e.get("exchange") == "SZ"}
 
-    # 跳过生产库里已具备充足对照数据的日期（支持断点续跑）
+    # 按 (code, date) 精细校验缺失份额或缺失 NAV（绝不再用粗放 `<4` 跳过半残日期！）
     with prod_db.connect() as conn:
-        existing_cnt = dict(
-            conn.execute("SELECT trade_date, COUNT(*) FROM control_etf_daily GROUP BY trade_date").fetchall()
+        existing_pairs = {
+            (r[0], r[1]): (r[2], r[3])
+            for r in conn.execute(
+                "SELECT trade_date, code, total_shares, nav FROM control_etf_daily"
+            ).fetchall()
+        }
+        code_first_seen = dict(
+            conn.execute(
+                "SELECT code, MIN(trade_date) FROM control_etf_daily GROUP BY code"
+            ).fetchall()
         )
-    todo_dates = [d for d in trade_dates if existing_cnt.get(d, 0) < 4]
-    print(f"[Control Pool] Target dates: {len(trade_dates)}, todo: {len(todo_dates)} (SH={len(ctl_sh)}, SZ={len(ctl_sz)})")
+
+    expected_codes_all = set(ctl_map.keys())
+    todo_dates: list[str] = []
+    nav_missing_dates: list[str] = []
+    for d in trade_dates:
+        # 已上市对照标的（若库内尚未出现任何记录则保守视为待拉取）
+        exp_today = [
+            c for c in expected_codes_all
+            if (c not in code_first_seen) or (code_first_seen[c] <= d)
+        ]
+        missing_sh = any(
+            (d, c) not in existing_pairs or existing_pairs[(d, c)][0] is None or existing_pairs[(d, c)][0] <= 0
+            for c in exp_today
+        )
+        missing_nav = any(
+            (d, c) in existing_pairs and (existing_pairs[(d, c)][1] is None or existing_pairs[(d, c)][1] <= 0)
+            for c in exp_today
+        )
+        if missing_sh:
+            todo_dates.append(d)
+        elif missing_nav:
+            nav_missing_dates.append(d)
+    print(
+        f"[Control Pool] Target dates: {len(trade_dates)}, missing_shares_dates: {len(todo_dates)}, "
+        f"missing_nav_only_dates: {len(nav_missing_dates)} (SH={len(ctl_sh)}, SZ={len(ctl_sz)})"
+    )
 
     ctl_rows: list[dict[str, Any]] = []
-    if todo_dates:
-        # 1. SSE 并发拉取
-        def _one_sse(d: str) -> list[dict[str, Any]]:
-            try:
-                return fetch_sse_shares_for_date(d, ctl_sh)
-            except Exception:
-                return []
-
+    if todo_dates or nav_missing_dates:
+        # 1. SSE 并发拉取（仅对缺份额日拉取）
         sse_rows: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = {pool.submit(_one_sse, d): d for d in todo_dates}
-            done = 0
-            for fut in as_completed(futs):
-                done += 1
-                sse_rows.extend(fut.result())
-                if done % 150 == 0 or done == len(todo_dates):
-                    print(f"  SSE control shares: {done}/{len(todo_dates)} dates ({len(sse_rows)} rows)")
+        if todo_dates:
+            def _one_sse(d: str) -> list[dict[str, Any]]:
+                try:
+                    return fetch_sse_shares_for_date(d, ctl_sh)
+                except Exception:
+                    return []
 
-        # 2. SZSE 分段拉取（每段 60 天）
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = {pool.submit(_one_sse, d): d for d in todo_dates}
+                done = 0
+                for fut in as_completed(futs):
+                    done += 1
+                    sse_rows.extend(fut.result())
+                    if done % 150 == 0 or done == len(todo_dates):
+                        print(f"  SSE control shares: {done}/{len(todo_dates)} dates ({len(sse_rows)} rows)")
+
+        # 2. SZSE 分段拉取（每段 60 天，仅对缺份额日拉取）
         szse_rows: list[dict[str, Any]] = []
-        if ctl_sz:
+        if ctl_sz and todo_dates:
             chunk = 60
             for i in range(0, len(todo_dates), chunk):
                 sub = todo_dates[i: i + chunk]
@@ -120,9 +153,10 @@ def backfill_control_pool(
                     print(f"  SZSE chunk {sub[0]}~{sub[-1]} failed: {e}")
             print(f"  SZSE control shares: {len(szse_rows)} rows")
 
-        # 3. 补抓 17 只对照 ETF 的 pingzhongdata NAV（防拆合份失真）
-        print(f"  Fetching pingzhongdata NAV for {len(ctl_map)} control ETFs since {todo_dates[0]}...")
-        nav_rows = fetch_all_etf_nav(list(ctl_map.values()), start_date=todo_dates[0])
+        # 3. 补抓 17 只对照 ETF 的 pingzhongdata NAV（防拆合份失真，覆盖全部缺份额与缺 NAV 日）
+        earliest_need = min(todo_dates + nav_missing_dates)
+        print(f"  Fetching pingzhongdata NAV for {len(ctl_map)} control ETFs since {earliest_need}...")
+        nav_rows = fetch_all_etf_nav(list(ctl_map.values()), start_date=earliest_need)
         nav_map = {(r["code"], r["trade_date"]): r for r in nav_rows}
         print(f"  Got {len(nav_rows)} control NAV rows.")
 
@@ -148,6 +182,29 @@ def backfill_control_pool(
                     "share_source": r.get("share_source", ""),
                 }
             )
+
+        # 对仅缺 NAV 的既有行回补 NAV
+        for d in nav_missing_dates:
+            for c, c_info in ctl_map.items():
+                if (d, c) in existing_pairs and existing_pairs[(d, c)][0]:
+                    nr = nav_map.get((c, d))
+                    if nr and nr.get("nav"):
+                        ctl_rows.append(
+                            {
+                                "trade_date": d,
+                                "code": c,
+                                "name": c_info.get("name"),
+                                "exchange": c_info.get("exchange"),
+                                "group_id": c_info.get("group"),
+                                "exact_index": c_info.get("exact_index", ""),
+                                "total_shares": existing_pairs[(d, c)][0],
+                                "nav": nr.get("nav"),
+                                "acc_nav": nr.get("acc_nav"),
+                                "nav_pct_chg": nr.get("nav_pct_chg"),
+                                "fhsp": nr.get("fhsp", ""),
+                                "share_source": "",
+                            }
+                        )
 
         if ctl_rows:
             prod_db.upsert_control_etf_daily(ctl_rows)

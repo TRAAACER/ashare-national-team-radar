@@ -395,6 +395,8 @@ body {
 .verdict-pill.buy { background: var(--red-bg); color: var(--red); border-color: var(--red-border); }
 .verdict-pill.sell { background: var(--green-bg); color: var(--green); border-color: var(--green-border); }
 .verdict-pill.rotation { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+.verdict-pill.candidate { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
+.verdict-pill.conflict { background: #FFFBEB; color: #B45309; border: 1px dashed #F59E0B; }
 .verdict-pill.prelim { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
 .verdict-pill.quiet { background: var(--slate-bg); color: var(--text-secondary); border-color: var(--border); }
 
@@ -1388,6 +1390,8 @@ body {
 .evidence-pill.candidate { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
 .evidence-pill.aged { background: #FFFBEB; color: #B45309; border-color: #FDE68A; }
 .evidence-pill.conflict { background: #FEF2F2; color: #991B1B; border: 1px dashed #EF4444; }
+.evidence-pill.insufficient { background: #F8FAFC; color: #475569; border: 1px dashed #CBD5E1; }
+.evidence-pill.quiet { background: #F1F5F9; color: #64748B; border-color: #E2E8F0; }
 
 .direction-meta-strip {
   font-size: 12px;

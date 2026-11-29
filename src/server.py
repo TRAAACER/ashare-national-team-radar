@@ -95,7 +95,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.1.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.1.1")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -109,7 +109,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         st = sync_service.get_status()
         ai = get_autostart_info()
         st["app_id"] = "GJDJK"
-        st["engine_revision"] = "v4.1"
+        st["engine_revision"] = "v4.1.1"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -219,6 +219,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 "rotation_days": sum(
                     1 for x in sub if x.get("verdict_code") == "ROTATION" or bool((x.get("rotation_desc") or "").strip())
                 ),
+                "conflict_days": sum(1 for x in sub if x.get("verdict_code") in ("CONFLICT", "UNCERTAIN")),
+                "candidate_days": sum(1 for x in sub if x.get("verdict_code") == "ANOMALY_NEW_CHANNEL"),
             }
 
         etf_details = db.get_etf_daily_by_date(latest["trade_date"]) if latest else []
@@ -289,7 +291,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             "core_pool_count": core_pool_count,
             "out_of_pool_radar": {"trade_date": radar_date, "items": radar_items},
             "active_official_events": active_official_events,
-            "recent_announcements": db.get_announcements(limit=5),
+            "recent_announcements": db.get_announcements(limit=5, until_date=as_of_date),
             "sync_status": sync_service.get_status(),
         }
 
@@ -353,7 +355,9 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "数据核实状态",
                     "上证涨跌(%)",
                     "沪深300涨跌(%)",
-                    "定性结论",
+                    "最终方向定性",
+                    "证据等级",
+                    "原始账面口径",
                     "异常信号强度",
                     "全池净申赎(亿元)",
                     "疑似国家队估算中心(亿)",
@@ -366,6 +370,9 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 ]
             )
             for it in items:
+                it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+                ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
+                acc_v = it_meta.get("accounting_verdict") or it.get("verdict_code") or ""
                 writer.writerow(
                     [
                         it["trade_date"],
@@ -373,6 +380,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                         it.get("sh_index_pct", ""),
                         it.get("hs300_pct", ""),
                         _csv_safe_text(it.get("verdict_label", "")),
+                        _csv_safe_text(ev_lbl),
+                        _csv_safe_text(acc_v),
                         it.get("nt_confidence", ""),
                         it.get("total_net_flow_yi", ""),
                         it.get("nt_est_mid_yi", ""),
@@ -393,12 +402,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.1)",
+            "# A股国家队动向每日监控日志 (v4.1.1)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
         ]
         for it in items:
+            it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+            ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
+            ev_tag = f" ｜ **证据等级**：{ev_lbl}" if ev_lbl else ""
             nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
             nt_rng = (
                 f"{it['nt_est_mid_yi']:+.1f} 亿 [9情景 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}]"
@@ -407,7 +419,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
             hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
             lines.append(f"## {it['trade_date']} · {it.get('verdict_label', '')}（信号强度 {it.get('nt_confidence', 0):.0f}）")
-            lines.append(f"- **状态**：`{it['data_stage']}` ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
+            lines.append(f"- **状态**：`{it['data_stage']}`{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
             if it.get("rotation_desc"):
                 lines.append(f"- **调仓路径**：{it['rotation_desc']}")
             lines.append(f"- **自动摘要**：{it.get('auto_summary', '')}")
@@ -679,7 +691,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
         )
 
-        # 汇总最新同一季报期的总申赎与平均抵消率 K/C（来自 eastmoney_gmbd，避免跨季混加）
+        # 汇总最新同一季报期的总申赎、跨期抵消率 min(C,R)/max(C,R) 以及真实日频抵消率 K_c = C - Σmax(D_t, 0)
         gf_latest_period = max((g["report_date"] for g in gross_flows_latest.values()), default=None)
         gf_same_period = [
             g for g in gross_flows_latest.values() if gf_latest_period and g.get("report_date") == gf_latest_period
@@ -690,6 +702,45 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         gf_tot_k = round(min(gf_tot_buy, gf_tot_red), 1)
         gf_tot_c = round(max(gf_tot_buy, gf_tot_red), 1)
         gf_agg_kc = round(gf_tot_k / gf_tot_c, 4) if gf_tot_c > 0 else None
+
+        # 精确计算季内日频抵消率 K_c / C = (C - Σmax(D_t, 0)) / C（仅统计季内无折算且连续完备 ETF）
+        daily_offset_by_code: dict[str, tuple[float, float]] = {}
+        if gf_latest_period and len(gf_latest_period) == 10:
+            yr_s, mm_s = gf_latest_period[:4], gf_latest_period[5:7]
+            q_start_mm = {"03": "01", "06": "04", "09": "07", "12": "10"}.get(mm_s)
+            if q_start_mm:
+                q_start_d = f"{yr_s}-{q_start_mm}-01"
+                q_rows = db.get_all_etf_daily(start_date=q_start_d, end_date=gf_latest_period)
+                q_by_code: dict[str, list[dict[str, Any]]] = {}
+                for qr in q_rows:
+                    q_by_code.setdefault(qr["code"], []).append(qr)
+                for g in gf_same_period:
+                    c_code = g["code"]
+                    c_yi = float(g.get("period_creation_yi") or 0.0)
+                    c_rows = q_by_code.get(c_code) or []
+                    if c_yi <= 0 or len(c_rows) < 40:
+                        continue
+                    if any(r.get("flow_status") != "ok" or r.get("share_delta") is None for r in c_rows):
+                        continue
+                    sum_pos_d_yi = sum(max(0.0, float(r["share_delta"]) / 1e8) for r in c_rows)
+                    k_c_yi = max(0.0, min(c_yi, c_yi - sum_pos_d_yi))
+                    daily_offset_by_code[c_code] = (round(k_c_yi, 2), round(k_c_yi / c_yi, 4))
+
+        for item in dual_anchor_etfs:
+            do_val = daily_offset_by_code.get(item["code"])
+            item["daily_offset_k_yi"] = do_val[0] if do_val else None
+            item["daily_offset_kc"] = do_val[1] if do_val else None
+
+        if daily_offset_by_code:
+            tot_k_daily = sum(v[0] for v in daily_offset_by_code.values())
+            tot_c_daily = sum(
+                float(g.get("period_creation_yi") or 0.0)
+                for g in gf_same_period
+                if g["code"] in daily_offset_by_code
+            )
+            agg_daily_kc = round(tot_k_daily / tot_c_daily, 4) if tot_c_daily > 0 else None
+        else:
+            agg_daily_kc = None
 
         return {
             "latest_report_date": latest_rd,
@@ -718,6 +769,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 "total_redemption_yi": gf_tot_red,
                 "aggregate_offset_kc": gf_agg_kc,
                 "valid_kc_count": len(gf_vals),
+                "aggregate_daily_offset_kc": agg_daily_kc,
+                "daily_offset_valid_etfs": len(daily_offset_by_code),
             },
             "feeder_quarterly": feeder_quarterly,
             "weight_overrides": db.get_nt_weight_overrides(),

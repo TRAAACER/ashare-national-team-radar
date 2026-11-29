@@ -45,10 +45,11 @@ _STOCK_SCOPE_HINTS = (
 )
 _EXECUTED_HINTS = (
     "今日买入", "今日增持", "已于近日", "已再次增持", "再次增持", "已增持", "完成增持",
-    "出手增持", "扩大交易型开放式指数基金", "扩大ETF增持范围", "认购首发", "答记者问", "坚定增持",
+    "出手增持", "扩大交易型开放式指数基金", "扩大ETF增持范围", "认购首发", "坚定增持",
 )
 _PLAN_ONLY_HINTS = (
-    "拟增持", "拟使用", "计划增持", "增持计划", "拟通过", "拟以", "将择机", "意向",
+    "拟增持", "拟使用", "拟于", "计划增持", "增持计划", "拟通过", "拟以",
+    "将以", "将在未来", "将择机", "准备增持", "意向", "用于增持", "首批金额",
 )
 _NEGATION_HINTS = (
     "冒用", "严正声明", "不实", "辟谣", "谣言", "否定", "未增持", "无增持计划", "诈骗", "终止增持",
@@ -1024,8 +1025,8 @@ def fetch_etf_jjgg_metadata_one(
             }
         )
 
-    # 2. type=0 停牌/复牌/折算/合并公告（供 expected_codes 严格因果停牌豁免，分页覆盖至 min_halt_date）
-    halt_kws = ("停牌", "复牌", "恢复交易", "基金份额折算", "基金份额合并", "基金份额拆分", "暂停交易")
+    # 2. type=0 停牌/折算/合并公告（供 expected_codes 严格因果停牌豁免；剔除纯复牌/恢复交易结果公告与停牌股票估值调整）
+    halt_kws = ("停牌", "基金份额折算", "基金份额合并", "基金份额拆分", "暂停交易")
     hard_exclude_halt = (
         "估值调整",
         "调整估值",
@@ -1073,8 +1074,10 @@ def fetch_etf_jjgg_metadata_one(
                 continue
             if any(k in title for k in hard_exclude_halt):
                 continue
+            if any(rk in title for rk in ("复牌", "恢复交易", "合并结果")) and "停牌" not in title:
+                continue
             if any(k in title for k in soft_exclude_halt) and not any(
-                k in title for k in ("停牌", "复牌", "基金份额折算", "基金份额合并", "基金份额拆分")
+                k in title for k in ("停牌", "基金份额折算", "基金份额合并", "基金份额拆分")
             ):
                 continue
             ev_id = f"jjgg_halt:{code}:{art_id or pub_d}"
@@ -1162,9 +1165,14 @@ def load_policy_events_seed() -> list[dict[str, Any]]:
                     "event_category": str(ev.get("event_category") or parsed["event_category"]),
                     "source": str(ev.get("source") or "official_seed"),
                     "asset_scope": str(ev.get("asset_scope") or parsed["asset_scope"]),
+                    "market_scope": str(ev.get("market_scope") or ""),
                     "action": str(ev.get("action") or parsed["action"]),
                     "stage": str(ev.get("stage") or parsed["stage"]),
-                    "target_indices": list(ev.get("target_indices") or parsed["target_indices"]),
+                    "target_indices": (
+                        list(ev["target_indices"])
+                        if "target_indices" in ev and ev["target_indices"] is not None
+                        else parsed["target_indices"]
+                    ),
                     "is_executed_etf": bool(ev.get("is_executed_etf", parsed["is_executed_etf"])),
                     "url": str(ev.get("url") or ""),
                 }

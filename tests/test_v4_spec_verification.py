@@ -425,7 +425,7 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
 
     last_meta_s = str(prod_logs["meta_json"].iloc[-1] or "")
     is_v4_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.0"' in last_meta_s
-    is_v41_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.1"' in last_meta_s
+    is_v41_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.1' in last_meta_s
     is_modern_prod = is_v4_prod or is_v41_prod
 
     # 1. 原 v3.1.1 249 日 M0_v311 精确复现核验（生产库本身或备份库）

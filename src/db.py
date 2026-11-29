@@ -1127,9 +1127,11 @@ class Database:
             elif verdict_filter == "SELL":
                 where += " AND verdict_code IN ('STRONG_SELL', 'MODERATE_SELL', 'PRELIM_SELL')"
             elif verdict_filter == "ANOMALY":
-                where += " AND verdict_code != 'QUIET'"
+                where += " AND verdict_code NOT IN ('QUIET', 'ISOLATED_FLOW')"
             elif verdict_filter == "ROTATION":
                 where += " AND (verdict_code = 'ROTATION' OR TRIM(COALESCE(rotation_desc, '')) != '')"
+            elif verdict_filter == "CONFLICT":
+                where += " AND verdict_code IN ('CONFLICT', 'UNCERTAIN')"
             else:
                 where += " AND verdict_code = ?"
                 params.append(verdict_filter)
@@ -1293,33 +1295,69 @@ class Database:
                         }
                     )
                 else:
-                    conn.execute(
-                        """
-                        UPDATE announcements
-                        SET event_category = ?,
-                            source = COALESCE(NULLIF(?, ''), source),
-                            asset_scope = COALESCE(NULLIF(?, ''), asset_scope),
-                            action = COALESCE(NULLIF(?, ''), action),
-                            stage = COALESCE(NULLIF(?, ''), stage),
-                            target_indices_json = CASE
-                                WHEN ? != '[]' THEN ?
-                                ELSE target_indices_json
-                            END,
-                            is_executed_etf = ?
-                        WHERE ann_id = ?
-                        """,
-                        (
-                            cat,
-                            src,
-                            asset_scope,
-                            action,
-                            stage,
-                            target_indices_json,
-                            target_indices_json,
-                            is_exec_etf,
-                            item["ann_id"],
-                        ),
-                    )
+                    if src == "official_seed":
+                        # 静态权威种子纠偏必须同步更新 publish_date / title / url 与显式 target_indices_json（含 '[]'），同时保留 notified
+                        conn.execute(
+                            """
+                            UPDATE announcements
+                            SET publish_date = ?,
+                                title = ?,
+                                org_name = COALESCE(NULLIF(?, ''), org_name),
+                                matched_keyword = COALESCE(NULLIF(?, ''), matched_keyword),
+                                event_category = ?,
+                                source = ?,
+                                asset_scope = ?,
+                                action = ?,
+                                stage = ?,
+                                target_indices_json = ?,
+                                is_executed_etf = ?,
+                                url = COALESCE(NULLIF(?, ''), url)
+                            WHERE ann_id = ?
+                            """,
+                            (
+                                item["publish_date"],
+                                item["title"],
+                                item.get("org_name", ""),
+                                item.get("matched_keyword", ""),
+                                cat,
+                                src,
+                                asset_scope,
+                                action,
+                                stage,
+                                target_indices_json,
+                                is_exec_etf,
+                                item.get("url", ""),
+                                item["ann_id"],
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE announcements
+                            SET event_category = ?,
+                                source = COALESCE(NULLIF(?, ''), source),
+                                asset_scope = COALESCE(NULLIF(?, ''), asset_scope),
+                                action = COALESCE(NULLIF(?, ''), action),
+                                stage = COALESCE(NULLIF(?, ''), stage),
+                                target_indices_json = CASE
+                                    WHEN ? != '[]' THEN ?
+                                    ELSE target_indices_json
+                                END,
+                                is_executed_etf = ?
+                            WHERE ann_id = ?
+                            """,
+                            (
+                                cat,
+                                src,
+                                asset_scope,
+                                action,
+                                stage,
+                                target_indices_json,
+                                target_indices_json,
+                                is_exec_etf,
+                                item["ann_id"],
+                            ),
+                        )
         return newly_inserted
 
     def mark_announcements_notified(self, ann_ids: list[str]) -> None:
@@ -1331,12 +1369,18 @@ class Database:
                 [(aid,) for aid in ann_ids],
             )
 
-    def get_announcements(self, limit: int = 80) -> list[dict[str, Any]]:
+    def get_announcements(self, limit: int = 80, until_date: str | None = None) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM announcements ORDER BY publish_date DESC, created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if until_date:
+                rows = conn.execute(
+                    "SELECT * FROM announcements WHERE publish_date <= ? ORDER BY publish_date DESC, created_at DESC LIMIT ?",
+                    (until_date, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM announcements ORDER BY publish_date DESC, created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
                 d = dict(r)
@@ -1348,6 +1392,19 @@ class Database:
                 d["is_executed_etf"] = bool(d.get("is_executed_etf"))
                 out.append(d)
             return out
+
+    def get_control_pool_coverage_stats(self) -> dict[str, int]:
+        """返回精选对照池与季频总申赎的覆盖概况（供 v4.0->v4.1 升级自动迁移检测使用）."""
+        with self.connect() as conn:
+            c_row = conn.execute(
+                "SELECT COUNT(*) AS rows_cnt, COUNT(DISTINCT trade_date) AS days_cnt FROM control_etf_daily"
+            ).fetchone()
+            g_row = conn.execute("SELECT COUNT(*) AS cnt FROM etf_gross_flows").fetchone()
+            return {
+                "control_rows": int(c_row["rows_cnt"] or 0) if c_row else 0,
+                "control_days": int(c_row["days_cnt"] or 0) if c_row else 0,
+                "gross_flows_rows": int(g_row["cnt"] or 0) if g_row else 0,
+            }
 
     def get_all_announcements_chronological(self) -> list[dict[str, Any]]:
         with self.connect() as conn:

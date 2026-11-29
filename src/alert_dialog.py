@@ -87,7 +87,9 @@ def _theme_for_verdict(code: str) -> tuple[str, str, str]:
         return "#16A34A", "#F0FDF4", "#BBF7D0"
     if code in ("ROTATION", "ANNOUNCEMENT", "PRELIM_WATCH"):
         return "#2563EB", "#EFF6FF", "#BFDBFE"
-    if code in ("UNCERTAIN", "SHARES_PARTIAL"):
+    if code == "ANOMALY_NEW_CHANNEL":
+        return "#7C3AED", "#F5F3FF", "#DDD6FE"
+    if code in ("CONFLICT", "UNCERTAIN", "SHARES_PARTIAL"):
         return "#D97706", "#FFFBEB", "#FDE68A"
     return "#334155", "#F1F5F9", "#CBD5E1"
 

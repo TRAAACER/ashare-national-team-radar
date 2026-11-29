@@ -47,12 +47,12 @@ def build_fixture(src_path: Path = PROD_DB, dst_path: Path = FIXTURE_DB) -> int:
     src.row_factory = sqlite3.Row
 
     with dst_db.connect(immediate=True) as dst:
-        # 1. benchmark_daily（含 60 日预热窗覆盖，每窗前多取 25 条以保证因果 pos60 真实）
+        # 1. benchmark_daily（严格含 61 个交易日预热窗，保证每窗首日 60 日位置 pos60_prev 真实无截断）
         all_bm_dates = sorted({r[0] for r in src.execute("SELECT DISTINCT trade_date FROM benchmark_daily WHERE code='000300'")})
         win_indices = {i for i, d in enumerate(all_bm_dates) if _in_windows(d)}
         keep_bm_dates = set()
         for i in win_indices:
-            for j in range(max(0, i - 10), i + 1):
+            for j in range(max(0, i - 61), i + 1):
                 keep_bm_dates.add(all_bm_dates[j])
         keep_etf_dates = {d for d in all_bm_dates if _in_windows(d)}
 
@@ -101,7 +101,7 @@ def build_fixture(src_path: Path = PROD_DB, dst_path: Path = FIXTURE_DB) -> int:
         tbl_filters = {
             "etf_holdings_raw": "WHERE report_date >= '2023-06-30'",
             "etf_holder_structure": "WHERE report_date >= '2023-06-30'",
-            "etf_gross_flows": "WHERE report_date >= '2024-06-30'",
+            "etf_gross_flows": "WHERE report_date >= '2025-06-30'",
             "announcements": "",
             "etf_aux_events": "WHERE event_type = 'HALT_SPLIT' OR event_date >= '2024-06-30'",
         }

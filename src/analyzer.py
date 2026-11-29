@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import bisect
 import math
+import re
 from collections import defaultdict
 from datetime import datetime
 from statistics import median
@@ -23,6 +25,7 @@ from src.direction_engine import (
     compute_untruncated_control_residual,
     detect_new_channel_candidates,
     evaluate_direction_layer,
+    infer_event_market_scope,
     resolve_active_official_events,
 )
 from src.fetchers.holdings_ann import load_policy_events_seed
@@ -727,10 +730,14 @@ class NationalTeamAnalyzer:
         }
         self.latest_scale: dict[str, Any] = {}
 
-    def _load_control_pool_daily_q(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    def _load_control_pool_daily_q(
+        self, trading_calendar: list[str] | None = None
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
         """
-        读取精选对照池 control_etf_daily 并用官方 NAV 精确拆合份计算逐日同精确指数对照流率 q_j，
-        返回 {(trade_date, exact_index): [{code, q_j, aum_prev_yi, insurer_risk, style}, ...]}。
+        读取精选对照池 control_etf_daily 并用官方 NAV 精确拆合份计算逐日同精确指数对照流率 q_j：
+          - 严格校验相邻交易日连续性（prev_r['d'] == prev_td_map[d]），绝不在中间缺日时跨多日合并流率；
+          - 严格要求前日 p_nav > 0，绝不回退默认 p_nav=1.0 扭曲 1.5 亿规模门槛；
+          - 返回 {(trade_date, exact_index): [{code, q_j, q_j_unclamped, aum_prev_yi, insurer_risk, style}, ...]}。
         """
         raw = self.db.get_all_control_etf_daily()
         if not raw:
@@ -738,6 +745,11 @@ class NationalTeamAnalyzer:
         by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in raw:
             by_code[r["code"]].append(r)
+
+        cal_sorted = sorted(set(trading_calendar or []))
+        prev_td_map: dict[str, str] = {
+            cal_sorted[i]: cal_sorted[i - 1] for i in range(1, len(cal_sorted))
+        }
 
         out: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for code, series in by_code.items():
@@ -756,10 +768,15 @@ class NationalTeamAnalyzer:
                 nav_pct = float(row["nav_pct_chg"]) / 100.0 if _is_finite(row.get("nav_pct_chg")) else None
                 fhsp = str(row.get("fhsp") or "")
                 if sh is not None and prev_r is not None:
-                    gap = _days_between(prev_r["d"], d)
-                    if 0 < gap <= 12:
-                        p_sh = prev_r["sh"]
-                        p_nav = prev_r["nav"]
+                    if prev_td_map:
+                        expected_prev = prev_td_map.get(d)
+                        is_adjacent = expected_prev is not None and prev_r["d"] == expected_prev
+                    else:
+                        gap = _days_between(prev_r["d"], d)
+                        is_adjacent = 0 < gap <= 5
+                    p_sh = prev_r["sh"]
+                    p_nav = prev_r["nav"]
+                    if is_adjacent and p_nav is not None and p_nav > 0:
                         is_sp, a_t, sp_st = detect_split_factor(
                             p_nav=p_nav,
                             nav=nav,
@@ -773,7 +790,7 @@ class NationalTeamAnalyzer:
                         if sp_st in ("ok", "split_adjusted"):
                             sp_adj = (p_sh * a_t if is_sp else p_sh) / 1e8
                             d_yi = (sh - (p_sh * a_t if is_sp else p_sh)) / 1e8
-                            aum_prev = (p_sh / 1e8) * (p_nav if (p_nav and p_nav > 0) else 1.0)
+                            aum_prev = (p_sh / 1e8) * p_nav
                             if sp_adj > 0 and aum_prev >= 1.5:
                                 q_raw = d_yi / sp_adj
                                 q_j = _clamp(q_raw, -0.10, 0.10)
@@ -792,16 +809,38 @@ class NationalTeamAnalyzer:
                     prev_r = {"d": d, "sh": sh, "nav": nav}
         return out
 
-    def _load_pit_halt_split_map(self) -> dict[str, list[tuple[str, str]]]:
-        """加载 JJGG 官方停牌/复牌/折算公告，返回 code -> [(published_at, event_date), ...]（严格按 published_at <= d 因果豁免）."""
+    @staticmethod
+    def _extract_explicit_halt_date(title: str) -> str | None:
+        """从停牌公告标题解析显式停牌日期（如 '2023年7月18日停牌'），若无显式日期返回 None."""
+        m = re.search(r"(20\d{2})年(\d{1,2})月(\d{1,2})日[^，。；]{0,12}(?:停牌|折算|合并|分拆)", title)
+        if m:
+            try:
+                return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+            except Exception:
+                return None
+        return None
+
+    def _load_pit_halt_split_map(self) -> dict[str, list[tuple[str, str, str | None]]]:
+        """
+        加载 JJGG 官方本基金停牌/折算/合并公告，返回 code -> [(published_at, event_date, explicit_halt_date), ...]：
+          - 剔除纯复牌/恢复交易/合并结果公告（不含停牌字样）与历史遗留估值调整噪声；
+          - 严格按 published_at <= d 因果豁免。
+        """
         events = self.db.get_aux_events("HALT_SPLIT", limit=5000)
-        by_code: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        by_code: dict[str, list[tuple[str, str, str | None]]] = defaultdict(list)
+        _bad_val_kw = ("估值调整", "估值方法", "停牌证券", "停牌股票", "停牌个股", "调整估值")
         for ev in events:
             c = str(ev.get("code") or "")
+            title = str(ev.get("title") or "")
+            if any(bk in title for bk in _bad_val_kw):
+                continue
+            if any(rk in title for rk in ("复牌", "恢复交易", "合并结果")) and "停牌" not in title:
+                continue
             pub_d = str(ev.get("published_at") or ev.get("event_date") or "")[:10]
             eff_d = str(ev.get("event_date") or pub_d)[:10]
             if c and len(pub_d) == 10 and len(eff_d) == 10:
-                by_code[c].append((pub_d, eff_d))
+                exp_d = self._extract_explicit_halt_date(title)
+                by_code[c].append((pub_d, eff_d, exp_d))
         return by_code
 
     def _load_all_pit_announcements(self) -> list[dict[str, Any]]:
@@ -1139,11 +1178,14 @@ class NationalTeamAnalyzer:
 
         dates_sorted = sorted(enriched_by_date.keys())
         date_to_idx = {d: i for i, d in enumerate(dates_sorted)}
+        bm_cal_dates = [td for (bc, td) in bm_feat.keys() if bc == "000300"]
+        trading_calendar = sorted(set(dates_sorted) | set(bm_cal_dates))
+        cal_date_to_idx = {d: i for i, d in enumerate(trading_calendar)}
         global_first_date = dates_sorted[0] if dates_sorted else ""
         full_universe_mode = len(earliest_code_date) >= 15
 
-        # 加载精选对照池流率、JJGG 官方停复牌/折算公告、以及官方主体事件（严格 PIT 零前视）
-        control_pool_q = self._load_control_pool_daily_q()
+        # 加载精选对照池流率（严格相邻交易日）、JJGG 官方停牌/折算公告、以及官方主体事件（严格 PIT 零前视）
+        control_pool_q = self._load_control_pool_daily_q(trading_calendar=trading_calendar)
         halt_split_map = self._load_pit_halt_split_map()
         all_pit_announcements = self._load_all_pit_announcements()
 
@@ -1210,10 +1252,8 @@ class NationalTeamAnalyzer:
                     e_hi_today.add(code)
             day_hi_channel[d] = e_hi_today
 
-            # 预识别当日低锚多发行人突发异动标的（从对照池动态剔除，防新通道买盘污染对照）
+            # 整理当日主池同精确指数行（严格依 t-1 PIT 持仓与外生官方事件筛选对照，杜绝按当日正流入 D_t>0 剔除对照带来的单边选择偏差）
             by_idx: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            low_anchor_shock_issuers: dict[str, set[str]] = defaultdict(set)
-            low_anchor_shock_codes: dict[str, set[str]] = defaultdict(set)
             for r in day_rows:
                 if (
                     r["flow_status"] in ("ok", "split_adjusted")
@@ -1222,18 +1262,28 @@ class NationalTeamAnalyzer:
                     and _is_finite(r["_D_yi"])
                 ):
                     by_idx[r["_exact_index"]].append(r)
-                    pi = pit_info[r["code"]]
-                    if pi["w_prior"] < 0.05 and float(r["_D_yi"]) > 0:
-                        sp_a = float(r["_S_prev_yi"]) * float(r["_a_t"]) if r["_is_split"] else float(r["_S_prev_yi"])
-                        if sp_a > 0 and (float(r["_D_yi"]) / sp_a) >= 0.02 and (r.get("_F_yi") or 0.0) >= 2.0:
-                            iss = self.etf_map.get(r["code"], {}).get("issuer") or r["code"][:2]
-                            low_anchor_shock_issuers[r["_exact_index"]].add(iss)
-                            low_anchor_shock_codes[r["_exact_index"]].add(r["code"])
 
-            excluded_nc_controls: set[str] = set()
-            for ex_idx, iss_set in low_anchor_shock_issuers.items():
-                if len(iss_set) >= 2:
-                    excluded_nc_controls.update(low_anchor_shock_codes[ex_idx])
+            # 仅当短窗内存在外生已执行官方 ETF 事件明确覆盖某低锚指数（且属于 A 股宽基/央企，不含港股）时，排除该指数主池低锚标的防止新通道污染对照
+            pit_ev_today = resolve_active_official_events(
+                trade_date=d,
+                dates_sorted=dates_sorted,
+                date_to_idx=date_to_idx,
+                announcements=all_pit_announcements,
+                window_trading_days=5,
+            )
+            exog_nc_target_indices: set[str] = set()
+            for ev_p in pit_ev_today:
+                if ev_p.get("action", "增持") != "增持":
+                    continue
+                if infer_event_market_scope(ev_p) == "HK_THEME":
+                    continue
+                for tidx in (ev_p.get("target_indices") or []):
+                    exog_nc_target_indices.add(str(tidx))
+            excluded_nc_controls: set[str] = {
+                r["code"]
+                for r in day_rows
+                if r["_exact_index"] in exog_nc_target_indices and pit_info[r["code"]]["w_prior"] < 0.05
+            }
 
             # 整理当日精选对照池（区分纯净标的与商业险资大户污染标的）及宽基风格基线
             style_q_clean: dict[str, list[float]] = defaultdict(list)
@@ -1602,17 +1652,25 @@ class NationalTeamAnalyzer:
         hist_nt_ratios: list[float] = []
         rolling_F_slots: list[float | None] = []
         rolling_core_F_slots: list[float | None] = []
+        rolling_r_ff_slots: list[float | None] = []
         last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
         buy_streak = 0
         sell_streak = 0
         daily_logs_all: dict[str, dict[str, Any]] = {}
+
+        def _trading_day_gap(d1: str, d2: str) -> int:
+            if d1 in cal_date_to_idx and d2 in cal_date_to_idx:
+                return cal_date_to_idx[d2] - cal_date_to_idx[d1]
+            i1 = bisect.bisect_left(trading_calendar, d1)
+            i2 = bisect.bisect_left(trading_calendar, d2)
+            return i2 - i1
 
         for d in dates_sorted:
             day_rows = enriched_by_date[d]
             if len(day_rows) < 5:
                 continue
 
-            # 1. 严格逐代码完备性门控（零前视 PIT：仅依据 published_at <= d 的 JJGG 官方停牌/折算/合并公告豁免停牌，绝不窥视未来复牌日）
+            # 1. 严格逐代码完备性门控（零前视 PIT：优先精确停牌日期匹配，无显式日期时缩窄为 0~3 交易日且 <=7 自然日，绝不窥视未来复牌日）
             row_by_code = {r["code"]: r for r in day_rows}
             expected_codes: list[str] = []
             exempt_halt_codes: list[str] = []
@@ -1623,14 +1681,21 @@ class NationalTeamAnalyzer:
                         expected_codes.append(code)
                 elif first_d <= d:
                     if code not in row_by_code:
-                        has_jjgg_halt = any(
-                            pub_d <= d
-                            and (
-                                -2 <= _signed_days(eff_d, d) <= 10
-                                or 0 <= _signed_days(pub_d, d) <= 12
-                            )
-                            for pub_d, eff_d in halt_split_map.get(code, ())
-                        )
+                        has_jjgg_halt = False
+                        for pub_d, eff_d, exp_d in halt_split_map.get(code, ()):
+                            if pub_d > d:
+                                continue
+                            if exp_d is not None:
+                                if exp_d == d:
+                                    has_jjgg_halt = True
+                                    break
+                            else:
+                                if eff_d == d or (
+                                    0 <= _trading_day_gap(pub_d, d) <= 3
+                                    and 0 <= _signed_days(pub_d, d) <= 7
+                                ):
+                                    has_jjgg_halt = True
+                                    break
                         if has_jjgg_halt:
                             exempt_halt_codes.append(code)
                             continue
@@ -1840,6 +1905,11 @@ class NationalTeamAnalyzer:
                     "whole_index_surge": False,
                 }
             )
+            rolling_r_ff_slots.append(
+                float(r_ff_info["r_ff_yi"])
+                if data_stage == "VERIFIED" and r_ff_info.get("available") and r_ff_info.get("r_ff_yi") is not None
+                else None
+            )
             hs300_pos60_d = round(bm_feat.get(("000300", d), {"pos_prev": 0.5})["pos_prev"] * 100.0, 1)
             clean_q_map_d = {k: v[0] for k, v in day_q_by_idx.get(d, {}).items()}
             new_channel_candidates = (
@@ -1891,6 +1961,7 @@ class NationalTeamAnalyzer:
                 struct_anchor_ages_used=struct_anchor_ages_used,
                 streak_info=streak_info,
                 rolling_F_slots=list(rolling_F_slots),
+                rolling_r_ff_slots=list(rolling_r_ff_slots),
                 active_official_events=active_official_events,
                 r_ff_info=r_ff_info,
                 new_channel_candidates=new_channel_candidates,
@@ -1950,6 +2021,7 @@ class NationalTeamAnalyzer:
         struct_anchor_ages_used: list[int],
         streak_info: dict[str, Any],
         rolling_F_slots: list[float | None],
+        rolling_r_ff_slots: list[float | None],
         active_official_events: list[dict[str, Any]],
         r_ff_info: dict[str, Any],
         new_channel_candidates: list[dict[str, Any]],
@@ -2495,11 +2567,26 @@ class NationalTeamAnalyzer:
             else None
         )
 
-        # === Layer 2 独立方向引擎（不修改 Layer 1 保守估算金额）===
+        # 汇总各精确指数净申赎与国家队估算中值（供官方事件范围匹配）
+        index_flows: dict[str, dict[str, float]] = {}
+        for r in rows:
+            ex_idx = str(r.get("_exact_index") or "")
+            if not ex_idx or r.get("_F_yi") is None:
+                continue
+            slot = index_flows.setdefault(ex_idx, {"net_flow_yi": 0.0, "nt_mid_yi": 0.0})
+            slot["net_flow_yi"] += float(r["_F_yi"])
+            iv_r = inv_map.get(r["code"])
+            if iv_r and iv_r.get("_center_dF_raw") is not None:
+                slot["nt_mid_yi"] += float(iv_r["_center_dF_raw"])
+
+        # === Layer 2 独立方向引擎与统一终判（不修改 Layer 1 保守估算金额，终判统一写回 verdict_code/verdict_label）===
+        accounting_verdict_code = verdict_code
+        accounting_verdict_label = verdict_label
         direction_layer = evaluate_direction_layer(
             trade_date=trade_date,
             data_stage=data_stage,
-            verdict_code=verdict_code,
+            verdict_code=accounting_verdict_code,
+            accounting_verdict_label=accounting_verdict_label,
             F_center_raw=F_center_raw,
             F_min_raw=F_min_raw,
             F_max_raw=F_max_raw,
@@ -2512,14 +2599,24 @@ class NationalTeamAnalyzer:
             active_official_events=active_official_events,
             new_channel_candidates=new_channel_candidates,
             rolling_history=rolling_F_slots,
+            rolling_r_ff_history=rolling_r_ff_slots,
             direct_cap_active=direct_cap_active,
             named_anchor_age_days=named_anchor_age,
             hs300_pos60_prev=hs300_pos60_prev,
             hs300_pct=market_pct,
+            index_flows=index_flows,
         )
+        decision = direction_layer["decision"]
+        final_verdict_code = decision["final_direction"]
+        final_verdict_label = decision["final_direction_label"]
+
+        # 当 Layer 2 终判为冲突降级时，限制展示信心分上界 <= 49，与 UNCERTAIN 保持一致语义
+        if final_verdict_code == "CONFLICT" and nt_confidence > 49.0:
+            nt_confidence = 49.0
 
         auto_summary = self._build_concise_summary(
-            verdict_code=verdict_code,
+            verdict_code=final_verdict_code,
+            accounting_verdict=accounting_verdict_code,
             data_stage=data_stage,
             nt_mid=nt_mid,
             nt_low=nt_low,
@@ -2536,8 +2633,8 @@ class NationalTeamAnalyzer:
         )
 
         meta = {
-            "estimator_version": "v4.1",
-            "engine_revision": "v4.1",
+            "estimator_version": "v4.1.1",
+            "engine_revision": "v4.1.1",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2559,6 +2656,13 @@ class NationalTeamAnalyzer:
             "direct_inst_cap_active": direct_cap_active,
             "cold_start_broken_anchor": cold_start_broken_anchor,
             "aum_prev_yi": day_scale.get("aum_prev_yi"),
+            "accounting_verdict": accounting_verdict_code,
+            "accounting_verdict_label": accounting_verdict_label,
+            "final_direction": final_verdict_code,
+            "final_direction_label": final_verdict_label,
+            "alert_kind": decision["alert_kind"],
+            "official_scope_status": decision["official_scope_status"],
+            "decision": decision,
             "evidence_tier": direction_layer["evidence_tier"],
             "evidence_badge": direction_layer["evidence_badge"],
             "direction_layer": direction_layer,
@@ -2587,8 +2691,8 @@ class NationalTeamAnalyzer:
             "nt_est_mid_yi": nt_mid,
             "nt_est_high_yi": nt_high,
             "nt_confidence": nt_confidence,
-            "verdict_code": verdict_code,
-            "verdict_label": verdict_label,
+            "verdict_code": final_verdict_code,
+            "verdict_label": final_verdict_label,
             "rotation_desc": rotation_desc,
             "lamps": lamps,
             "group_flows": group_flows,
@@ -2660,6 +2764,7 @@ class NationalTeamAnalyzer:
     def _build_concise_summary(
         *,
         verdict_code: str,
+        accounting_verdict: str = "",
         data_stage: str,
         nt_mid: float | None,
         nt_low: float | None,
@@ -2686,9 +2791,13 @@ class NationalTeamAnalyzer:
         rev_txt = f"（当日含定期报告底牌库存校准修订 {rev_total_yi:+.1f}亿份，不计入当日交易）" if abs(rev_total_yi) >= 0.5 else ""
         dl = direction_layer or {}
         l2_notes: list[str] = []
-        if dl.get("official_events_active"):
+        off_status = dl.get("official_scope_status") or "none"
+        if dl.get("official_events_matched"):
+            ents = "、".join(sorted({str(e.get("entity") or "官方") for e in dl["official_events_matched"]}))
+            l2_notes.append(f"近5日存在匹配已执行官方ETF事件({ents})")
+        elif dl.get("official_events_active") and off_status in ("background", "unrelated"):
             ents = "、".join(sorted({str(e.get("entity") or "官方") for e in dl["official_events_active"]}))
-            l2_notes.append(f"近5日存在已执行官方ETF事件({ents})")
+            l2_notes.append(f"近5日官方背景事件({ents}，与当日宽基方向/范围未完全匹配)")
         if dl.get("has_new_channel_anomaly"):
             nc_est = dl.get("new_channel_est_yi", 0.0)
             l2_notes.append(f"低基数新通道异动候选(并列估算 +{nc_est:.1f}亿)")
@@ -2696,6 +2805,30 @@ class NationalTeamAnalyzer:
             l2_notes.append("证据冲突：" + "；".join(dl["conflict_reasons"]))
         l2_txt = f"；{'；'.join(l2_notes)}" if l2_notes else ""
 
+        if verdict_code == "CONFLICT":
+            return (
+                f"【证据冲突降级】账面模型估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池净申赎 {total_net:+.1f}亿，"
+                f"但触发方向证据冲突，暂不采信单边方向（原账面口径 {accounting_verdict or '--'}）{l2_txt}{tail_txt}。{rev_txt}"
+            )
+        if verdict_code == "ANOMALY_NEW_CHANNEL":
+            nc_est = dl.get("new_channel_est_yi", 0.0)
+            return (
+                f"【低基数新通道候选】保守旧锚估算 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
+                f"但低实名锚精确指数出现多发行人同步放量（候选并列估算 +{nc_est:.1f}亿，主体待季/半年报核实）{l2_txt}{tail_txt}。{rev_txt}"
+            )
+        if verdict_code == "ISOLATED_FLOW":
+            return (
+                f"【局部标的申赎】账面估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池 {total_net:+.1f}亿，"
+                f"但 12 核同步脉冲不足，暂按局部/套利申赎观察处理{l2_txt}{tail_txt}。{rev_txt}"
+            )
+        if verdict_code in ("STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE"):
+            r_ff_d = dl.get("r_ff") or {}
+            dir_w = "偏买" if verdict_code == "STEALTH_BUY_CLUE" else "偏卖"
+            return (
+                f"【对照超额{dir_w}线索】账面静默 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
+                f"但跨指数自由流通对照残差 R_ff={r_ff_d.get('r_ff_pct', 0):+.2f}% ({r_ff_d.get('r_ff_yi', 0):+.1f}亿)，"
+                f"仅作温和观察线索（不构成确认买卖）{tail_txt}。{rev_txt}"
+            )
         if verdict_code == "ROTATION":
             return f"宽基间显著分化/疑似调仓（{rotation_desc}），净估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}]，全宽基池 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
         if verdict_code == "UNCERTAIN":

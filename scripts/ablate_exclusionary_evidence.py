@@ -328,9 +328,18 @@ def run_ablation(db_path: Path, mode: str = "focused", max_workers: int = 8) -> 
     frenzy_eval = _eval_rule(frenzy_sub)
     h22_eval = _eval_rule(h2_2022_big_inflow)
 
-    # 严格决策标准：仅当某条排除规则在反例上显著命中且在真护盘日 0 误杀时才建议接入生产！
-    margin_clean = frenzy_eval["rule_margin_hits"] >= 1 and rescue_eval["rule_margin_hits"] == 0
-    basis_clean = h22_eval["rule_basis_hits"] >= max(1, int(0.5 * max(1, h22_eval["n"]))) and rescue_eval["rule_basis_hits"] == 0
+    # 严格决策标准：必须首先具备完整护盘正样本覆盖（n >= len(rescue_dates)），且反例显著命中同时真护盘日 0 误杀时才建议接入生产！
+    rescue_full_coverage = rescue_eval["n"] >= len(rescue_dates) and len(rescue_dates) > 0
+    margin_clean = (
+        rescue_full_coverage
+        and frenzy_eval["rule_margin_hits"] >= 1
+        and rescue_eval["rule_margin_hits"] == 0
+    )
+    basis_clean = (
+        rescue_full_coverage
+        and h22_eval["rule_basis_hits"] >= max(1, int(0.5 * max(1, h22_eval["n"])))
+        and rescue_eval["rule_basis_hits"] == 0
+    )
 
     key_rows = merged[merged["trade_date"].isin(sorted(rescue_dates | fp_frenzy_dates | {"2024-09-24", "2025-11-28", "2026-11-27"}))][
         ["trade_date", "pool_F_yi", "if_basis_pct", "ic_basis_pct", "sse_rzmre_yi", "sse_rz_net_yi", "szse_rzmre_yi", "rz_surge_ratio"]

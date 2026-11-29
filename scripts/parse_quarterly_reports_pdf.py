@@ -988,9 +988,27 @@ def fetch_and_parse_quarterly_for_code(
                 time.sleep(0.5 * (attempt + 1))
             if not pdf_bytes:
                 continue
-            covered_rds.add(rd)
             tbs = _extract_pdf_tables_from_bytes(pdf_bytes)
             parsed = _parse_rows_from_pdf_tables(tbs) if tbs else []
+            has_ok = any(row.get("parse_status") == "OK" for row in parsed)
+            explicit_no_disclosure = False
+            if not has_ok and not parsed:
+                # 仅当 PDF 正文明确声明“无单一投资者达到或超过20%/不适用”时才视为已覆盖，否则允许回落通道 2 东财补齐！
+                try:
+                    import pdfplumber as _pdfp
+                    with _pdfp.open(io.BytesIO(pdf_bytes)) as _pdf:
+                        tail_pdf_txt = "\n".join((p.extract_text() or "") for p in _pdf.pages[-4:])
+                    if "单一投资者" in tail_pdf_txt and any(
+                        kw in tail_pdf_txt for kw in ("无需要披露", "不存在单一投资者", "无。", "不适用", "本基金本报告期内无")
+                    ):
+                        explicit_no_disclosure = True
+                except Exception:
+                    pass
+            if has_ok or explicit_no_disclosure:
+                covered_rds.add(rd)
+            if not has_ok:
+                # 通道 1 未解析出任何 OK 行时，不写入残缺失败行以等待通道 2 东财回退尝试
+                continue
             for row in parsed:
                 is_fdr = int(row.get("is_feeder") or 0)
                 is_inst = str(row.get("investor_type") or "").strip() == "机构"
@@ -1233,34 +1251,61 @@ def save_rows_to_db(
     min_year: int,
     max_year: int,
 ) -> None:
+    """
+    按 (code, report_date) 原子增量替换：
+      - 仅清理本次实际获取到有效解析结果（至少含 1 条 OK 行，或目标季全为新结果）的 (code, report_date) 分片，
+      - 严禁在拉取部分失败或返回空列表时整段 DELETE 清空历史有效季报数据！
+    """
+    if not all_rows:
+        return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    by_period: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in all_rows:
+        c = str(r.get("code") or "")
+        rd = str(r.get("report_date") or "")
+        if not c or len(rd) < 4:
+            continue
+        if target_codes and c not in target_codes:
+            continue
+        if not (str(min_year) <= rd[:4] <= str(max_year)):
+            continue
+        by_period.setdefault((c, rd), []).append(r)
+
     conn = sqlite3.connect(str(db_path))
     init_aux_table(conn)
     with conn:
-        for code in target_codes:
+        for (c, rd), p_rows in by_period.items():
+            has_ok = any(x.get("parse_status") == "OK" for x in p_rows)
+            existing_ok = conn.execute(
+                "SELECT COUNT(*) FROM etf_quarterly_large_holders WHERE code = ? AND report_date = ? AND parse_status = 'OK'",
+                (c, rd),
+            ).fetchone()[0]
+            # 保护既有 OK 历史：本次若未产 OK 行且库内已有 OK 行，绝不覆盖清空！
+            if not has_ok and existing_ok > 0:
+                continue
             conn.execute(
-                "DELETE FROM etf_quarterly_large_holders WHERE code = ? AND substr(report_date,1,4) BETWEEN ? AND ?",
-                (code, str(min_year), str(max_year)),
+                "DELETE FROM etf_quarterly_large_holders WHERE code = ? AND report_date = ?",
+                (c, rd),
             )
-        for r in all_rows:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO etf_quarterly_large_holders
-                (code, report_date, seq, investor_type, published_at, art_code, title, attach_url,
-                 period_span, opening_shares, purchase_shares, redemption_shares, closing_shares,
-                 closing_ratio_pct, is_feeder, parse_status, conservation_diff, parse_method,
-                 validation_eligible, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    r["code"], r["report_date"], r["seq"], r["investor_type"], r["published_at"],
-                    r["art_code"], r["title"], r["attach_url"], r["period_span"],
-                    r["opening_shares"], r["purchase_shares"], r["redemption_shares"],
-                    r["closing_shares"], r["closing_ratio_pct"], r["is_feeder"],
-                    r["parse_status"], r["conservation_diff"], r["parse_method"],
-                    r["validation_eligible"], now_str,
-                ),
-            )
+            for r in p_rows:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO etf_quarterly_large_holders
+                    (code, report_date, seq, investor_type, published_at, art_code, title, attach_url,
+                     period_span, opening_shares, purchase_shares, redemption_shares, closing_shares,
+                     closing_ratio_pct, is_feeder, parse_status, conservation_diff, parse_method,
+                     validation_eligible, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["code"], r["report_date"], r["seq"], r["investor_type"], r["published_at"],
+                        r["art_code"], r["title"], r["attach_url"], r["period_span"],
+                        r["opening_shares"], r["purchase_shares"], r["redemption_shares"],
+                        r["closing_shares"], r["closing_ratio_pct"], r["is_feeder"],
+                        r["parse_status"], r["conservation_diff"], r["parse_method"],
+                        r["validation_eligible"], now_str,
+                    ),
+                )
     conn.close()
 
 

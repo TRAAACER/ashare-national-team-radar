@@ -629,7 +629,20 @@ class SyncService:
                         today_needed = today_stage != "VERIFIED"
                     elif now.hour > 15 or (now.hour == 15 and now.minute >= 15):
                         today_needed = today_stage is None
-                if not past_incomplete and not today_needed:
+
+                # v4.0 -> v4.1.1 升级自动迁移检测：即使主池日志已 VERIFIED，若精选对照池未回填或日志引擎版本过旧，禁止静默跳过！
+                ctl_stats = self.db.get_control_pool_coverage_stats()
+                ctl_map_cfg = get_control_etf_map(self.cfg)
+                needs_ctl_upgrade_backfill = (
+                    bool(ctl_map_cfg)
+                    and len(check_dates) >= 10
+                    and ctl_stats["control_days"] < min(20, max(5, len(check_dates) // 2))
+                )
+                latest_persisted = self.db.get_latest_daily_log()
+                latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.1.1"
+
+                if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
                     retried_anns = self._retry_failed_announcement_outbox(settings, now)
                     # 即使日线份额已是最新，也自动检查 4月初年报 / 9月初半年报 底牌是否该更新
@@ -641,7 +654,7 @@ class SyncService:
                         settings=settings,
                         force=False,
                     )
-                    if new_rd_landed or any(a.get("is_executed_etf") for a in new_anns_skip):
+                    if new_rd_landed or needs_engine_recompute or any(a.get("is_executed_etf") for a in new_anns_skip):
                         existing_dates = sorted(existing_stages.keys())
                         self.analyzer.recompute_all(
                             min_log_date=existing_dates[0] if existing_dates else None,
@@ -654,7 +667,11 @@ class SyncService:
                     )
                     health_alerted = self._dispatch_health_alert(settings, now)
                     msg = f"数据已是最新（核实至 {latest_market_date}），跳过重复抓取" + (
-                        f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else ("（已例行检查底牌）" if did_h else "")
+                        f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else (
+                            "（已自动升级至 v4.1.1 终判引擎重算）" if needs_engine_recompute else (
+                                "（已例行检查底牌）" if did_h else ""
+                            )
+                        )
                     ) + (
                         f"（重试补发 {len(retried)} 日提醒）" if retried else ""
                     ) + (
@@ -671,6 +688,12 @@ class SyncService:
                         "retried_announcements": retried_anns,
                         "health_alerted": health_alerted,
                     }
+                if needs_ctl_upgrade_backfill and not missing_or_incomplete:
+                    logger.info(
+                        "Detected v4.1 upgrade migration need (control_days=%d < expected); triggering control pool backfill.",
+                        ctl_stats["control_days"],
+                    )
+                    missing_or_incomplete = list(check_dates)
 
             # Step 2: 依据最早缺失交易日自动确定 ETF 日线回补跨度（彻底修复长期离线漏抓中段行情）
             if is_initial_backfill or force:
@@ -1102,7 +1125,7 @@ class SyncService:
         daily_summary_on = bool(settings.get("notify_daily_summary", False))
         port = int(settings.get("server_port", 18688))
 
-        alerts_to_send: list[tuple[str, dict[str, Any]]] = []
+        alerts_to_send: list[tuple[str, dict[str, Any], str, str, str]] = []
         for d in candidate_dates:
             log = self.db.get_daily_log(d)
             if not log:
@@ -1110,10 +1133,6 @@ class SyncService:
             stage = log["data_stage"]
             # 只对交易所官方份额已核实（VERIFIED）的最终结论发弹窗，绝不用盘面未核实猜想打扰用户
             if stage != "VERIFIED":
-                continue
-            dedup_key = f"{d}:{stage}"
-            # 只要任一已开启通道尚未成功送达，就保留在候选列表以支持失败重试
-            if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                 continue
 
             # 优先使用事件当日持久化标尺的 alert_flow_yi
@@ -1128,30 +1147,92 @@ class SyncService:
             nt_mid = log.get("nt_est_mid_yi")
             nt_low = log.get("nt_est_low_yi")
             nt_high = log.get("nt_est_high_yi")
-            verdict = log.get("verdict_code") or "QUIET"
+            meta = log.get("meta") if isinstance(log.get("meta"), dict) else {}
+            dl = meta.get("direction_layer") if isinstance(meta.get("direction_layer"), dict) else {}
+            decision = (
+                meta.get("decision")
+                if isinstance(meta.get("decision"), dict)
+                else (dl.get("decision") if isinstance(dl.get("decision"), dict) else {})
+            )
 
-            # v4.0 §3.4 统一告警门控：仅 VERIFIED 日且（STRONG_BUY/STRONG_SELL/ROTATION 或 |F_hat| >= alert_flow_yi 且不跨零）
-            # 绝不允许量能热度投票覆盖估算金额方向！
+            final_dir = str(
+                decision.get("final_direction")
+                or dl.get("direction_code")
+                or log.get("verdict_code")
+                or "QUIET"
+            )
+            final_label = str(
+                decision.get("final_direction_label")
+                or dl.get("direction_label")
+                or log.get("verdict_label")
+                or "未见显著可识别信号"
+            )
+            ev_tier = str(
+                decision.get("evidence_tier")
+                or meta.get("evidence_tier")
+                or dl.get("evidence_tier")
+                or ""
+            )
+            ev_badge_lbl = str((decision.get("evidence_badge") or meta.get("evidence_badge") or {}).get("label") or "")
+            alert_kind = str(decision.get("alert_kind") or dl.get("alert_kind") or "")
+
             not_cross_zero = (
                 nt_low is not None
                 and nt_high is not None
                 and not (float(nt_low) < 0.0 < float(nt_high))
             )
+
+            # 统一终判告警路由（严格服从 Layer 2 终判契约：CONFLICT 绝不发单边买卖标题；新通道候选发独立候选提醒）
+            if final_dir in ("CONFLICT", "UNCERTAIN") or ev_tier == "CONFLICT":
+                dedup_key = f"{d}:CONFLICT"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                is_major_conflict = (
+                    alert_kind == "conflict"
+                    or (nt_mid is not None and abs(float(nt_mid)) >= alert_flow_yi)
+                )
+                if is_major_conflict or daily_summary_on:
+                    alert_verdict = "UNCERTAIN" if final_dir == "UNCERTAIN" else "CONFLICT"
+                    alert_title = f"【证据冲突 · 谨慎采信】{d} (份额已核实)"
+                    alerts_to_send.append((dedup_key, log, alert_verdict, final_label, alert_title))
+                continue
+
+            if final_dir == "ANOMALY_NEW_CHANNEL" or alert_kind == "candidate":
+                dedup_key = f"{d}:NEW_CHANNEL"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                alert_title = f"【低基数新通道异动候选】{d} (主体待季/半年报核实)"
+                alerts_to_send.append((dedup_key, log, "ANOMALY_NEW_CHANNEL", final_label, alert_title))
+                continue
+
+            if final_dir in ("ISOLATED_FLOW", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE", "QUIET"):
+                dedup_key = f"{d}:{stage}"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                if daily_summary_on:
+                    alert_title = f"【{final_label}】{d} (份额已核实)"
+                    alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
+                continue
+
+            # 有效单边方向 / 调仓信号
+            dedup_key = f"{d}:{stage}"
+            if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                continue
             is_anomaly = (
-                verdict in ("STRONG_BUY", "STRONG_SELL", "ROTATION")
+                alert_kind == "directional"
+                or final_dir in ("STRONG_BUY", "STRONG_SELL", "ROTATION")
                 or (nt_mid is not None and abs(float(nt_mid)) >= alert_flow_yi and not_cross_zero)
             )
-            should_notify = is_anomaly or daily_summary_on
-            if should_notify:
-                alerts_to_send.append((dedup_key, log))
+            if is_anomaly or daily_summary_on:
+                ev_suffix = f" · {ev_badge_lbl}" if ev_badge_lbl else ""
+                alert_title = f"【{final_label}】{d} (份额已核实{ev_suffix})"
+                alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
 
         if not alerts_to_send:
             return []
 
         if len(alerts_to_send) == 1:
-            dedup_key, log = alerts_to_send[0]
-            stage_cn = "份额已核实" if log["data_stage"] == "VERIFIED" else "收盘盘面初判"
-            title = f"【{log['verdict_label']}】{log['trade_date']} ({stage_cn})"
+            dedup_key, log, alert_verdict, alert_label, title = alerts_to_send[0]
             body = log.get("auto_summary") or ""
             ok_ch = self._deliver_via_outbox(
                 dedup_keys=[(dedup_key, log["trade_date"], log["data_stage"])],
@@ -1161,9 +1242,10 @@ class SyncService:
                 launch_url=f"http://127.0.0.1:{port}",
                 extra={
                     "trade_date": log["trade_date"],
-                    "verdict_code": log["verdict_code"],
-                    "verdict_label": log["verdict_label"],
-                    "verdict": log["verdict_label"],
+                    "verdict_code": alert_verdict,
+                    "verdict_label": alert_label,
+                    "verdict": alert_label,
+                    "evidence_tier": (log.get("meta") or {}).get("evidence_tier", ""),
                     "total_net_flow_yi": log["total_net_flow_yi"],
                     "nt_est_low_yi": log["nt_est_low_yi"],
                     "nt_est_mid_yi": log["nt_est_mid_yi"],
@@ -1175,23 +1257,23 @@ class SyncService:
             return [log["trade_date"]] if ok_ch else []
 
         # 多日补录命中多条异动 -> 合并成 1 条精炼摘要推送，不连环弹窗轰炸
-        latest_log = alerts_to_send[-1][1]
+        _, latest_log, latest_verdict, _, _ = alerts_to_send[-1]
         title = f"【开机补录异动汇总】近 {len(alerts_to_send)} 个交易日监测到国家队信号"
         lines = []
-        for _, log in alerts_to_send:
+        for _, log, _, a_lbl, _ in alerts_to_send:
             nt_m = log.get("nt_est_mid_yi")
             nt_txt = f"{nt_m:+.1f}亿" if nt_m is not None else "待核实"
-            lines.append(f"- {log['trade_date']} {log['verdict_label']}（国家队估算 {nt_txt}，信号强度 {log.get('nt_confidence', 0):.0f}）")
+            lines.append(f"- {log['trade_date']} {a_lbl}（国家队估算 {nt_txt}，信号强度 {log.get('nt_confidence', 0):.0f}）")
         body = "\n".join(lines)
         ok_ch = self._deliver_via_outbox(
-            dedup_keys=[(dk, lg["trade_date"], lg["data_stage"]) for dk, lg in alerts_to_send],
+            dedup_keys=[(dk, lg["trade_date"], lg["data_stage"]) for dk, lg, _, _, _ in alerts_to_send],
             title=title,
             body=body,
             settings=settings,
             launch_url=f"http://127.0.0.1:{port}",
             extra={
                 "trade_date": f"{alerts_to_send[0][1]['trade_date']} ~ {latest_log['trade_date']}",
-                "verdict_code": latest_log["verdict_code"],
+                "verdict_code": latest_verdict,
                 "verdict_label": f"近 {len(alerts_to_send)} 日异动汇总",
                 "total_net_flow_yi": latest_log.get("total_net_flow_yi"),
                 "nt_est_low_yi": latest_log.get("nt_est_low_yi"),
@@ -1201,4 +1283,4 @@ class SyncService:
                 "group_blocks": latest_log.get("group_flows") or [],
             },
         )
-        return [log["trade_date"] for _, log in alerts_to_send] if ok_ch else []
+        return [log["trade_date"] for _, log, _, _, _ in alerts_to_send] if ok_ch else []

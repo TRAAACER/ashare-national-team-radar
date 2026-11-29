@@ -1,8 +1,8 @@
 # 国家队官方主体历史事件静态可审计种子库（严格 PIT，按实际公开披露日生效）
 # 用途：
 #   1. 补充巨潮上市公司公告检索无法覆盖的官网直发公告（汇金官网受 WAF 限制，严禁直爬，以公开权威媒体/官网归档记录作可审计静态种子）；
-#   2. 仅 is_executed_etf: true（已执行的 ETF 事件）允许在严格 PIT 1~5 个交易日短窗内激活市场级活跃态或目标指数新通道候选，绝不永久固化；
-#   3. 股票类/计划类/表态类事件明确标注 asset_scope 与 stage，严禁误判为已执行 ETF 增持。
+#   2. 仅 is_executed_etf: true（已执行的 ETF 事件）允许在严格 PIT 1~5 个交易日短窗内激活，且必须通过方向一致性与 market_scope 范围匹配，绝不盖过 CONFLICT；
+#   3. 股票类/计划类/表态类/港股主题事件明确标注 asset_scope、stage 与 market_scope，严禁误判为已执行 A 股宽基 ETF 增持。
 
 events:
   - ann_id: "seed:2023-10-23:huijin_etf"
@@ -13,6 +13,7 @@ events:
     source: "official_seed"
     entity: "中央汇金"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -29,6 +30,7 @@ events:
     source: "official_seed"
     entity: "国新投资"
     asset_scope: "ETF"
+    market_scope: "SOE_THEME"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -45,6 +47,7 @@ events:
     source: "official_seed"
     entity: "中央汇金"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -61,13 +64,14 @@ events:
     source: "official_seed"
     entity: "国新投资"
     asset_scope: "ETF"
+    market_scope: "HK_THEME"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
     target_indices: ["932039"]
     event_category: "ETF/基金增持"
     url: "https://www.crhc.cn/"
-    note: "2024年6月19日国新投资公告认购港股通央企红利ETF（属特定主题ETF，不直接触发宽基新通道）"
+    note: "2024年6月19日国新投资公告认购港股通央企红利ETF（属港股主题，绝不背书A股宽基主池）"
 
   - ann_id: "seed:2024-09-13:crhc_soe_tech_etf"
     publish_date: "2024-09-13"
@@ -77,13 +81,14 @@ events:
     source: "official_seed"
     entity: "国新投资"
     asset_scope: "ETF"
+    market_scope: "SOE_THEME"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
     target_indices: ["932038"]
     event_category: "ETF/基金增持"
     url: "https://www.crhc.cn/"
-    note: "2024年9月13日国新投资再次公告增持中证国新央企科技类指数基金"
+    note: "2024年9月13日国新投资再次公告增持中证国新央企科技类指数基金（仅匹配央企科技标的）"
 
   - ann_id: "seed:2025-04-07:huijin_etf"
     publish_date: "2025-04-07"
@@ -93,6 +98,7 @@ events:
     source: "official_seed"
     entity: "中央汇金"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -109,6 +115,7 @@ events:
     source: "official_seed"
     entity: "中国诚通"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -119,19 +126,20 @@ events:
 
   - ann_id: "seed:2025-04-07:crhc_etf"
     publish_date: "2025-04-07"
-    title: "中国国新旗下国新投资有限公司将以股票回购增持专项再贷款方式增持中央企业股票、科技创新类股票及ETF等，首批金额为800亿元"
+    title: "中国国新公告：坚定看好中国资本市场发展前景，旗下国新投资有限公司增持中央企业股票、科技创新类股票及ETF，积极支持关键领域科技创新，为维护市场稳定运行贡献力量"
     org_name: "中国国新控股有限责任公司"
     matched_keyword: "国新投资"
     source: "official_seed"
     entity: "国新投资"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
     target_indices: ["000300", "000688", "932038", "932039"]
     event_category: "ETF/基金增持"
-    url: "https://www.crhc.cn/"
-    note: "2025年4月7日中国国新公告国新投资增持央企股票、科创股票及ETF"
+    url: "https://www.crhc.cn/rmzx/tzggs/A005002005index_1.htm"
+    note: "2025年4月7日中国国新盘后首份实际执行公告（与4月8日800亿元再贷款计划公告严格区分）"
 
   - ann_id: "seed:2025-04-08:huijin_qa_etf"
     publish_date: "2025-04-08"
@@ -141,6 +149,7 @@ events:
     source: "official_seed"
     entity: "中央汇金"
     asset_scope: "ETF"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
@@ -148,6 +157,23 @@ events:
     event_category: "ETF/基金增持"
     url: "https://www.csrc.gov.cn/"
     note: "2025年4月8日盘前中央汇金答记者问并同步获得央行再贷款流动性支持声明"
+
+  - ann_id: "seed:2025-04-08:crhc_plan_800b"
+    publish_date: "2025-04-08"
+    title: "中国国新旗下国新投资有限公司将以股票回购增持专项再贷款方式增持中央企业股票、科技创新类股票及ETF等，首批金额为800亿元"
+    org_name: "中国国新控股有限责任公司"
+    matched_keyword: "国新投资"
+    source: "official_seed"
+    entity: "国新投资"
+    asset_scope: "ETF"
+    market_scope: "A_BROAD"
+    action: "增持"
+    stage: "计划"
+    is_executed_etf: false
+    target_indices: []
+    event_category: "公开增持/表态"
+    url: "https://www.crhc.cn/rmzx/tzggs/A005002005index_1.htm"
+    note: "2025年4月8日中国国新再贷款800亿元增持计划公告（属计划阶段，不作已执行ETF正触发）"
 
   - ann_id: "seed:2025-04-08:cct_plan_stock"
     publish_date: "2025-04-08"
@@ -157,6 +183,7 @@ events:
     source: "official_seed"
     entity: "中国诚通"
     asset_scope: "个股"
+    market_scope: "A_BROAD"
     action: "增持"
     stage: "计划"
     is_executed_etf: false

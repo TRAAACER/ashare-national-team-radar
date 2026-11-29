@@ -2,7 +2,7 @@
 
 > **本文档用途**：面向后续接手维护的开发者、AI Agent 或换机迁移时的本人。脱离历史对话上下文后，仅凭本文件与 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 即可完整理解本项目的设计红线、v4.1 双层量化引擎与方向判别机制、外部数据源特性、并发架构、5 年实证结果及日常运维方式。
 >
-> **最后更新**：2026-11-29（当前版本：**v4.1.0**，自动化回归测试 **63/63 通过**（含 `<2 MB` 冻结 CI 夹具零跳过实跑），生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`）
+> **最后更新**：2026-11-29（当前版本：**v4.1.1**，自动化回归测试 **75/75 通过**（含 `<2 MB` 冻结 CI 夹具零跳过实跑与 12 项 v4.1.1 统一终判回归），生产库实盘核验 **5 年 / 1,249 个已核实交易日** `2021-09-30 ~ 2026-11-27`）
 
 ---
 
@@ -71,7 +71,8 @@ d:\vibe coding\GJDJK\
 │   ├── build_ci_fixture.py       # 构建 <2 MB 冻结真实数据 CI 夹具库脚本
 │   ├── migrate_v4_5y.py          # 5 年生产库幂等迁移工具（100% 保护 user_notes）
 │   ├── build_backtest_5y.py      # 独立 5 年离线回测库建库脚本
-│   └── eval_v4_5y.py             # 复用生产核的 5 年全切片（5 切片+无条件精确率+Layer 2 消融）验证脚本
+│   ├── eval_v4_5y.py             # 复用生产核的 5 年全切片（5 切片+无条件精确率+Layer 2 消融）验证脚本
+│   └── eval_direction_accuracy.py # 2021Q1–2025Q4 季报实名归属链构建与 v4.0 vs v4.1.0 vs v4.1.1 端到端方向精确率对比脚本
 ├── web/
 │   ├── index.html                # 单页浅色仪表盘（三维主卡、五级证据徽章、池外雷达卡、双时钟/抵消率/联接季频底牌、分页日志、b_s 标尺设置）
 │   ├── app.js                    # 前端交互 v4.1（ECharts dataZoom、历史 as_of 视图、三维提示条、409 冲突提示与诚旸新标签）
@@ -85,6 +86,7 @@ d:\vibe coding\GJDJK\
 │   ├── test_v4_production.py     # v4 生产引擎、5年解截断、防幽灵行、PRELIM A_prev、断档与 API 集成测试
 │   ├── test_v4_spec_verification.py # v4.0 底层规格契约与 5 年离线库实证检验测试
 │   ├── test_phase1_to_4_upgrades.py # v4.1 阶段 1–4 全部核心改造、TOCTOU 409、PIT 隔离与解析回归测试
+│   ├── test_v411_unified_decision.py # v4.1.1 统一终判契约、告警载荷、范围匹配、对照连续性与季报回退测试（T01–T12）
 │   └── test_ci_frozen_fixture.py # 冻结真实夹具端到端重算、反例日与 API 强断言测试
 ├── .github/workflows/release.yml # GitHub Actions push/PR 锁定依赖自动测试 + Windows 打包发布流
 ├── 启动国家队监控.vbs             # 无黑框启动桌面窗口（调用 .venv\Scripts\pythonw.exe app.py）
@@ -178,10 +180,15 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
 - **v3.1 / v3.1.1**：低位暴涨初判保护、单边大卖鸽笼底线、Win11 原生 `GJDJK_DailyCheck` 每晚 `22:30` 定时任务、4月/9月定期报告追更与数据源异常预警、便携版 EXE 打包。
 - **v4.0.0**：
   - 全面落地 [docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md) 锁定规格：`V4_LOCKED` 守恒库存递推引擎（彻底移除旧版鸽笼与零匹配回退）、真实 9 情景联合路径、官方日频 `NAV` 精确拆合份、同精确指数对照残差（含 `000010` 上证 180）、分级清洁白名单与东财 `cyrjg` 官方第二锚点、无内生性 `t-1` `A_prev` 双锚标尺（默认 `b_s = 0.65%`）、固定权重方向感知五维信号灯与 12 核 `tail_badge`；全链路 5 年解截断。
-- **v4.1.0（当前版）**：
-  - **双层方向架构与三维呈现**：保留 `V4_LOCKED_wcap` 守恒核作为 Layer 1 基准，新增独立 [src/direction_engine.py](src/direction_engine.py)（Layer 2）融合 **17 只精选对照池的未截断自由流通残差 `R_ff`**（多对照覆盖率 `20.2% → 84.4%`）、**12 核跨标的同步脉冲**、**5/20 日多尺度持续性**、**`E >= 0.15` 散户否决阀** 与 **官方已执行 ETF 事件短窗**，前端三维展示观测净申赎 / 五级证据徽章与方向 / 条件估算与 9 情景敏感性区间；
-  - **核心准确性与反例突破**：上线覆盖全部 `w_prior < 5%` 的三阶段 `NEW_CHANNEL_CANDIDATE` 旁路（5 年捕获首次建仓 `+169.4亿` + 低基数 `+41.5亿`，`A500` 误报 `0.0亿`），精准将 `2024-09-30 / 10-08` 924 狂热日标为 `CONFLICT`；修复 `STRUCT_ONLY` 通道退出锁死与 `w_prior` 截顶，拆出实名/结构双时钟；完成中金所期货与沪深两融 251 日离线消融并证实不盲目入生产；
-  - **数据增强与工程收口**：接入证监会首页 + 国新 + 诚通官方事件源及 `config/policy_events_seed.yaml`、东财 `gmbd` 同季抵消率 `K/C`、91 条联接季频持仓、零成本池外宽基异动雷达与 JJGG 精确披露日/因果停牌校验；修复逐 ETF 持仓哈希重算、公告 Outbox 重试、基准/净值分页截断、标尺并发 `409 Conflict` 防覆写、历史看板 `as_of` 截断与无死配置；构建 `<2 MB` 冻结 CI 夹具与 `requirements-lock.txt`，回归测试扩至 **63/63 全绿**。
+- **v4.1.0**：
+  - **双层方向架构与三维呈现**：保留 `V4_LOCKED_wcap` 守恒核作为 Layer 1 基准，新增独立 [src/direction_engine.py](src/direction_engine.py)（Layer 2）融合 **17 只精选对照池的未截断自由流通残差 `R_ff`**（多对照覆盖率 `20.2% → 84.4%`）、**12 核跨标的同步脉冲**、**5/20 日多尺度持续性**、**`E >= 0.15` 散户否决阀** 与 **官方已执行 ETF 事件短窗**，前端三维展示观测净申赎 / 证据徽章与方向 / 条件估算与 9 情景敏感性区间；
+  - **核心准确性与反例突破**：上线覆盖全部 `w_prior < 5%` 的三阶段 `NEW_CHANNEL_CANDIDATE` 旁路，将 `2024-09-30 / 10-08` 924 狂热日标为 `CONFLICT`；修复 `STRUCT_ONLY` 通道退出锁死与 `w_prior` 截顶，拆出实名/结构双时钟；完成中金所期货与沪深两融 251 日离线消融并证实不盲目入生产；
+  - **数据增强与工程收口**：接入证监会首页 + 国新 + 诚通官方事件源及 `config/policy_events_seed.yaml`、东财 `gmbd` 同季抵消率 `K/C`、91 条联接季频持仓、零成本池外宽基异动雷达与 JJGG 精确披露日/因果停牌校验；构建 `<2 MB` 冻结 CI 夹具与 `requirements-lock.txt`（63/63 全绿）。
+- **v4.1.1（当前版）**：
+  - **统一终判决策契约（单一真源）**：[src/direction_engine.py](src/direction_engine.py) 输出唯一 `decision`（`final_direction` / `evidence_tier` / `alert_kind` / `official_scope_status`）统一治理 `daily_logs.verdict_code`、桌面/Webhook 告警、看板 Hero 主胶囊、窗口统计与日志导出；`CONFLICT` 严格优先且绝不被官宣短窗覆盖，补齐七态证据等级（新增 `INSUFFICIENT_EVIDENCE` / `NO_SIGNAL`，消除 543 个平静日误标 `HIGH_EVIDENCE_CORE`）；`ANOMALY_NEW_CHANNEL` 支持独立候选告警与去重（且不覆盖真救市 `MODERATE_BUY` 主结论）；
+  - **官方事件范围与方向校验 + 种子纠偏**：拆分纠偏 2025-04-07 国新已执行公告与 2025-04-08 800 亿再贷款计划公告，新增 `A_BROAD / SOE_THEME / HK_THEME` 范围与方向对齐校验（`2024-06-19` 港股主题不再误标 `OFFICIAL_CONFIRMED`），修复 `"将以"/"答记者问"` 解析与静态种子 DB 原位迁移；
+  - **对照池严格连续性、升级迁移与脚本加固**：`control_etf_daily` 强制相邻交易日连续性且移除 `p_nav=1.0` 兜底，消除主池对照当日正流入选择偏差，12 核同步新增跨宽基组去重，新通道无真实成交额禁止绕过 `E>=0.20`；补齐 v4.0→v4.1 升级自动对照池回补门控、历史公告 `until_date` 零前视截断、季频日内真实抵消率 `K_c/C = (C - Σmax(D_t,0))/C`、0~3 交易日窄窗停牌豁免、季报 PDF 失败回退通道 2 与分片原子写入；
+  - **独立季频实名链与方向精确率实证（[scripts/eval_direction_accuracy.py](scripts/eval_direction_accuracy.py)）**：`2021Q1–2025Q4` 季报 227 条合格大户行中 94.3% 唯一实名归属（204 NT + 10 Non-NT，0 冲突）；128 个审计 ETF-季度累计份数 MAE 由 `15.175 → 14.113 亿份`（`-7.0%`），活跃符号准确度 `89.74% → 92.31%`；审计季频买盘精确率 `44.85%(v4.0) / 45.19%(v4.1.0告警) → 49.18%(v4.1.1)`，真救市波段召回 `21/21 = 100%`，924 狂热日单边告警拦截 `0% → 100%`；全量回归扩至 **75/75 全绿**。
 
 ---
 
@@ -202,7 +209,7 @@ SQLite 开启 `WAL`、`foreign_keys=ON`、`busy_timeout=30000`：
 
 ### 8.2 开发、迁移与验收命令速查
 ```powershell
-# 1. 运行全部 63 项自动化回归、冻结夹具与规格检验测试
+# 1. 运行全部 75 项自动化回归、冻结夹具与规格检验测试
 .\.venv\Scripts\python.exe -m pytest -v
 
 # 2. 检查前端 JS 语法
@@ -217,11 +224,11 @@ node --check web/app.js
 # 5. 模拟每晚 22:30 定时巡检（跑完即退出，0 MB 驻留）
 .\.venv\Scripts\python.exe app.py --scheduled-check --delay 0
 
-# 6. 从本机离线 5 年库幂等迁移旧库（务必先在备份副本上验证！）
-.\.venv\Scripts\python.exe scripts/migrate_v4_5y.py --target data/gjdjk_test.db
+# 6. 独立季频实名链与 v4.0 vs v4.1.0 vs v4.1.1 方向精确率对比回测
+.\.venv\Scripts\python.exe scripts/eval_direction_accuracy.py
 
 # 7. 构建并自检 Win64 免安装便携版 ZIP
-.\.venv\Scripts\python.exe scripts/build_release.py --version v4.1.0
+.\.venv\Scripts\python.exe scripts/build_release.py --version v4.1.1
 
 # 8. 查看当前 Win11 计划任务状态
 Get-ScheduledTask -TaskName "GJDJK_DailyCheck" | Format-List TaskName, State, Actions, Triggers

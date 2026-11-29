@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v4.1.0)'
+        description: 'Release tag name (e.g. v4.1.1)'
         required: true
-        default: 'v4.1.0'
+        default: 'v4.1.1'
 
 permissions:
   contents: write
@@ -42,7 +42,7 @@ jobs:
 
       - name: Verify frozen CI real-data fixture & run full pytest suite
         run: |
-          python -m pytest -v tests/test_core.py tests/test_v4_production.py tests/test_ci_frozen_fixture.py tests/test_phase1_to_4_upgrades.py
+          python -m pytest -v
 
   build-win64-release:
     needs: test
@@ -83,7 +83,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: "${{ steps.ver.outputs.tag }} · v4.1 双层方向引擎与 5 年全景免安装版"
+          name: "${{ steps.ver.outputs.tag }} · v4.1.1 统一终判方向引擎与 5 年全景免安装版"
           draft: false
           prerelease: false
           body: |
@@ -95,11 +95,11 @@ jobs:
             3. 双击 **`GJDJK.exe`** 即可打开独立浅色桌面看板（首次启动自动回填近 5 年 `1,250` 个交易日历史行情、官方净值与沪深官方份额，约 2 分钟；后续每日增量几秒完成，关窗即彻底退出、零后台常驻）；
             4. 双击 **`开启晚间自动巡检.bat`**（或在设置页一键开启），即可每晚 **22:30** 交易所份额公布后自动静默核实，错过关机下次开机自动补跑。
 
-            ### ✨ v4.1 核心升级
-            - **双层方向架构（Layer 1 守恒核 + Layer 2 独立方向引擎）与三维呈现**：保留 `V4_LOCKED_wcap` 守恒库存核作为一级净申赎估算基准，新增独立 `direction_engine.py` 融合 **未截断自由流通对照残差 `R_ff`**、**12 核跨标的同步脉冲**、**5/20 日多尺度持续性**、**`E >= 0.15` 散户混战底线否决阀** 与 **官方已执行 ETF 事件短窗**，前端三维拆分展示「观测净申赎 / 五级国家队证据徽章与方向 / 条件估算与 9 情景敏感性区间」；
-            - **`<5%` 低基数三阶段新通道分支 + 17 只精选对照池**：复用全市场沪深份额零额外请求维护 17 只核实对照 ETF（多对照覆盖率从 20.2% 跃升至 84.4%，`SZ50/SZ180/CYB` 叠加宽基风格基线），精准捕获 2024H1 中证 1000 / 创业板新通道建仓并拦截 `2024-09-30 / 10-08` 狂热日 `CONFLICT` 误报，同时守住 `A500` 与 `588000` 零噪音底线；
-            - **官方主体事件源 + 季频总申赎抵消率 `K/C` + 联接季频持仓 + 池外宽基雷达**：每日增量轮询证监会首页 + 国新 + 诚通并内置可审计历史事件种子；底牌页拆出「实名锚 / 结构锚」双时钟、展示同季 `eastmoney_gmbd` 抵消率 `K/C` 与联接基金季频持仓，首屏新增零成本池外宽基异动观察卡片；
-            - **全链路 PIT 严谨性与工程可靠性收口**：修复 `STRUCT_ONLY` 通道退出锁死、逐 ETF 持仓覆盖与内容哈希重算、JJGG 精确披露日隔离与因果停牌校验、公告 Outbox 失败重试、标尺修改并发 `409 Conflict` 防失步与基准/净值分页补全；内建 `<2 MB` 冻结真实数据夹具供 CI 零跳过强制回归（63/63 全通）。
+            ### ✨ v4.1.1 终判收口与准确度强化
+            - **统一终判决策契约（单一真源，彻底消除 Layer 1 / Layer 2 割裂）**：`direction_engine.py` 输出唯一 `decision`（`final_direction` / `evidence_tier` / `alert_kind` / `official_scope_status`）统一治理 `daily_logs.verdict_code`、桌面/Webhook 告警、看板 Hero 主胶囊、窗口统计与日志导出；`CONFLICT` 严格优先且绝不被官宣短窗覆盖，`2024-09-30 / 10-08` 等证据冲突日彻底拦截单边买/卖弹窗，`ANOMALY_NEW_CHANNEL` 支持独立候选告警与去重；
+            - **官方事件范围与方向一致性校验 + 种子纠偏**：拆分并纠偏 2025-04-07 国新已执行公告与 2025-04-08 800 亿再贷款计划公告，新增 `A_BROAD / SOE_THEME / HK_THEME` 市场范围匹配与方向对齐校验（杜绝港股主题或增持公告误背书 A 股静默/卖出日），修复 `"将以"/"答记者问"` 解析与静态种子 DB 增量迁移；
+            - **对照池严格相邻交易日连续性 & 无内生偏置**：`control_etf_daily` 废除 12 日跨缺口合并与 `p_nav=1.0` 静默兜底，主池对照选择去除当日正流入内生剔除偏置，12 核同步新增跨宽基组去重，新通道无真实成交额禁止绕过 `E>=0.20` 门槛；
+            - **工程健壮性与季频实名链独立方向验证**：补齐 v4.0→v4.1 升级自动对照池回补门控、历史公告 `until_date` 零前视截断、季频日内真实抵消率 `K_c/C = (C - Σmax(D_t,0))/C`、窄窗口精确停牌豁免、季报 PDF 失败回退与分片原子写入，以及 `2021Q1–2025Q4` 季报实名归属链与 `v4.0 vs v4.1.0 vs v4.1.1` 端到端方向精确率对比回测。
 
             > ⚠️ **免责声明**：本工具基于公开交易所与财经接口数据推演，仅刻画一级市场份额可观测动向，仅用于数据监测与个人复盘研究，不构成任何投资建议。
           files: |

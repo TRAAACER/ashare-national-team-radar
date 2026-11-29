@@ -84,13 +84,15 @@ def test_ci_frozen_fixture_end_to_end_recompute_and_api(tmp_path: Path) -> None:
     assert m407.get("r_ff_pct") is not None and float(m407["r_ff_pct"]) > 1.0
     assert m407.get("r_ff_yi") is not None and float(m407["r_ff_yi"]) > 100.0
 
-    # 3. 924 散户狂热反例（2024-09-30 & 2024-10-08）检出证据冲突 CONFLICT，且 2024-10-08 自由流通 R_ff 严格反号为负
+    # 3. 924 散户狂热反例（2024-09-30 & 2024-10-08）统一终判与证据等级均为 CONFLICT，且 2024-10-08 自由流通 R_ff 严格反号为负
     for frenzy_d in ("2024-09-30", "2024-10-08"):
         lg_f = db.get_daily_log(frenzy_d)
         assert lg_f is not None
+        assert lg_f["verdict_code"] == "CONFLICT", f"{frenzy_d} top-level verdict_code expected CONFLICT, got {lg_f['verdict_code']}"
         meta_f = lg_f.get("meta") or {}
         dl_f = meta_f.get("direction_layer") or {}
         assert meta_f.get("evidence_tier") == "CONFLICT", f"{frenzy_d} expected CONFLICT, got {meta_f.get('evidence_tier')}"
+        assert (meta_f.get("decision") or {}).get("alert_kind") == "conflict"
         assert len(dl_f.get("conflict_reasons") or []) >= 1
     m1008 = (db.get_daily_log("2024-10-08") or {}).get("meta") or {}
     assert m1008.get("r_ff_pct") is not None and float(m1008["r_ff_pct"]) < -0.5
@@ -105,13 +107,13 @@ def test_ci_frozen_fixture_end_to_end_recompute_and_api(tmp_path: Path) -> None:
     assert m0831["named_anchor_age_days"] > m0831["struct_anchor_age_days"] + 100
     assert m0831.get("evidence_tier") == "ANCHOR_AGED"
 
-    # 5. FastAPI 全接口实测（/api/status app_id, /api/dashboard 历史截断 + 池外雷达, /api/holdings 双时钟 + 季频抵消率）
+    # 5. FastAPI 全接口实测（/api/status app_id, /api/dashboard 历史截断 + 公告零前视 + 池外雷达, /api/holdings 双时钟 + 季频抵消率）
     svc = SyncService(db)
     client = TestClient(create_app(db, svc))
 
     st = client.get("/api/status").json()
     assert st["app_id"] == "GJDJK"
-    assert st["engine_revision"] == "v4.1"
+    assert st["engine_revision"] == "v4.1.1"
 
     dash_latest = client.get("/api/dashboard?days=60").json()
     radar = dash_latest.get("out_of_pool_radar") or {}
@@ -122,6 +124,7 @@ def test_ci_frozen_fixture_end_to_end_recompute_and_api(tmp_path: Path) -> None:
     dash_hist = client.get("/api/dashboard?days=60&trade_date=2025-04-08").json()
     assert dash_hist["as_of_date"] == "2025-04-08"
     assert all(pt["trade_date"] <= "2025-04-08" for pt in dash_hist["trend"])
+    assert all(a["publish_date"] <= "2025-04-08" for a in (dash_hist.get("recent_announcements") or []))
     assert dash_hist["window_stats"]["d5"]["as_of_date"] == "2025-04-08"
 
     h = client.get("/api/holdings").json()

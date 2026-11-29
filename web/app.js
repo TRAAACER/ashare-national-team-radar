@@ -1,4 +1,4 @@
-/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.1 */
+/* 国家队动向监控 (GJDJK) 前端交互逻辑 v4.1.1 */
 
 const state = {
   currentView: "overview",
@@ -159,7 +159,9 @@ function verdictStyleClass(code) {
   if (["STRONG_BUY", "MODERATE_BUY"].includes(code)) return "buy";
   if (["STRONG_SELL", "MODERATE_SELL"].includes(code)) return "sell";
   if (code === "ROTATION") return "rotation";
-  if (["PRELIM_RESCUE", "PRELIM_SELL", "PRELIM_WATCH", "UNCERTAIN", "SHARES_PARTIAL"].includes(code)) return "prelim";
+  if (code === "ANOMALY_NEW_CHANNEL") return "candidate";
+  if (code === "CONFLICT") return "conflict";
+  if (["PRELIM_RESCUE", "PRELIM_SELL", "PRELIM_WATCH", "UNCERTAIN", "SHARES_PARTIAL", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE"].includes(code)) return "prelim";
   return "quiet";
 }
 
@@ -414,9 +416,10 @@ function renderHero(latest) {
   pill.textContent = latest.verdict_label || "未见显著可识别信号";
   pill.className = `verdict-pill ${vCls}`;
 
-  // ② 国家队五级证据等级徽章（已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突）
+  // ② 国家队七态证据等级徽章（已官宣确认 / 高证据核心 / 新通道候选 / 锚老化降级 / 证据冲突 / 证据不足 / 平静无信号）
   const dl = latest.meta?.direction_layer || null;
-  const evBadge = dl?.evidence_badge || latest.meta?.evidence_badge || null;
+  const dec = latest.meta?.decision || dl?.decision || null;
+  const evBadge = dec?.evidence_badge || dl?.evidence_badge || latest.meta?.evidence_badge || null;
   const evEl = $("hero-evidence-pill");
   if (evEl) {
     if (evBadge && evBadge.label) {
@@ -429,16 +432,25 @@ function renderHero(latest) {
     }
   }
 
-  // Layer 2 方向定性与辅助证据条（未截断对照残差 R_ff + 12核同步脉冲 + 5/20日持续性）
+  // Layer 2 统一终判与辅助证据条（透明展示账面口径覆写 + 未截断对照残差 R_ff + 12核跨宽基组同步 + 5/20日持续性）
   const dirStrip = $("hero-direction-strip");
   if (dirStrip) {
     if (dl && latest.data_stage === "VERIFIED") {
-      const parts = [`Layer 2 定性：${dl.direction_label || latest.verdict_label || "--"}`];
+      const parts = [];
+      if (dec && dec.overridden_by_layer2 && dec.accounting_verdict) {
+        parts.push(`统一终判：${dec.final_direction_label || latest.verdict_label}（原账面口径 ${dec.accounting_verdict} 已降级/覆写）`);
+      } else {
+        parts.push(`统一终判：${dl.direction_label || latest.verdict_label || "--"}`);
+      }
       if (dl.r_ff && dl.r_ff.available && dl.r_ff.r_ff_pct !== null && dl.r_ff.r_ff_pct !== undefined) {
         parts.push(`未截断对照 R_ff ${dl.r_ff.r_ff_pct >= 0 ? "+" : ""}${Number(dl.r_ff.r_ff_pct).toFixed(2)}%`);
       }
       if (dl.core_sync) {
-        parts.push(`12核同步 买${dl.core_sync.buy_count}/卖${dl.core_sync.sell_count}`);
+        const grpTxt =
+          dl.core_sync.buy_group_count !== undefined
+            ? ` · 跨组买${dl.core_sync.buy_group_count}/卖${dl.core_sync.sell_group_count}`
+            : "";
+        parts.push(`12核同步 买${dl.core_sync.buy_count}/卖${dl.core_sync.sell_count}${grpTxt}`);
       }
       if (dl.multiscale) {
         parts.push(`5日 ${fmtSignedYi(dl.multiscale.cum5_yi, 1)} · 20日 ${fmtSignedYi(dl.multiscale.cum20_yi, 1)}`);
@@ -481,10 +493,13 @@ function renderHero(latest) {
       ncBox.classList.remove("hidden");
       $("hero-new-channel-text").textContent = ncList
         .slice(0, 2)
-        .map(
-          (c) =>
-            `${c.group_id}(${c.exact_index}) ${c.issuer_count}家发行人同步净申购 +${Number(c.raw_flow_yi).toFixed(1)}亿 → 候选并列估算 +${Number(c.est_new_channel_yi).toFixed(1)}亿（${c.trigger_reason}）`
-        )
+        .map((c) => {
+          const estTxt =
+            c.est_new_channel_yi !== null && c.est_new_channel_yi !== undefined
+              ? `候选并列估算 +${Number(c.est_new_channel_yi).toFixed(1)}亿`
+              : "缺少真实成交额·效率未核实（仅观察）";
+          return `${c.group_id}(${c.exact_index}) ${c.issuer_count}家发行人同步净申购 +${Number(c.raw_flow_yi).toFixed(1)}亿 → ${estTxt}（${c.trigger_reason}）`;
+        })
         .join("；");
     } else {
       ncBox.classList.add("hidden");
@@ -595,7 +610,18 @@ function renderHero(latest) {
   const circumference = 2 * Math.PI * 46;
   ring.style.strokeDasharray = String(circumference);
   ring.style.strokeDashoffset = String(circumference * (1 - score / 100));
-  ring.style.stroke = vCls === "buy" ? "#DC2626" : vCls === "sell" ? "#16A34A" : vCls === "rotation" ? "#2563EB" : vCls === "prelim" ? "#D97706" : "#64748B";
+  ring.style.stroke =
+    vCls === "buy"
+      ? "#DC2626"
+      : vCls === "sell"
+      ? "#16A34A"
+      : vCls === "rotation"
+      ? "#2563EB"
+      : vCls === "candidate"
+      ? "#7C3AED"
+      : vCls === "conflict" || vCls === "prelim"
+      ? "#D97706"
+      : "#64748B";
 }
 
 function renderOutOfPoolRadar(radarData) {
@@ -1042,7 +1068,8 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
   const buyCnt = items.filter((x) => ["STRONG_BUY", "MODERATE_BUY"].includes(x.verdict_code)).length;
   const sellCnt = items.filter((x) => ["STRONG_SELL", "MODERATE_SELL"].includes(x.verdict_code)).length;
   const rotCnt = items.filter((x) => x.verdict_code === "ROTATION" || (x.rotation_desc || "").trim()).length;
-  const uncCnt = items.filter((x) => x.verdict_code === "UNCERTAIN").length;
+  const conflictCnt = items.filter((x) => ["CONFLICT", "UNCERTAIN"].includes(x.verdict_code)).length;
+  const candCnt = items.filter((x) => x.verdict_code === "ANOMALY_NEW_CHANNEL").length;
   const noteCnt = items.filter((x) => (x.user_note || "").trim() || (x.user_tags || "").trim()).length;
   const partialTag = totalCount > items.length ? `（已加载 <b>${items.length}</b> 条）` : "";
   const scopePrefix = totalCount > items.length ? "已加载" : "";
@@ -1050,7 +1077,7 @@ function renderJournalList(items, totalCount = items.length, hasMore = false) {
   sumBar.innerHTML = `
     <span>筛选命中 <b>${totalCount}</b> 个交易日${partialTag}</span>
     <span>${scopePrefix}合计净申赎：<b class="${flowColorClass(totalNet)}">${fmtSignedYi(totalNet, 1)}</b></span>
-    <span>疑似买入 <b class="text-red">${buyCnt}</b> 天 · 疑似卖出 <b class="text-green">${sellCnt}</b> 天 · 含调仓 <b class="text-blue">${rotCnt}</b> 天${uncCnt ? ` · 情景分歧 <b>${uncCnt}</b> 天` : ""}</span>
+    <span>疑似买入 <b class="text-red">${buyCnt}</b> 天 · 疑似卖出 <b class="text-green">${sellCnt}</b> 天 · 含调仓 <b class="text-blue">${rotCnt}</b> 天${conflictCnt ? ` · 冲突/分歧 <b>${conflictCnt}</b> 天` : ""}${candCnt ? ` · 新通道候选 <b>${candCnt}</b> 天` : ""}</span>
     <span>含个人批注 <b>${noteCnt}</b> 条</span>
   `;
 
@@ -1299,14 +1326,17 @@ async function loadHoldingsAndAnnouncements() {
         : "2026H1+ 后实名官方第二锚点";
     }
 
-    // 季频总申赎与抵消率 K/C 摘要
+    // 季频总申赎与抵消率（跨期 min/max + 日内真实抵消率 K_c/C）摘要
     if ($("holdings-gross-summary") && hData.gross_flows_summary && hData.gross_flows_summary.covered_etfs > 0) {
       const gf = hData.gross_flows_summary;
       const kcTxt = gf.aggregate_offset_kc !== null && gf.aggregate_offset_kc !== undefined
         ? `${(gf.aggregate_offset_kc * 100).toFixed(1)}%`
         : "--";
+      const dailyKcTxt = gf.aggregate_daily_offset_kc !== null && gf.aggregate_daily_offset_kc !== undefined
+        ? ` · 日内真实抵消率 K_c/C = ${(gf.aggregate_daily_offset_kc * 100).toFixed(1)}% (${gf.daily_offset_valid_etfs}只连续完备)`
+        : "";
       $("holdings-gross-summary").textContent =
-        `最新季频总申赎(${gf.latest_period || "--"}，覆盖 ${gf.covered_etfs} 只)：总申购 ${gf.total_purchase_yi}亿份 / 总赎回 ${gf.total_redemption_yi}亿份 · 聚合抵消率 K/C = ${kcTxt}（K/C 越高表示期内双向对冲换手越大）`;
+        `最新季频总申赎(${gf.latest_period || "--"}，覆盖 ${gf.covered_etfs} 只)：总申购 ${gf.total_purchase_yi}亿份 / 总赎回 ${gf.total_redemption_yi}亿份 · 跨期对冲比 ${kcTxt}${dailyKcTxt}`;
     }
 
     $("h-total-val").textContent = hData.total_nt_value_yi ? `${hData.total_nt_value_yi.toLocaleString()} 亿` : "--";
