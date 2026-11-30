@@ -1393,16 +1393,27 @@ class Database:
                 out.append(d)
             return out
 
-    def get_control_pool_coverage_stats(self) -> dict[str, int]:
-        """返回精选对照池与季频总申赎的覆盖概况（供 v4.0->v4.1 升级自动迁移检测使用）."""
+    def get_control_pool_coverage_stats(
+        self, recent_dates: list[str] | None = None
+    ) -> dict[str, int]:
+        """返回精选对照池与季频总申赎的覆盖概况（含近 10 日实时覆盖检查，防旧库仅 20 天即跳过回补）."""
         with self.connect() as conn:
             c_row = conn.execute(
                 "SELECT COUNT(*) AS rows_cnt, COUNT(DISTINCT trade_date) AS days_cnt FROM control_etf_daily"
             ).fetchone()
             g_row = conn.execute("SELECT COUNT(*) AS cnt FROM etf_gross_flows").fetchone()
+            recent_cnt = 0
+            if recent_dates:
+                placeholders = ",".join("?" for _ in recent_dates)
+                r_row = conn.execute(
+                    f"SELECT COUNT(DISTINCT trade_date) AS cnt FROM control_etf_daily WHERE trade_date IN ({placeholders})",
+                    list(recent_dates),
+                ).fetchone()
+                recent_cnt = int(r_row["cnt"] or 0) if r_row else 0
             return {
                 "control_rows": int(c_row["rows_cnt"] or 0) if c_row else 0,
                 "control_days": int(c_row["days_cnt"] or 0) if c_row else 0,
+                "recent_control_days": recent_cnt,
                 "gross_flows_rows": int(g_row["cnt"] or 0) if g_row else 0,
             }
 

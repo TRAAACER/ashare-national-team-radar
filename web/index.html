@@ -108,10 +108,28 @@
           <div class="hero-left">
             <div class="hero-badges">
               <span class="verdict-pill quiet" id="hero-verdict-pill">加载中...</span>
-              <span class="wave-pill neutral hidden" id="hero-wave-pill" title="严格因果多日波段背景状态机（5/10日累计）">--</span>
+              <span class="wave-pill neutral hidden" id="hero-wave-pill" title="严格因果三速波段状态机（1日急报 / 5日主判断 / 10日中期确认）">--</span>
               <span class="evidence-pill high hidden" id="hero-evidence-pill" title="② 国家队七态证据等级徽章">--</span>
               <span class="stage-pill" id="hero-stage-pill">--</span>
               <span class="date-tag" id="hero-date-tag">--</span>
+            </div>
+            <!-- v4.4.0 三速独立状态条：近5日主判断 / 近10日中期趋势 / 今日1日急报（期限严格隔离，互不冒充） -->
+            <div class="trispeed-strip hidden" id="hero-trispeed-bar">
+              <div class="trispeed-cell" id="ts-cell-5d">
+                <div class="ts-head"><span class="ts-tag">5日主判断</span><span class="ts-cov" id="ts-5d-cov">--</span></div>
+                <div class="ts-val" id="ts-5d-val">--</div>
+                <div class="ts-sub" id="ts-5d-sub">--</div>
+              </div>
+              <div class="trispeed-cell" id="ts-cell-10d">
+                <div class="ts-head"><span class="ts-tag">10日中期趋势</span><span class="ts-cov" id="ts-10d-cov">--</span></div>
+                <div class="ts-val" id="ts-10d-val">--</div>
+                <div class="ts-sub" id="ts-10d-sub">--</div>
+              </div>
+              <div class="trispeed-cell" id="ts-cell-1d">
+                <div class="ts-head"><span class="ts-tag">1日独立急报</span><span class="ts-cov" id="ts-1d-cov">--</span></div>
+                <div class="ts-val" id="ts-1d-val">--</div>
+                <div class="ts-sub" id="ts-1d-sub">--</div>
+              </div>
             </div>
             <div class="direction-meta-strip hidden" id="hero-direction-strip"></div>
             <p class="hero-summary" id="hero-summary">
@@ -546,6 +564,17 @@
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-daily-summary" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-item">
+              <div>
+                <div class="setting-label">波段持续期间每日大额继续弹窗</div>
+                <div class="setting-hint">关闭（推荐）= 仅在 5 日波段启动、10 日确认升级、波段反转或 1 日极端/官宣急报时弹窗（月均 1~2 次，不连续刷屏）；开启 = 同波段内每日大额继续弹窗</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="set-wave-daily-repeat" />
                 <span class="slider"></span>
               </label>
             </div>

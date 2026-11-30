@@ -1412,6 +1412,63 @@ body {
 .wave-pill.sell { background: #ECFDF5; color: #047857; border-color: #A7F3D0; }
 .wave-pill.neutral { background: #F8FAFC; color: #64748B; border-color: #E2E8F0; }
 
+/* v4.4.0 三速独立状态条（5日主判断 / 10日中期趋势 / 1日急报） */
+.trispeed-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.trispeed-cell {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  min-width: 0;
+}
+.trispeed-cell.buy { background: #FFF5F6; border-color: #FECDD3; }
+.trispeed-cell.sell { background: #F0FDF9; border-color: #A7F3D0; }
+.trispeed-cell.warn { background: #FFFBEB; border-color: #FDE68A; }
+.trispeed-cell .ts-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.trispeed-cell .ts-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.trispeed-cell .ts-cov {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.trispeed-cell .ts-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trispeed-cell.buy .ts-val { color: #BE123C; }
+.trispeed-cell.sell .ts-val { color: #047857; }
+.trispeed-cell.warn .ts-val { color: #B45309; }
+.trispeed-cell .ts-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 960px) {
+  .trispeed-strip { grid-template-columns: 1fr; }
+}
+
 .whipsaw-callout {
   display: flex;
   align-items: baseline;

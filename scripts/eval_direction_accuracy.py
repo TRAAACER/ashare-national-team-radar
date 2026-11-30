@@ -404,13 +404,13 @@ def run_comparison() -> dict[str, Any]:
         NationalTeamAnalyzer(db411).recompute_all(enable_wave_regime=False)
         logs_v411 = {x["trade_date"]: x for x in db411.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # Copy 3: 完整 v4.3.0（启用严格因果双速滚动5日周度波段 + 单日极端突击急报）
-        db430 = Database(db_v420_path)
-        db430.upsert_announcements(load_policy_events_seed())
-        NationalTeamAnalyzer(db430).recompute_all(enable_wave_regime=True)
-        logs_v430 = {x["trade_date"]: x for x in db430.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
+        # Copy 3: 完整 v4.4.0（启用严格因果 1/5/10 三速引擎：1日急报 + 5日主判断 2.5*T_s + 10日中期确认 3.5*T_s）
+        db440 = Database(db_v420_path)
+        db440.upsert_announcements(load_policy_events_seed())
+        NationalTeamAnalyzer(db440).recompute_all(enable_wave_regime=True)
+        logs_v440 = {x["trade_date"]: x for x in db440.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.3.0 严格一致）
+        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.4.0 严格一致）
         def _load_q_pred_dH(db_obj: Database) -> dict[tuple[str, str], float]:
             out_dh: dict[tuple[str, str], float] = defaultdict(float)
             with db_obj.connect() as c_db:
@@ -425,7 +425,7 @@ def run_comparison() -> dict[str, Any]:
         pred_dh_v40 = _load_q_pred_dH(db40)
         pred_dh_v411 = _load_q_pred_dH(db411)
 
-    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v430.keys()))
+    common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v440.keys()))
 
     # 对齐五条完全等覆盖序列
     series: dict[str, dict[str, dict[str, Any]]] = {
@@ -433,7 +433,7 @@ def run_comparison() -> dict[str, Any]:
         "v4.1.0_top_alerts": {},
         "v4.1.0_l2_meta": {},
         "v4.1.1_unified": {},
-        "v4.3.0_dual_speed": {},
+        "v4.4.0_tri_speed": {},
     }
     for d in common_dates:
         l40 = logs_v40[d]
@@ -441,35 +441,46 @@ def run_comparison() -> dict[str, Any]:
         l411 = logs_v411[d]
         m411 = l411.get("meta") or {}
         dec411 = m411.get("decision") or {}
-        l430 = logs_v430[d]
-        m430 = l430.get("meta") or {}
-        dec430 = m430.get("decision") or {}
+        l440 = logs_v440[d]
+        m440 = l440.get("meta") or {}
+        dec440 = m440.get("decision") or {}
         d_old, ev_old = _simulate_v410_old_l2_direction(l411)
 
         series["v4.0_baseline"][d] = {
             "dir": str(m40.get("accounting_verdict") or l40["verdict_code"]),
             "tier": "N/A",
             "nt_mid": l40.get("nt_est_mid_yi"),
+            "alert_trans": str(m40.get("accounting_verdict") or l40["verdict_code"]) in ("STRONG_BUY", "STRONG_SELL"),
+            "daily_event_dir": "NEUTRAL",
         }
         series["v4.1.0_top_alerts"][d] = {
             "dir": str(m411.get("accounting_verdict") or l411["verdict_code"]),
             "tier": ev_old,
             "nt_mid": l411.get("nt_est_mid_yi"),
+            "alert_trans": str(m411.get("accounting_verdict") or l411["verdict_code"]) in ("STRONG_BUY", "STRONG_SELL"),
+            "daily_event_dir": "NEUTRAL",
         }
         series["v4.1.0_l2_meta"][d] = {
             "dir": d_old,
             "tier": ev_old,
             "nt_mid": l411.get("nt_est_mid_yi"),
+            "alert_trans": d_old in ("STRONG_BUY", "STRONG_SELL"),
+            "daily_event_dir": "NEUTRAL",
         }
         series["v4.1.1_unified"][d] = {
             "dir": str(l411["verdict_code"]),
             "tier": str(dec411.get("evidence_tier") or m411.get("evidence_tier") or ""),
             "nt_mid": l411.get("nt_est_mid_yi"),
+            "alert_trans": str(dec411.get("alert_kind") or "") == "directional",
+            "daily_event_dir": "NEUTRAL",
         }
-        series["v4.3.0_dual_speed"][d] = {
-            "dir": str(l430["verdict_code"]),
-            "tier": str(dec430.get("evidence_tier") or m430.get("evidence_tier") or ""),
-            "nt_mid": l430.get("nt_est_mid_yi"),
+        de440 = dec440.get("daily_event") or m440.get("daily_event") or {}
+        series["v4.4.0_tri_speed"][d] = {
+            "dir": str(l440["verdict_code"]),
+            "tier": str(dec440.get("evidence_tier") or m440.get("evidence_tier") or ""),
+            "nt_mid": l440.get("nt_est_mid_yi"),
+            "alert_trans": bool(dec440.get("alert_transition_eligible", False)),
+            "daily_event_dir": str(de440.get("direction") or "NEUTRAL") if de440.get("active") else "NEUTRAL",
         }
 
     # 辅助：把日期映射到所属季度 (仅覆盖 2021Q4..2025Q4 有完整季报真值的日期)
@@ -477,8 +488,23 @@ def run_comparison() -> dict[str, Any]:
         yr, mm = d_s[:4], int(d_s[5:7])
         return f"{yr}-03-31" if mm <= 3 else (f"{yr}-06-30" if mm <= 6 else (f"{yr}-09-30" if mm <= 9 else f"{yr}-12-31"))
 
-    # 核心标杆测试窗口
-    # 1. 真国家队强护盘波段日（实证+官宣确认的真实护盘高潮日）
+    # 严格零动作审计季度（purchase == 0 且 redemption == 0）
+    strict_zero_qs = {
+        rd for rd, info in q_nt_truth.items()
+        if float(info.get("purchase_yi") or 0.0) == 0.0 and float(info.get("redemption_yi") or 0.0) == 0.0
+    }
+
+    # 外部固定独立历史事件（不依赖任何待比较模型的金额门槛筛选！）
+    fixed_external_events = [
+        ("2023_10_huijin", "2023-10-23", "2023-10-31", "BUY"),
+        ("2024_01_rescue", "2024-01-16", "2024-02-08", "BUY"),
+        ("2024_07_rescue", "2024-07-17", "2024-07-26", "BUY"),
+        ("2025_04_tariff", "2025-04-07", "2025-04-15", "BUY"),
+        ("2026_01_sell", "2026-01-15", "2026-01-30", "SELL"),
+        ("2026_10_buy_turn", "2026-10-09", "2026-10-23", "BUY"),
+    ]
+
+    # 模型回归标杆窗口（明确注明为历史回归压力集，而非独立无偏标签）
     rescue_landmark_dates = [
         d for d in common_dates
         if (
@@ -490,6 +516,8 @@ def run_comparison() -> dict[str, Any]:
     frenzy_924_dates = [d for d in ("2024-09-30", "2024-10-08") if d in logs_v411]
     h2_2022_dates = [d for d in common_dates if "2022-07-01" <= d <= "2022-12-31"]
     audited_q_dates = [d for d in common_dates if _date_to_q(d) in q_nt_truth and "2021-10-01" <= d <= "2025-12-31"]
+    zero_q_dates = [d for d in audited_q_dates if _date_to_q(d) in strict_zero_qs]
+    date_to_pos = {d: i for i, d in enumerate(common_dates)}
 
     buy_codes = {"STRONG_BUY", "MODERATE_BUY"}
     sell_codes = {"STRONG_SELL", "MODERATE_SELL"}
@@ -503,6 +531,20 @@ def run_comparison() -> dict[str, Any]:
         all_iso = [d for d in common_dates if smap[d]["dir"] == "ISOLATED_FLOW"]
         all_pb = [d for d in common_dates if smap[d]["dir"] == "WAVE_PULLBACK"]
         all_nc = [d for d in common_dates if smap[d]["dir"] == "ANOMALY_NEW_CHANNEL"]
+        trans_alerts = sum(1 for d in common_dates if smap[d].get("alert_trans"))
+
+        # 非重叠波段（Episode）聚类（同方向间隔 <= 3 个交易日归为同一独立波段，杜绝重叠窗口膨胀样本量）
+        episodes: list[dict[str, Any]] = []
+        for idx_d, d in enumerate(common_dates):
+            vc = smap[d]["dir"]
+            cur_d = 1 if vc in buy_codes else (-1 if vc in sell_codes else 0)
+            if cur_d == 0:
+                continue
+            if episodes and episodes[-1]["dir"] == cur_d and idx_d - episodes[-1]["end_idx"] <= 3:
+                episodes[-1]["end_idx"] = idx_d
+                episodes[-1]["dates"].append(d)
+            else:
+                episodes.append({"dir": cur_d, "start_idx": idx_d, "end_idx": idx_d, "start_date": d, "dates": [d]})
 
         # 隔日反向翻转与短窗（<=3日 / <=5日）买/卖翻脸审计
         flip_1d = 0
@@ -525,19 +567,49 @@ def run_comparison() -> dict[str, Any]:
                 last_dir = cur_d
                 last_dir_idx = idx_d
 
-        # 关键周期噪声审计：2021-2025 零净减持期误判 SELL / 2026H1 减持波段误判 BUY / 2026年10-11月护盘波段误判 SELL
+        # 关键背景期逆向信号统计
         false_sell_21_25 = sum(1 for d in common_dates if d <= "2025-12-31" and smap[d]["dir"] in sell_codes)
         false_buy_26h1 = sum(1 for d in common_dates if "2026-01-01" <= d <= "2026-06-30" and smap[d]["dir"] in buy_codes)
         false_sell_26_oct_nov = sum(1 for d in common_dates if "2026-10-01" <= d <= "2026-11-30" and smap[d]["dir"] in sell_codes)
         nov24_verdict = smap.get("2026-11-24", {}).get("dir", "N/A")
 
-        # 审计季频真值上的 BUY 精确率（落入真 NT BUY 季的比例 vs 落入真 FLAT/ZERO 季的误报数）
+        # 严格零动作季度（9个已审计零买卖季）误报天数与非重叠误报波段数
+        zero_q_fp_days = sum(1 for d in zero_q_dates if smap[d]["dir"] in (buy_codes | sell_codes))
+        zero_q_fp_eps = sum(1 for ep in episodes if _date_to_q(ep["start_date"]) in strict_zero_qs)
+
+        # 季频方向一致代理精确率（按日 & 按非重叠波段分开报告，明确区分于 5 日真实真值）
         q_buy_days = [d for d in audited_q_dates if smap[d]["dir"] in buy_codes]
         q_buy_in_true_buy_q = [d for d in q_buy_days if q_nt_truth[_date_to_q(d)]["label"] == "BUY"]
         q_buy_in_flat_q = [d for d in q_buy_days if q_nt_truth[_date_to_q(d)]["label"] == "FLAT"]
         buy_prec_q = round(len(q_buy_in_true_buy_q) / len(q_buy_days) * 100.0, 2) if q_buy_days else None
 
-        # 强护盘标杆召回
+        aud_buy_eps = [
+            ep for ep in episodes
+            if ep["dir"] == 1 and "2021-10-01" <= ep["start_date"] <= "2025-12-31" and _date_to_q(ep["start_date"]) in q_nt_truth
+        ]
+        aud_buy_eps_true = [ep for ep in aud_buy_eps if q_nt_truth[_date_to_q(ep["start_date"])]["label"] == "BUY"]
+        ep_buy_proxy_pct = round(len(aud_buy_eps_true) / len(aud_buy_eps) * 100.0, 2) if aud_buy_eps else None
+
+        # 外部固定独立事件首次检出延迟（交易日数；支持主方向或 1 日独立急报命中）
+        ext_latencies: dict[str, int | None] = {}
+        ext_hits = 0
+        for ev_key, s_d, e_d, want in fixed_external_events:
+            si = next((i for i, dt in enumerate(common_dates) if dt >= s_d), None)
+            ei = max((i for i, dt in enumerate(common_dates) if dt <= e_d), default=None)
+            hit_lat: int | None = None
+            if si is not None and ei is not None and si <= ei:
+                for k in range(si, ei + 1):
+                    rec_k = smap[common_dates[k]]
+                    matched_dir = (rec_k["dir"] in buy_codes) if want == "BUY" else (rec_k["dir"] in sell_codes)
+                    matched_de = rec_k.get("daily_event_dir") == want
+                    if matched_dir or matched_de:
+                        hit_lat = k - si
+                        break
+            ext_latencies[ev_key] = hit_lat
+            if hit_lat is not None:
+                ext_hits += 1
+
+        # 强护盘标杆回归集命中
         rescue_hits = [d for d in rescue_landmark_dates if smap[d]["dir"] in buy_codes]
         rescue_recall = round(len(rescue_hits) / len(rescue_landmark_dates) * 100.0, 2) if rescue_landmark_dates else None
 
@@ -545,10 +617,10 @@ def run_comparison() -> dict[str, Any]:
         frenzy_false_buys = [d for d in frenzy_924_dates if smap[d]["dir"] in buy_codes]
         frenzy_intercept_rate = round((len(frenzy_924_dates) - len(frenzy_false_buys)) / max(1, len(frenzy_924_dates)) * 100.0, 1)
 
-        # 2022H2 零买静默期误报 BUY 天数（审计证实 2022H2 汇金零增持）
+        # 2022H2 零买静默期误报 BUY 天数
         h22_false_buys = [d for d in h2_2022_dates if smap[d]["dir"] in buy_codes]
 
-        # 证据等级卫生审计：QUIET 日被误标 HIGH_EVIDENCE_CORE 天数 & 2024-06-19 港股主题误标 OFFICIAL_CONFIRMED
+        # 证据等级卫生审计
         quiet_false_high = sum(
             1 for d in common_dates if smap[d]["dir"] == "QUIET" and smap[d]["tier"] == "HIGH_EVIDENCE_CORE"
         )
@@ -561,6 +633,8 @@ def run_comparison() -> dict[str, Any]:
             "total_verified_days": len(common_dates),
             "buy_days": len(all_buy),
             "sell_days": len(all_sell),
+            "non_overlap_episodes": len(episodes),
+            "transition_alert_days": trans_alerts,
             "rotation_days": len(all_rot),
             "conflict_or_uncertain_days": len(all_conf),
             "isolated_filtered_days": len(all_iso),
@@ -569,6 +643,8 @@ def run_comparison() -> dict[str, Any]:
             "next_day_direct_flips": flip_1d,
             "within_3d_flips": flip_3d,
             "within_5d_flips": flip_5d,
+            "zero_action_q_fp_days": zero_q_fp_days,
+            "zero_action_q_fp_episodes": zero_q_fp_eps,
             "false_sell_2021_2025": false_sell_21_25,
             "false_buy_2026h1": false_buy_26h1,
             "false_sell_2026_oct_nov": false_sell_26_oct_nov,
@@ -576,7 +652,12 @@ def run_comparison() -> dict[str, Any]:
             "audited_q_buy_days": len(q_buy_days),
             "audited_q_buy_in_true_buy_q": len(q_buy_in_true_buy_q),
             "audited_q_buy_in_flat_q_fp": len(q_buy_in_flat_q),
+            "quarterly_buy_consistency_proxy_pct": buy_prec_q,
             "audited_q_buy_precision_pct": buy_prec_q,
+            "audited_q_buy_episodes": len(aud_buy_eps),
+            "audited_q_buy_episode_proxy_pct": ep_buy_proxy_pct,
+            "fixed_external_events_hit": f"{ext_hits}/{len(fixed_external_events)}",
+            "fixed_event_latencies_td": ext_latencies,
             "rescue_landmark_total": len(rescue_landmark_dates),
             "rescue_landmark_hits": len(rescue_hits),
             "rescue_recall_pct": rescue_recall,
@@ -632,7 +713,7 @@ def main() -> None:
     print("\n=== 2. Quarterly Cumulative Share MAE & Sign Accuracy (v4.0 vs v4.1.1) ===")
     print(json.dumps(rep["quarterly_share_mae_eval"], ensure_ascii=False, indent=2))
 
-    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.3.0 ===")
+    print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.4.0 (Tri-Speed) ===")
     df_cmp = pd.DataFrame(rep["direction_comparison"]).T
     print(df_cmp.to_string())
 

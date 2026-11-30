@@ -426,7 +426,7 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
     last_meta_s = str(prod_logs["meta_json"].iloc[-1] or "")
     is_v4_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.0"' in last_meta_s
     is_v41_prod = len(prod_logs) >= 1200 and any(
-        f'"estimator_version": "{p}' in last_meta_s for p in ("v4.1", "v4.2", "v4.3")
+        f'"estimator_version": "{p}' in last_meta_s for p in ("v4.1", "v4.2", "v4.3", "v4.4")
     )
     is_modern_prod = is_v4_prod or is_v41_prod
 

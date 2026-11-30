@@ -30,9 +30,10 @@ WEB_DIR = (ROOT_DIR / "web") if (ROOT_DIR / "web").exists() else (BUNDLE_DIR / "
 DEFAULT_SETTINGS: dict[str, Any] = {
     # 通知开关
     "notify_win_toast": True,
-    "notify_daily_summary": False,  # False=仅异动提醒（防打扰），True=每日核实后必发精简日报
-    "notify_announcements": True,   # 新官宣增持公告立刻高优推送
-    "notify_health_alerts": True,   # 连续缺数/同步报错等数据源故障时自动弹出醒目预警
+    "notify_daily_summary": False,      # False=仅异动提醒（防打扰），True=每日核实后必发精简日报
+    "notify_wave_daily_repeat": False,  # False=仅波段状态变化时弹窗（启动/10日确认/反转/1日急报），True=波段内每日大额继续弹窗
+    "notify_announcements": True,       # 新官宣增持公告立刻高优推送
+    "notify_health_alerts": True,       # 连续缺数/同步报错等数据源故障时自动弹出醒目预警
     # 飞书机器人 Webhook
     "feishu_enabled": False,
     "feishu_webhook": "",

@@ -1650,16 +1650,22 @@ class NationalTeamAnalyzer:
                 day_etf_inv[d][code] = inv_entry
                 inventory_rows_to_write.append(inv_entry)
 
-        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与双速周度波段 ===
+        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与三速波段 ===
         hist_nt_ratios: list[float] = []
         rolling_F_slots: list[float | None] = []
         rolling_core_F_slots: list[float | None] = []
         rolling_r_ff_slots: list[float | None] = []
-        wave_tracker = WaveRegimeTracker(cooldown_trading_days=5, weekly_wave_mult=1.8, flash_mult=2.0)
+        wave_tracker = WaveRegimeTracker(
+            cooldown_trading_days=5,
+            weekly_wave_mult=2.5,
+            confirm_10d_mult=3.5,
+            flash_mult=2.0,
+        )
         last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
         buy_streak = 0
         sell_streak = 0
         daily_logs_all: dict[str, dict[str, Any]] = {}
+        prev_processed_date: str | None = None
 
         def _trading_day_gap(d1: str, d2: str) -> int:
             if d1 in cal_date_to_idx and d2 in cal_date_to_idx:
@@ -1672,6 +1678,29 @@ class NationalTeamAnalyzer:
             day_rows = enriched_by_date[d]
             if len(day_rows) < 5:
                 continue
+
+            # 固定交易日历槽位对齐：若相邻两个处理日之间存在中间交易日缺数（且非稀疏跨月断档），补入 verified=False 占位槽，严禁借老日凑满 5/10 日
+            if prev_processed_date is not None and _days_between(prev_processed_date, d) <= 25:
+                p_idx = cal_date_to_idx.get(prev_processed_date)
+                c_idx = cal_date_to_idx.get(d)
+                if p_idx is not None and c_idx is not None and c_idx > p_idx + 1:
+                    for miss_d in trading_calendar[p_idx + 1 : c_idx]:
+                        rolling_F_slots.append(None)
+                        rolling_core_F_slots.append(None)
+                        rolling_r_ff_slots.append(None)
+                        buy_streak = 0
+                        sell_streak = 0
+                        if enable_wave_regime:
+                            wave_tracker.commit_day(
+                                trade_date=miss_d,
+                                data_stage="MISSING",
+                                F_center_raw=None,
+                                T_m=12.0,
+                                T_s=30.0,
+                                final_direction="MISSING",
+                                wave_regime={},
+                            )
+            prev_processed_date = d
 
             # 1. 严格逐代码完备性门控（零前视 PIT：优先精确停牌日期匹配，无显式日期时缩窄为 0~3 交易日且 <=7 自然日，绝不窥视未来复牌日）
             row_by_code = {r["code"]: r for r in day_rows}
@@ -1946,6 +1975,7 @@ class NationalTeamAnalyzer:
                     F_min_raw=F_min_raw if data_stage == "VERIFIED" else None,
                     F_max_raw=F_max_raw if data_stage == "VERIFIED" else None,
                     r_ff_yi=r_ff_val_today,
+                    scen_sums=tot_scen_sums if (data_stage == "VERIFIED" and has_flow_rows) else None,
                 )
                 if enable_wave_regime
                 else None
@@ -1990,19 +2020,28 @@ class NationalTeamAnalyzer:
                 grid_keys=grid_keys,
                 center_key=center_key,
                 wave_context=wave_context,
+                scen_sums_raw=tot_scen_sums if has_flow_rows else None,
             )
-            wave_tracker.commit_day(
-                trade_date=d,
-                data_stage=data_stage,
-                F_center_raw=F_center_raw,
-                T_m=T_m,
-                T_s=T_s,
-                final_direction=log_obj["verdict_code"],
-                wave_regime=(log_obj.get("meta") or {}).get("wave_regime") or {},
-                F_min_raw=F_min_raw,
-                F_max_raw=F_max_raw,
-                r_ff_yi=r_ff_val_today,
-            )
+            dl_meta = (log_obj.get("meta") or {}).get("direction_layer") or {}
+            day_slot_to_commit = dl_meta.pop("day_slot", None) if isinstance(dl_meta, dict) else None
+            if enable_wave_regime:
+                wave_tracker.commit_day(
+                    trade_date=d,
+                    data_stage=data_stage,
+                    F_center_raw=F_center_raw,
+                    T_m=T_m,
+                    T_s=T_s,
+                    final_direction=log_obj["verdict_code"],
+                    wave_regime=(log_obj.get("meta") or {}).get("wave_regime") or {},
+                    F_min_raw=F_min_raw,
+                    F_max_raw=F_max_raw,
+                    r_ff_yi=r_ff_val_today,
+                    scen_sums=tot_scen_sums if (data_stage == "VERIFIED" and has_flow_rows) else None,
+                    has_conflict=bool(dl_meta.get("conflict_reasons")),
+                    conflict_reasons=dl_meta.get("conflict_reasons") or [],
+                    core_sync=dl_meta.get("core_sync") or {},
+                    day_slot=day_slot_to_commit,
+                )
             daily_logs_all[d] = log_obj
 
         if target_dates:
@@ -2063,6 +2102,7 @@ class NationalTeamAnalyzer:
         grid_keys: list[str],
         center_key: str,
         wave_context: dict[str, Any] | None = None,
+        scen_sums_raw: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         # 基准与严格因果 60 日位置
         sh_bm = benchmarks.get("000001") or {}
@@ -2642,6 +2682,7 @@ class NationalTeamAnalyzer:
             hs300_pct=market_pct,
             index_flows=index_flows,
             wave_context=wave_context,
+            scen_sums_raw=scen_sums_raw,
         )
         decision = direction_layer["decision"]
         final_verdict_code = decision["final_direction"]
@@ -2674,8 +2715,8 @@ class NationalTeamAnalyzer:
         )
 
         meta = {
-            "estimator_version": "v4.3.0",
-            "engine_revision": "v4.3.0",
+            "estimator_version": "v4.4.0",
+            "engine_revision": "v4.4.0",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2702,9 +2743,17 @@ class NationalTeamAnalyzer:
             "final_direction": final_verdict_code,
             "final_direction_label": final_verdict_label,
             "alert_kind": decision["alert_kind"],
+            "alert_transition_eligible": decision.get("alert_transition_eligible", False),
+            "episode_id": decision.get("episode_id"),
+            "wave_transition": decision.get("wave_transition", "NONE"),
+            "trend_phase": decision.get("trend_phase", "NEUTRAL"),
+            "trend_phase_label": decision.get("trend_phase_label", ""),
             "official_scope_status": decision["official_scope_status"],
             "decision": decision,
             "wave_regime": direction_layer["wave_regime"],
+            "window_5": direction_layer["window_5"],
+            "window_10": direction_layer["window_10"],
+            "daily_event": direction_layer["daily_event"],
             "evidence_tier": direction_layer["evidence_tier"],
             "evidence_badge": direction_layer["evidence_badge"],
             "direction_layer": direction_layer,
@@ -2861,9 +2910,9 @@ class NationalTeamAnalyzer:
         if verdict_code == "WAVE_PULLBACK":
             wr = dl.get("wave_regime") or {}
             reg_lbl = wr.get("regime_label") or "波段背景"
-            why = wr.get("anti_whipsaw_reason") or "单日反向脉冲暂按波段内回吐/反抽观察，待次日延续确认"
+            why = wr.get("anti_whipsaw_reason") or "单日反向资金脉冲，窗口主方向尚待延续确认"
             return (
-                f"【{reg_lbl} · 波段内回吐/待确认】当日估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，"
+                f"【{reg_lbl} · 反向脉冲待确认】当日估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，"
                 f"全池 {total_net:+.1f}亿；{why}{l2_txt}{tail_txt}。{rev_txt}"
             )
         if verdict_code == "ISOLATED_FLOW":
@@ -2891,15 +2940,24 @@ class NationalTeamAnalyzer:
             return f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，暂不作单边定性；全池净申赎 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
 
         wr_d = dl.get("wave_regime") or {}
+        w5_d = wr_d.get("window_5") or {}
+        w10_d = wr_d.get("window_10") or {}
         tm_code = str(wr_d.get("trigger_mode") or "")
         tm_map = {
-            "WEEKLY_WAVE": f"【滚动5日周度波段确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
-            "FLASH_EXTREME": "【单日极端突击急报】",
-            "WEEKLY_WAVE_AND_FLASH": f"【周度波段+单日突击共振 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+            "WEEKLY_WAVE": f"【近5日主波段 · 累计 {wr_d.get('cum5_yi', 0):+.1f}亿 ({w5_d.get('valid_days', 5)}/5)】",
+            "TREND_CONFIRMED_10D": f"【10日中期确认 · 5日 {wr_d.get('cum5_yi', 0):+.1f}亿 / 10日 {wr_d.get('cum10_yi', 0):+.1f}亿】",
+            "FLASH_EXTREME": "【1日极端突击急报】",
+            "WEEKLY_WAVE_AND_FLASH": f"【5日主波段+1日突击共振 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
             "FLASH_OFFICIAL": "【官宣匹配急报】",
-            "WAVE_REVERSAL": f"【连续2日波段切换确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+            "WAVE_REVERSAL": f"【5日波段反转确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
         }
         tm_prefix = tm_map.get(tm_code, "")
+        tp_lbl = wr_d.get("trend_phase_label") or ""
+        w10_note = (
+            f"；10日累计 {wr_d.get('cum10_yi', 0):+.1f}亿({w10_d.get('valid_days', 0)}/10，{tp_lbl})"
+            if w10_d.get("valid_days") and tp_lbl
+            else ""
+        )
 
         streak_txt = ""
         if streak_info.get("buy_streak", 0) >= 3:
@@ -2908,6 +2966,6 @@ class NationalTeamAnalyzer:
             streak_txt = f"；已连卖 {streak_info['sell_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
 
         return (
-            f"{tm_prefix}国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
-            f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
+            f"{tm_prefix}当日国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
+            f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{w10_note}{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
         )

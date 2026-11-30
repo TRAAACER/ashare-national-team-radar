@@ -630,17 +630,17 @@ class SyncService:
                     elif now.hour > 15 or (now.hour == 15 and now.minute >= 15):
                         today_needed = today_stage is None
 
-                # v4.x -> v4.2.0 升级自动迁移检测：即使主池日志已 VERIFIED，若精选对照池未回填或日志引擎版本过旧，禁止静默跳过！
-                ctl_stats = self.db.get_control_pool_coverage_stats()
+                # v4.x -> v4.4.0 升级自动迁移检测：同时校验全库对照覆盖与近 10 个交易日对照完整性，以及引擎版本号
+                recent_ctl_dates = check_dates[-10:] if check_dates else []
+                ctl_stats = self.db.get_control_pool_coverage_stats(recent_dates=recent_ctl_dates)
                 ctl_map_cfg = get_control_etf_map(self.cfg)
-                needs_ctl_upgrade_backfill = (
-                    bool(ctl_map_cfg)
-                    and len(check_dates) >= 10
-                    and ctl_stats["control_days"] < min(20, max(5, len(check_dates) // 2))
+                needs_ctl_upgrade_backfill = bool(ctl_map_cfg) and len(check_dates) >= 10 and (
+                    ctl_stats["control_days"] < min(20, max(5, len(check_dates) // 2))
+                    or ctl_stats.get("recent_control_days", 0) < min(len(recent_ctl_dates), 8)
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.3.0"
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.4.0"
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -668,7 +668,7 @@ class SyncService:
                     health_alerted = self._dispatch_health_alert(settings, now)
                     msg = f"数据已是最新（核实至 {latest_market_date}），跳过重复抓取" + (
                         f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else (
-                            "（已自动升级至 v4.1.1 终判引擎重算）" if needs_engine_recompute else (
+                            "（已自动升级至 v4.4.0 三速引擎重算）" if needs_engine_recompute else (
                                 "（已例行检查底牌）" if did_h else ""
                             )
                         )
@@ -1123,6 +1123,7 @@ class SyncService:
         auto_cal = bool(settings.get("auto_calibrate_thresholds", True))
         fallback_alert_yi = float(settings.get("alert_flow_yi", 150.0))
         daily_summary_on = bool(settings.get("notify_daily_summary", False))
+        wave_daily_repeat = bool(settings.get("notify_wave_daily_repeat", False))
         port = int(settings.get("server_port", 18688))
 
         alerts_to_send: list[tuple[str, dict[str, Any], str, str, str]] = []
@@ -1149,6 +1150,9 @@ class SyncService:
             nt_high = log.get("nt_est_high_yi")
             meta = log.get("meta") if isinstance(log.get("meta"), dict) else {}
             dl = meta.get("direction_layer") if isinstance(meta.get("direction_layer"), dict) else {}
+            wr = meta.get("wave_regime") if isinstance(meta.get("wave_regime"), dict) else (
+                dl.get("wave_regime") if isinstance(dl.get("wave_regime"), dict) else {}
+            )
             decision = (
                 meta.get("decision")
                 if isinstance(meta.get("decision"), dict)
@@ -1175,6 +1179,27 @@ class SyncService:
             )
             ev_badge_lbl = str((decision.get("evidence_badge") or meta.get("evidence_badge") or {}).get("label") or "")
             alert_kind = str(decision.get("alert_kind") or dl.get("alert_kind") or "")
+            episode_id = decision.get("episode_id") or meta.get("episode_id") or wr.get("episode_id")
+            wave_transition = str(
+                decision.get("wave_transition") or meta.get("wave_transition") or wr.get("wave_transition") or "NONE"
+            )
+            daily_ev = (
+                decision.get("daily_event")
+                or meta.get("daily_event")
+                or wr.get("daily_event")
+                or {}
+            )
+            has_trans_flag = (
+                "alert_transition_eligible" in decision
+                or "alert_transition_eligible" in meta
+                or "alert_transition_eligible" in wr
+            )
+            trans_eligible = bool(
+                decision.get(
+                    "alert_transition_eligible",
+                    meta.get("alert_transition_eligible", wr.get("alert_transition_eligible", True)),
+                )
+            )
 
             not_cross_zero = (
                 nt_low is not None
@@ -1182,7 +1207,7 @@ class SyncService:
                 and not (float(nt_low) < 0.0 < float(nt_high))
             )
 
-            # 统一终判告警路由（严格服从 Layer 2 终判契约：CONFLICT 绝不发单边买卖标题；新通道候选发独立候选提醒）
+            # 统一终判告警路由（CONFLICT 绝不发单边买卖标题；独立 1 日极端/官宣急报不受静默拦截；波段默认按状态变化去重）
             if final_dir in ("CONFLICT", "UNCERTAIN") or ev_tier == "CONFLICT":
                 dedup_key = f"{d}:CONFLICT"
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
@@ -1205,8 +1230,19 @@ class SyncService:
                 alerts_to_send.append((dedup_key, log, "ANOMALY_NEW_CHANNEL", final_label, alert_title))
                 continue
 
+            # 独立 1 日极端异动 / 官宣急报事件（含波段内反向极端异动，绝不被 WAVE_PULLBACK 静默吞没）
+            if alert_kind == "flash_event" and isinstance(daily_ev, dict) and daily_ev.get("active"):
+                dedup_key = f"{d}:FLASH"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                ev_lbl = str(daily_ev.get("label") or final_label)
+                prefix = "反向极端资金异动 · 转向观察" if daily_ev.get("is_counter_wave") else ev_lbl
+                alert_title = f"【{prefix}】{d} (1日独立急报)"
+                alerts_to_send.append((dedup_key, log, final_dir, ev_lbl, alert_title))
+                continue
+
             if final_dir in ("WAVE_PULLBACK", "ISOLATED_FLOW", "STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE", "QUIET"):
-                dedup_key = f"{d}:{stage}"
+                dedup_key = f"{d}:DAILY_SUMMARY"
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue
                 if daily_summary_on:
@@ -1214,27 +1250,43 @@ class SyncService:
                     alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
                 continue
 
-            # 有效单边方向 / 调仓信号（v4.3.0 双速确认后的 BUY/SELL 均满足周度波段或单日急报门槛，统一触发弹窗）
-            dedup_key = f"{d}:{stage}"
-            if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
-                continue
+            # 有效单边方向 / 调仓信号：默认仅波段状态变化弹窗（WAVE_ENTER / WAVE_REVERSAL / TREND_CONFIRMED_10D / FLASH）
             is_anomaly = (
                 alert_kind == "directional"
                 or final_dir in ("STRONG_BUY", "MODERATE_BUY", "STRONG_SELL", "MODERATE_SELL", "ROTATION")
                 or (nt_mid is not None and abs(float(nt_mid)) >= alert_flow_yi and not_cross_zero)
             )
-            if is_anomaly or daily_summary_on:
-                tm_code = str(decision.get("trigger_mode") or (meta.get("wave_regime") or {}).get("trigger_mode") or "")
+            should_fire_dir = is_anomaly and (wave_daily_repeat or (not has_trans_flag) or trans_eligible)
+
+            if should_fire_dir:
+                if (
+                    not wave_daily_repeat
+                    and episode_id
+                    and wave_transition in ("WAVE_ENTER", "WAVE_REVERSAL", "TREND_CONFIRMED_10D")
+                ):
+                    dedup_key = f"ep:{episode_id}:{wave_transition}"
+                else:
+                    dedup_key = f"{d}:{stage}"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                tm_code = str(decision.get("trigger_mode") or wr.get("trigger_mode") or "")
                 tm_short = {
-                    "WEEKLY_WAVE": "周度波段",
-                    "FLASH_EXTREME": "单日突击急报",
-                    "WEEKLY_WAVE_AND_FLASH": "周度+突击共振",
+                    "WEEKLY_WAVE": "5日波段启动" if wave_transition == "WAVE_ENTER" else "5日主波段",
+                    "TREND_CONFIRMED_10D": "10日中期确认升级",
+                    "FLASH_EXTREME": "1日极端急报",
+                    "WEEKLY_WAVE_AND_FLASH": "5日波段+1日突击共振",
                     "FLASH_OFFICIAL": "官宣急报",
-                    "WAVE_REVERSAL": "波段切换",
+                    "WAVE_REVERSAL": "5日波段反转",
                 }.get(tm_code, "")
                 suffix_parts = [p for p in (tm_short, ev_badge_lbl) if p]
                 ev_suffix = f" · {' / '.join(suffix_parts)}" if suffix_parts else ""
                 alert_title = f"【{final_label}】{d} (份额已核实{ev_suffix})"
+                alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
+            elif daily_summary_on:
+                dedup_key = f"{d}:DAILY_SUMMARY"
+                if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
+                    continue
+                alert_title = f"【波段延续日报 · {final_label}】{d} (份额已核实)"
                 alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
 
         if not alerts_to_send:

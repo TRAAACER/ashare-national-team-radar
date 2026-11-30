@@ -113,12 +113,15 @@ def test_ci_frozen_fixture_end_to_end_recompute_and_api(tmp_path: Path) -> None:
 
     st = client.get("/api/status").json()
     assert st["app_id"] == "GJDJK"
-    assert st["engine_revision"] == "v4.3.0"
+    assert st["engine_revision"] == "v4.4.0"
 
     dash_latest = client.get("/api/dashboard?days=60").json()
     latest_wr = ((dash_latest.get("latest") or {}).get("meta") or {}).get("wave_regime") or {}
     assert latest_wr.get("regime_code") in ("BUY_WAVE", "SELL_WAVE", "NEUTRAL")
-    assert "weekly_threshold_yi" in latest_wr and "flash_threshold_yi" in latest_wr
+    assert "weekly_threshold_yi" in latest_wr and "confirm_10d_threshold_yi" in latest_wr and "flash_threshold_yi" in latest_wr
+    assert isinstance(latest_wr.get("window_5"), dict)
+    assert isinstance(latest_wr.get("window_10"), dict)
+    assert isinstance(latest_wr.get("daily_event"), dict)
     radar = dash_latest.get("out_of_pool_radar") or {}
     assert radar.get("items"), "Expected non-empty out_of_pool_radar on latest fixture date"
     assert radar["items"][0]["delta_shares_yi"] is not None

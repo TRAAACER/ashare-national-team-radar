@@ -45,6 +45,7 @@ class SettingsUpdateRequest(BaseModel):
 
     notify_win_toast: bool | None = None
     notify_daily_summary: bool | None = None
+    notify_wave_daily_repeat: bool | None = None
     notify_announcements: bool | None = None
     notify_health_alerts: bool | None = None
     feishu_enabled: bool | None = None
@@ -95,7 +96,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.3.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.4.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -109,7 +110,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         st = sync_service.get_status()
         ai = get_autostart_info()
         st["app_id"] = "GJDJK"
-        st["engine_revision"] = "v4.3.0"
+        st["engine_revision"] = "v4.4.0"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -359,6 +360,10 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "沪深300涨跌(%)",
                     "最终方向定性",
                     "当前波段状态",
+                    "近5日累计(亿)",
+                    "近10日累计(亿)",
+                    "中期趋势阶段",
+                    "1日独立急报",
                     "证据等级",
                     "原始账面口径",
                     "异常信号强度",
@@ -375,7 +380,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             for it in items:
                 it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
                 ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
-                wr_lbl = (it_meta.get("wave_regime") or {}).get("regime_label") or ""
+                wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
+                wr_lbl = wr_obj.get("regime_label") or ""
+                tp_lbl = wr_obj.get("trend_phase_label") or it_meta.get("trend_phase_label") or ""
+                de_obj = it_meta.get("daily_event") if isinstance(it_meta.get("daily_event"), dict) else (wr_obj.get("daily_event") or {})
+                de_lbl = (de_obj.get("label") or "") if de_obj.get("active") else ""
                 acc_v = it_meta.get("accounting_verdict") or it.get("verdict_code") or ""
                 writer.writerow(
                     [
@@ -385,6 +394,10 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                         it.get("hs300_pct", ""),
                         _csv_safe_text(it.get("verdict_label", "")),
                         _csv_safe_text(wr_lbl),
+                        wr_obj.get("cum5_yi", ""),
+                        wr_obj.get("cum10_yi", ""),
+                        _csv_safe_text(tp_lbl),
+                        _csv_safe_text(de_lbl),
                         _csv_safe_text(ev_lbl),
                         _csv_safe_text(acc_v),
                         it.get("nt_confidence", ""),
@@ -407,7 +420,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.3.0)",
+            "# A股国家队动向每日监控日志 (v4.4.0)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
@@ -416,8 +429,18 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
             ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
             ev_tag = f" ｜ **证据等级**：{ev_lbl}" if ev_lbl else ""
-            wr_lbl = (it_meta.get("wave_regime") or {}).get("regime_label") or ""
+            wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
+            wr_lbl = wr_obj.get("regime_label") or ""
             wr_tag = f" ｜ **波段**：{wr_lbl}" if wr_lbl else ""
+            tp_lbl = wr_obj.get("trend_phase_label") or it_meta.get("trend_phase_label") or ""
+            c5_val = wr_obj.get("cum5_yi")
+            c10_val = wr_obj.get("cum10_yi")
+            tri_tag = (
+                f" ｜ **5日/10日**：{c5_val:+.1f}亿 / {c10_val:+.1f}亿"
+                + (f"（{tp_lbl}）" if tp_lbl else "")
+                if (c5_val is not None and c10_val is not None)
+                else ""
+            )
             nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
             nt_rng = (
                 f"{it['nt_est_mid_yi']:+.1f} 亿 [9情景 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}]"
@@ -426,7 +449,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
             hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
             lines.append(f"## {it['trade_date']} · {it.get('verdict_label', '')}（信号强度 {it.get('nt_confidence', 0):.0f}）")
-            lines.append(f"- **状态**：`{it['data_stage']}`{wr_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
+            lines.append(f"- **状态**：`{it['data_stage']}`{wr_tag}{tri_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
             if it.get("rotation_desc"):
                 lines.append(f"- **调仓路径**：{it['rotation_desc']}")
             lines.append(f"- **自动摘要**：{it.get('auto_summary', '')}")

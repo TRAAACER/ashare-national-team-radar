@@ -407,6 +407,7 @@ function renderHero(latest) {
     $("hero-verdict-pill").textContent = "首次数据回填中";
     $("hero-verdict-pill").className = "verdict-pill prelim";
     if ($("hero-wave-pill")) $("hero-wave-pill").classList.add("hidden");
+    if ($("hero-trispeed-bar")) $("hero-trispeed-bar").classList.add("hidden");
     if ($("hero-evidence-pill")) $("hero-evidence-pill").classList.add("hidden");
     if ($("hero-direction-strip")) $("hero-direction-strip").classList.add("hidden");
     if ($("hero-whipsaw-callout")) $("hero-whipsaw-callout").classList.add("hidden");
@@ -429,19 +430,61 @@ function renderHero(latest) {
       const daysTag = wr.regime_days && wr.regime_days >= 2 ? `·第${wr.regime_days}日` : "";
       const c5Tag = wr.cum5_yi !== null && wr.cum5_yi !== undefined ? `（5日 ${fmtSignedYi(wr.cum5_yi, 1)}）` : "";
       const tmLabels = {
-        WEEKLY_WAVE: "周度确认",
-        FLASH_EXTREME: "单日突击急报",
-        WEEKLY_WAVE_AND_FLASH: "周度+突击共振",
+        WEEKLY_WAVE: "5日主波段",
+        TREND_CONFIRMED_10D: "10日确认升级",
+        FLASH_EXTREME: "1日极端急报",
+        WEEKLY_WAVE_AND_FLASH: "5日+1日共振",
         FLASH_OFFICIAL: "官宣急报",
-        WAVE_REVERSAL: "波段切换",
+        FLASH_COUNTER_WAVE: "反向极端急报",
+        WAVE_REVERSAL: "波段反转确认",
       };
       const tmTxt = tmLabels[wr.trigger_mode] ? ` · ${tmLabels[wr.trigger_mode]}` : "";
       waveEl.classList.remove("hidden");
       waveEl.textContent = `${wr.regime_label}${daysTag}${c5Tag}${tmTxt}`;
       waveEl.className = `wave-pill ${wr.regime_tone || "neutral"}`;
-      waveEl.title = `双速门槛：周度5日 ±${wr.weekly_threshold_yi ?? "--"}亿 / 单日急报 ±${wr.flash_threshold_yi ?? "--"}亿 ｜ 近5日 ${fmtSignedYi(wr.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wr.cum10_yi, 1)} · 近20日 ${fmtSignedYi(wr.cum20_yi, 1)}`;
+      waveEl.title = `三速门槛：5日主线 ±${wr.weekly_threshold_yi ?? "--"}亿 (${wr.weekly_wave_mult ?? 2.5}×T_s) / 10日确认 ±${wr.confirm_10d_threshold_yi ?? "--"}亿 (${wr.confirm_10d_mult ?? 3.5}×T_s) / 1日急报 ±${wr.flash_threshold_yi ?? "--"}亿 ｜ 近5日 ${fmtSignedYi(wr.cum5_yi, 1)} · 近10日 ${fmtSignedYi(wr.cum10_yi, 1)} · 近20日 ${fmtSignedYi(wr.cum20_yi, 1)}`;
     } else {
       waveEl.classList.add("hidden");
+    }
+  }
+
+  // v4.4.0 三速独立状态条（5日主判断 / 10日中期趋势 / 1日独立急报）
+  const tsBar = $("hero-trispeed-bar");
+  if (tsBar) {
+    const w5 = wr?.window_5 || latest.meta?.window_5 || null;
+    const w10 = wr?.window_10 || latest.meta?.window_10 || null;
+    const de = wr?.daily_event || latest.meta?.daily_event || dec?.daily_event || null;
+    if (wr && w5 && latest.data_stage === "VERIFIED") {
+      tsBar.classList.remove("hidden");
+      const c5Tone = w5.direction === "BUY" ? "buy" : w5.direction === "SELL" ? "sell" : (w5.conflict_blocked || w5.rff_conflict ? "warn" : "neutral");
+      $("ts-cell-5d").className = `trispeed-cell ${c5Tone}`;
+      $("ts-5d-cov").textContent = `核实 ${w5.valid_days ?? "--"}/5 · 对照 ${w5.rff_valid_days ?? "--"}/5`;
+      $("ts-5d-val").textContent = `${w5.direction_label || "近5日"} ${fmtSignedYi(w5.cum_yi, 1)}`;
+      const w5Rng = (w5.cum_low_yi !== undefined && w5.cum_high_yi !== undefined)
+        ? `9路径 [${fmtSignedYi(w5.cum_low_yi, 1)} ~ ${fmtSignedYi(w5.cum_high_yi, 1)}]`
+        : "";
+      const w5Span = (w5.start_date && w5.end_date) ? `${w5.start_date.slice(5)}~${w5.end_date.slice(5)}` : "";
+      $("ts-5d-sub").textContent = [w5Span, w5Rng, w5.conflict_review_note || ""].filter(Boolean).join(" · ");
+
+      const c10Tone = w10?.direction === "BUY" ? "buy" : w10?.direction === "SELL" ? "sell" : (w10?.conflict_blocked || w10?.rff_conflict ? "warn" : "neutral");
+      $("ts-cell-10d").className = `trispeed-cell ${c10Tone}`;
+      $("ts-10d-cov").textContent = w10 ? `核实 ${w10.valid_days ?? "--"}/10 · 对照 ${w10.rff_valid_days ?? "--"}/10` : "--";
+      $("ts-10d-val").textContent = w10 ? `${w10.direction_label || "近10日"} ${fmtSignedYi(w10.cum_yi, 1)}` : "--";
+      $("ts-10d-sub").textContent = wr.trend_phase_label || (w10?.start_date ? `${w10.start_date.slice(5)}~${w10.end_date.slice(5)}` : "--");
+
+      const c1Tone = de?.active
+        ? (de.is_counter_wave ? "warn" : (de.direction === "BUY" ? "buy" : "sell"))
+        : "neutral";
+      $("ts-cell-1d").className = `trispeed-cell ${c1Tone}`;
+      $("ts-1d-cov").textContent = de?.multiple_ts !== null && de?.multiple_ts !== undefined
+        ? `${Number(de.multiple_ts) >= 0 ? "+" : ""}${Number(de.multiple_ts).toFixed(2)}×强线`
+        : "常态";
+      $("ts-1d-val").textContent = de?.active ? (de.label || "单日急报") : `当日 ${fmtSignedYi(latest.nt_est_mid_yi, 1)}（无急报）`;
+      $("ts-1d-sub").textContent = de?.active
+        ? (de.is_counter_wave ? "与5日主波段反向 · 转向观察" : "独立1日事件触发")
+        : `急报门槛 ±${wr.flash_threshold_yi ?? "--"}亿`;
+    } else {
+      tsBar.classList.add("hidden");
     }
   }
   const evBadge = dec?.evidence_badge || dl?.evidence_badge || latest.meta?.evidence_badge || null;
@@ -1672,6 +1715,7 @@ function readSettingsForm() {
     backfill_days: Number($("set-backfill-days").value) || 1250,
     notify_health_alerts: $("set-health-notify") ? $("set-health-notify").checked : true,
     notify_daily_summary: $("set-daily-summary").checked,
+    notify_wave_daily_repeat: $("set-wave-daily-repeat") ? $("set-wave-daily-repeat").checked : false,
     notify_announcements: $("set-ann-notify").checked,
     auto_calibrate_thresholds: $("set-auto-calibrate").checked,
     scale_bs_pct: state.scaleBsPct,
@@ -1719,6 +1763,9 @@ async function loadSettings() {
     }
     $("set-backfill-days").value = s.backfill_days ?? 1250;
     $("set-daily-summary").checked = !!s.notify_daily_summary;
+    if ($("set-wave-daily-repeat")) {
+      $("set-wave-daily-repeat").checked = !!s.notify_wave_daily_repeat;
+    }
     $("set-ann-notify").checked = s.notify_announcements !== false;
     $("set-auto-calibrate").checked = s.auto_calibrate_thresholds !== false;
     state.scaleBsPct = Number(s.scale_bs_pct ?? 0.65);

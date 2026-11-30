@@ -509,8 +509,8 @@ def test_p0_5_outbox_retry_on_failure_and_cross_process_lease(tmp_path: Path) ->
         sent1 = svc._dispatch_daily_alerts(["2026-11-19"], settings)
     assert sent1 == ["2026-11-19"]
     assert set(calls[0]) == {"win_toast", "feishu"}
-    assert db.is_channel_sent("2026-11-19:VERIFIED", "win_toast") is True
-    assert db.is_channel_sent("2026-11-19:VERIFIED", "feishu") is False
+    assert db.is_channel_sent("ep:BUY:2026-11-19:WAVE_ENTER", "win_toast") is True
+    assert db.is_channel_sent("ep:BUY:2026-11-19:WAVE_ENTER", "feishu") is False
 
     # 第 2 次：只应重试失败的 feishu，不能重复弹窗 win_toast
     def fake_dispatch_second(
@@ -528,7 +528,7 @@ def test_p0_5_outbox_retry_on_failure_and_cross_process_lease(tmp_path: Path) ->
         sent2 = svc._dispatch_daily_alerts(["2026-11-19"], settings)
     assert sent2 == ["2026-11-19"]
     assert calls[1] == ["feishu"]
-    assert db.is_channel_sent("2026-11-19:VERIFIED", "feishu") is True
+    assert db.is_channel_sent("ep:BUY:2026-11-19:WAVE_ENTER", "feishu") is True
 
     # 第 3 次：全通道均已送达，不再触发发送
     with patch("src.sync_service.dispatch_notification") as mock_disp3:

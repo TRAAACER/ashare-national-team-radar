@@ -87,6 +87,10 @@ def _eval_step(
         F_min_raw=f_min,
         F_max_raw=f_max,
         r_ff_yi=r_ff_val,
+        has_conflict=bool(res.get("conflict_reasons")),
+        conflict_reasons=res.get("conflict_reasons") or [],
+        core_sync=res.get("core_sync") or {},
+        day_slot=res.get("day_slot"),
     )
     return res
 
@@ -94,57 +98,66 @@ def _eval_step(
 def test_v420_single_day_pullback_in_buy_wave_zero_next_day_flip() -> None:
     """增持波段内单日温和/中等流出不得隔日翻脸，应标 WAVE_PULLBACK 且 alert_kind='none'，次日恢复买入无缝延续."""
     tr = WaveRegimeTracker(cooldown_trading_days=5)
-    days = _biz_days(date(2026, 11, 18), 5)
+    days = _biz_days(date(2026, 11, 13), 7)
 
-    r1 = _eval_step(tr, trade_date=days[0], verdict_code="STRONG_BUY", F_center=180.0)
-    r2 = _eval_step(tr, trade_date=days[1], verdict_code="STRONG_BUY", F_center=420.0)
+    # 先建立完整 5 日槽位的 BUY_WAVE（T_s=65, 2.5*T_s=162.5）
+    _eval_step(tr, trade_date=days[0], verdict_code="QUIET", F_center=10.0)
+    _eval_step(tr, trade_date=days[1], verdict_code="QUIET", F_center=10.0)
+    _eval_step(tr, trade_date=days[2], verdict_code="QUIET", F_center=10.0)
+    r1 = _eval_step(tr, trade_date=days[3], verdict_code="STRONG_BUY", F_center=180.0)
+    r2 = _eval_step(tr, trade_date=days[4], verdict_code="STRONG_BUY", F_center=420.0)
     assert r1["direction_code"] == "STRONG_BUY"
     assert r2["direction_code"] == "STRONG_BUY"
     assert r2["wave_regime"]["regime_code"] == "BUY_WAVE"
 
-    # Day 3: 类似 2026-11-24 的波段内单日回吐 (-50亿) -> 必须拦为 WAVE_PULLBACK
-    r3 = _eval_step(tr, trade_date=days[2], verdict_code="MODERATE_SELL", F_center=-50.0)
+    # Day 5: 类似 2026-11-24 的波段内单日反向脉冲 (-50亿) -> 必须拦为 WAVE_PULLBACK 且不误用“做市商库存回吐”措辞
+    r3 = _eval_step(tr, trade_date=days[5], verdict_code="MODERATE_SELL", F_center=-50.0)
     assert r3["direction_code"] == "WAVE_PULLBACK"
     assert r3["decision"]["alert_kind"] == "none"
     assert r3["wave_regime"]["regime_code"] == "BUY_WAVE"
     assert r3["wave_regime"]["anti_whipsaw_applied"] is True
-    assert "回吐" in r3["direction_label"]
+    assert "脉冲" in r3["direction_label"]
+    assert "做市商库存回吐" not in r3["wave_regime"]["anti_whipsaw_reason"]
 
-    # Day 4: 恢复强买 (+350亿) -> 直接确认 STRONG_BUY
-    r4 = _eval_step(tr, trade_date=days[3], verdict_code="STRONG_BUY", F_center=350.0)
+    # Day 6: 恢复强买 (+350亿) -> 直接确认 STRONG_BUY
+    r4 = _eval_step(tr, trade_date=days[6], verdict_code="STRONG_BUY", F_center=350.0)
     assert r4["direction_code"] == "STRONG_BUY"
     assert r4["decision"]["alert_kind"] == "directional"
     assert r4["wave_regime"]["regime_code"] == "BUY_WAVE"
 
 
 def test_v420_two_day_confirmed_wave_reversal() -> None:
-    """连续 2 个交易日反向强推且扭转 5 日累计或合计 >= 1.8*T_s 时，第 2 日允许真实波段切换."""
+    """5日波段内单日中等反向先标 WAVE_PULLBACK，待完整 5 日反向窗口独立达标后才确认波段反转."""
     tr = WaveRegimeTracker(cooldown_trading_days=5)
-    days = _biz_days(date(2026, 11, 10), 4)
+    days = _biz_days(date(2026, 11, 2), 11)
 
-    # Day 0 单日极端突击买入 (+140亿 >= 2.0*65) -> 立即触发 FLASH_EXTREME STRONG_BUY
-    r0 = _eval_step(tr, trade_date=days[0], verdict_code="STRONG_BUY", F_center=140.0)
-    assert r0["direction_code"] == "STRONG_BUY"
-    assert r0["wave_regime"]["trigger_mode"] in ("FLASH_EXTREME", "WEEKLY_WAVE_AND_FLASH")
+    # 先确立 5 日 BUY_WAVE
+    for i in range(4):
+        _eval_step(tr, trade_date=days[i], verdict_code="QUIET", F_center=10.0)
+    r_enter = _eval_step(tr, trade_date=days[4], verdict_code="STRONG_BUY", F_center=180.0)
+    assert r_enter["direction_code"] == "STRONG_BUY"
+    assert r_enter["wave_regime"]["regime_code"] == "BUY_WAVE"
 
-    # Day 1 反向卖出 (-90亿): 未达 3*T_s，先拦截为 WAVE_PULLBACK
-    r1 = _eval_step(tr, trade_date=days[1], verdict_code="STRONG_SELL", F_center=-90.0)
+    # Day 5: 单日中等反向卖出 (-90亿, 未达 2*T_s=130) -> 拦为 WAVE_PULLBACK，5日波段不翻脸
+    r1 = _eval_step(tr, trade_date=days[5], verdict_code="STRONG_SELL", F_center=-90.0)
     assert r1["direction_code"] == "WAVE_PULLBACK"
     assert r1["wave_regime"]["pending_reversal_dir"] == "sell"
-    assert r1["wave_regime"]["pending_reversal_days"] == 1
+    assert r1["wave_regime"]["regime_code"] == "BUY_WAVE"
 
-    # Day 2 延续卖出 (-95亿): 连续第 2 日反向且 cum5 = 140 - 90 - 95 = -45 < 0 -> 确认转卖 STRONG_SELL!
-    r2 = _eval_step(tr, trade_date=days[2], verdict_code="STRONG_SELL", F_center=-95.0)
-    assert r2["direction_code"] == "STRONG_SELL"
-    assert r2["decision"]["alert_kind"] == "directional"
-    assert "WAVE_REVERSAL_CONFIRMED" in r2["reason_codes"]
-    assert r2["wave_regime"]["regime_code"] == "SELL_WAVE"
+    # Day 6~9: 连续反向卖出累计打穿 -2.5*65 = -162.5 亿 -> 完整反向 5 日窗口独立确认转卖！
+    _eval_step(tr, trade_date=days[6], verdict_code="MODERATE_SELL", F_center=-60.0)
+    _eval_step(tr, trade_date=days[7], verdict_code="MODERATE_SELL", F_center=-60.0)
+    _eval_step(tr, trade_date=days[8], verdict_code="MODERATE_SELL", F_center=-60.0)
+    r_rev = _eval_step(tr, trade_date=days[9], verdict_code="STRONG_SELL", F_center=-95.0)
+    assert r_rev["direction_code"] == "STRONG_SELL"
+    assert r_rev["decision"]["alert_kind"] == "directional"
+    assert r_rev["wave_regime"]["regime_code"] == "SELL_WAVE"
 
-    # Day 3 若立刻隔日反抽买入 (+110亿，未破3*T_s): 不得隔日翻脸，且标签必须准确提示「反向买入脉冲待确认」而非「回吐」
-    r3 = _eval_step(tr, trade_date=days[3], verdict_code="STRONG_BUY", F_center=110.0)
+    # Day 10: 转卖后隔日普通反抽 (+90亿, 未达急报线): 不得隔日翻脸，标 WAVE_PULLBACK 且不含“回吐”
+    r3 = _eval_step(tr, trade_date=days[10], verdict_code="STRONG_BUY", F_center=90.0)
     assert r3["direction_code"] == "WAVE_PULLBACK"
     assert "回吐" not in r3["direction_label"]
-    assert "反向" in r3["direction_label"] or "反抽" in r3["direction_label"]
+    assert "反向" in r3["direction_label"]
 
 
 def test_v420_official_event_immediate_override_zero_lag() -> None:
@@ -175,54 +188,72 @@ def test_v420_official_event_immediate_override_zero_lag() -> None:
 
 
 def test_v420_isolated_single_day_moderate_in_neutral_downgraded() -> None:
-    """v4.3.0 双速门控：未形成5日周度波段(1.8*T_s)且未达急报线(2.0*T_s)的单日波动降级静默，累计达周度波段后自动确认并弹窗."""
+    """v4.4.0 三速门控：未满5日或未达5日主线(2.5*T_s)且未达急报线(2.0*T_s)的单日脉冲降级静默，完整5日达标后自动确认并弹窗."""
     tr = WaveRegimeTracker(cooldown_trading_days=5)
-    days = _biz_days(date(2024, 11, 4), 4)
+    days = _biz_days(date(2024, 11, 1), 6)
 
+    # 预热前2日平静
     _eval_step(tr, trade_date=days[0], verdict_code="QUIET", F_center=0.0)
-    # Day 1: 单日 +45亿（<2*65=130），cum5=+45亿（<1.8*65=117）-> 降级 ISOLATED_FLOW 静默
-    r1 = _eval_step(tr, trade_date=days[1], verdict_code="MODERATE_BUY", F_center=45.0)
+    _eval_step(tr, trade_date=days[1], verdict_code="QUIET", F_center=0.0)
+    # Day 2: 单日 +45亿（<2*65=130），窗口仅3/5 -> 降级 ISOLATED_FLOW 静默
+    r1 = _eval_step(tr, trade_date=days[2], verdict_code="MODERATE_BUY", F_center=45.0)
     assert r1["direction_code"] == "ISOLATED_FLOW"
     assert "NO_WEEKLY_WAVE_SUPPORT" in r1["reason_codes"]
     assert r1["decision"]["alert_kind"] == "none"
 
-    # Day 2: 再买 +45亿，cum5=+90亿 仍未达 117亿 -> 仍静默观察
-    r2 = _eval_step(tr, trade_date=days[2], verdict_code="MODERATE_BUY", F_center=45.0)
+    # Day 3: 再买 +45亿，窗口 4/5 且累计 +90亿 < 162.5亿 -> 仍静默观察
+    r2 = _eval_step(tr, trade_date=days[3], verdict_code="MODERATE_BUY", F_center=45.0)
     assert r2["direction_code"] == "ISOLATED_FLOW"
     assert r2["decision"]["alert_kind"] == "none"
 
-    # Day 3: 连续第3日温和买 +45亿，cum5=+135亿 >= 117亿 -> 周度波段确立！确认 MODERATE_BUY 且触发弹窗！
-    r3 = _eval_step(tr, trade_date=days[3], verdict_code="MODERATE_BUY", F_center=45.0)
-    assert r3["direction_code"] == "MODERATE_BUY"
-    assert r3["wave_regime"]["regime_code"] == "BUY_WAVE"
-    assert r3["wave_regime"]["trigger_mode"] == "WEEKLY_WAVE"
-    assert r3["decision"]["alert_kind"] == "directional"
+    # Day 4: 完整第5日再买 +45亿，cum5=+135亿 仍低于 2.5*65=162.5亿 -> 仍静默过滤低噪
+    r3 = _eval_step(tr, trade_date=days[4], verdict_code="MODERATE_BUY", F_center=45.0)
+    assert r3["direction_code"] == "ISOLATED_FLOW"
+    assert r3["decision"]["alert_kind"] == "none"
+
+    # Day 5: 完整5日再买 +45亿，cum5=+180亿 >= 162.5亿 -> 5日主波段确立！确认 MODERATE_BUY 且 WAVE_ENTER 弹窗！
+    r4 = _eval_step(tr, trade_date=days[5], verdict_code="MODERATE_BUY", F_center=45.0)
+    assert r4["direction_code"] == "MODERATE_BUY"
+    assert r4["wave_regime"]["regime_code"] == "BUY_WAVE"
+    assert r4["wave_regime"]["wave_transition"] == "WAVE_ENTER"
+    assert r4["wave_regime"]["trigger_mode"] == "WEEKLY_WAVE"
+    assert r4["decision"]["alert_kind"] == "directional"
+    assert r4["decision"]["alert_transition_eligible"] is True
 
 
 def test_v420_sparse_gap_auto_reset() -> None:
-    """日历断档 > 25 天时自动重置波段记忆，避免稀疏夹具跨月跨窗污染."""
+    """日历断档 > 25 天时自动重置波段记忆并清空槽位历史，避免稀疏夹具跨月跨窗污染."""
     tr = WaveRegimeTracker(cooldown_trading_days=5)
-    _eval_step(tr, trade_date="2024-02-07", verdict_code="STRONG_BUY", F_center=300.0)
+    days_feb = _biz_days(date(2024, 2, 1), 5)
+    for i in range(4):
+        _eval_step(tr, trade_date=days_feb[i], verdict_code="QUIET", F_center=10.0)
+    _eval_step(tr, trade_date=days_feb[4], verdict_code="STRONG_BUY", F_center=300.0)
     assert tr.regime_code == "BUY_WAVE"
+    assert len(tr.slot_history) == 5
 
-    # 跨越 60 天后出现单日极端强卖 (-140亿 >= 2.0*65)，不应被 2 个月前的增持波段拦截
+    # 跨越 60 天后出现单日极端强卖 (-140亿 >= 2.0*65)，不应被 2 个月前的增持波段拦截，且历史槽位必须已清空
     r_far = _eval_step(tr, trade_date="2024-04-15", verdict_code="STRONG_SELL", F_center=-140.0)
     assert r_far["direction_code"] == "STRONG_SELL"
     assert r_far["wave_regime"]["anti_whipsaw_applied"] is False
+    assert r_far["wave_regime"]["window_5"]["valid_days"] == 1
+    assert r_far["wave_regime"]["cum5_yi"] == -140.0
 
 
 def test_v430_cum5_rff_conflict_blocks_weekly_wave_and_mon_fri_schedule() -> None:
-    """v4.3.0: 近5日 R_ff 与累计净额严重反号时拦截周度波段；Win11 计划任务严格使用周一至周五触发器."""
+    """v4.4.0: 近5日 R_ff 与累计净额严重反号时拦截5日主波段；Win11 计划任务严格使用周一至周五触发器."""
     tr = WaveRegimeTracker(cooldown_trading_days=5)
-    days = _biz_days(date(2024, 10, 14), 3)
-    # 连续3日各买 +50亿（cum5=+150亿 >= 117亿），但前2日对照 R_ff 深度为负 (-120亿)，5日 R_ff 总体剧烈反号
-    _eval_step(tr, trade_date=days[0], verdict_code="MODERATE_BUY", F_center=50.0, r_ff_yi_override=-60.0)
-    _eval_step(tr, trade_date=days[1], verdict_code="MODERATE_BUY", F_center=50.0, r_ff_yi_override=-60.0)
-    r3 = _eval_step(tr, trade_date=days[2], verdict_code="MODERATE_BUY", F_center=50.0, r_ff_yi_override=10.0)
-    # cum5_rff = -110 <= -0.35*150 -> 5日对照冲突，绝不确认周度波段！
-    assert r3["wave_regime"]["cum5_rff_conflict"] is True
-    assert r3["direction_code"] == "ISOLATED_FLOW"
-    assert r3["decision"]["alert_kind"] == "none"
+    days = _biz_days(date(2024, 10, 14), 5)
+    # 完整5日累计 +200亿 >= 162.5亿，但前4日对照 R_ff 深度为负 (-160亿)，5日 R_ff 总体剧烈反号
+    _eval_step(tr, trade_date=days[0], verdict_code="MODERATE_BUY", F_center=40.0, r_ff_yi_override=-40.0)
+    _eval_step(tr, trade_date=days[1], verdict_code="MODERATE_BUY", F_center=40.0, r_ff_yi_override=-40.0)
+    _eval_step(tr, trade_date=days[2], verdict_code="MODERATE_BUY", F_center=40.0, r_ff_yi_override=-40.0)
+    _eval_step(tr, trade_date=days[3], verdict_code="MODERATE_BUY", F_center=40.0, r_ff_yi_override=-40.0)
+    r5 = _eval_step(tr, trade_date=days[4], verdict_code="MODERATE_BUY", F_center=40.0, r_ff_yi_override=10.0)
+    # cum5_rff = -150 <= -0.35*200 -> 5日对照冲突，绝不确认波段！
+    assert r5["wave_regime"]["cum5_rff_conflict"] is True
+    assert r5["wave_regime"]["window_5"]["status"] == "RFF_CONFLICT"
+    assert r5["direction_code"] == "ISOLATED_FLOW"
+    assert r5["decision"]["alert_kind"] == "none"
 
     # 验证 autostart.py 生成周一至周五触发器（而非含周末的 -Daily）
     from src import autostart
@@ -407,14 +438,16 @@ def test_v420_alert_dispatch_suppresses_wave_pullback_and_db_filters(tmp_path: P
     assert db.count_daily_logs(verdict_filter="ANOMALY") == 0
     assert db.count_daily_logs(verdict_filter="WAVE_PULLBACK") == 1
 
-    # 导出 CSV 与 Markdown 含波段状态
+    # 导出 CSV 与 Markdown 含波段状态与 v4.4.0 三速字段
     client = TestClient(create_app(db, svc))
     csv_r = client.get("/api/logs/export?fmt=csv")
     assert csv_r.status_code == 200
     assert "当前波段状态" in csv_r.text
+    assert "近5日累计(亿)" in csv_r.text
+    assert "近10日累计(亿)" in csv_r.text
     assert "持续增持/护盘波段" in csv_r.text
 
     md_r = client.get("/api/logs/export?fmt=markdown")
     assert md_r.status_code == 200
-    assert "(v4.3.0)" in md_r.text
+    assert "(v4.4.0)" in md_r.text
     assert "持续增持/护盘波段" in md_r.text
