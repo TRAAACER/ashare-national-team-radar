@@ -5,9 +5,9 @@
 [![License MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 [![Zero Background](https://img.shields.io/badge/Daemon-Zero%20Background%20(0%20MB)-0EA5E9)](#为什么做这个项目本项目纯粹vibe-coding出来的由gemini-4-neon和gpt-6-pro-共同完成分享出来给大家省省token有问题可以提issue)
 
-面向 A 股个人投资者与量化复盘爱好者的本地化 **宽基 ETF 资金流（申购/赎回）与“国家队”（中央汇金、国新投资、中国诚通等类平准基金）动向监测桌面应用（v4.4.0）**。
+面向 A 股个人投资者与量化复盘爱好者的本地化 **宽基 ETF 资金流（申购/赎回）与“国家队”（中央汇金、国新投资、中国诚通等类平准基金）动向监测桌面应用（v4.5.0）**。
 
-> **A-Share National Team ETF Radar (`ashare-national-team-radar` v4.4.0)** — A local, zero-background Windows 11 desktop monitor tracking 5 years of China A-share broad-based ETF share creation/redemption flows (CSI 300 / SSE 50 & 180 / CSI 500 / CSI 1000 / ChiNext / STAR 50 / CSI A500 / SOE) and estimating Central Huijin / National Team market-stabilization activity via a unified two-layer **tri-speed (1d / 5d / 10d)** architecture: Layer 1 `V4_LOCKED_wcap` conservation-inventory accounting + Layer 2 strictly causal **5-Day Independent Main Wave (`±2.5×T_s`) + 10-Day Mid-Term Confirmation (`±3.5×T_s`) + 1-Day Extreme Flash / Official Event (`±2.0×T_s`)** engine (fixed trading-calendar slots, exact 9-path scenario envelope, historical `CONFLICT` memory, anti-rolloff entry guard, episode-transition alert deduplication, `0` next-day flips, `6/6` fixed external historical events caught in 0–1 trading day, and Mon–Fri 22:30 silent check).
+> **A-Share National Team ETF Radar (`ashare-national-team-radar` v4.5.0)** — A local, zero-background Windows 11 desktop monitor tracking 5 years of China A-share broad-based ETF share creation/redemption flows (CSI 300 / SSE 50 & 180 / CSI 500 / CSI 1000 / ChiNext / STAR 50 / CSI A500 / SOE) and estimating Central Huijin / National Team market-stabilization activity via a unified two-layer **tri-speed (1d / 5d / 10d)** architecture: Layer 1 `V45_PROD_SPEC` conservation-inventory accounting with causal frenzy-float buffering & zombie-ETF control-pool de-dilution + Layer 2 strictly causal **5-Day Independent Main Wave (`±2.5×T_s`) + 10-Day Mid-Term Confirmation (`±3.5×T_s`) + 1-Day Extreme Flash / Official Event (`±2.0×T_s`)** engine (`0` opposite-sign wave mislabels, `0` negative-`R_ff` false high-evidence calls, `6/6` fixed external historical events caught in 0–1 trading day, decluttered UI with natural Chinese copy, and Mon–Fri 22:30 silent check).
 
 > [!WARNING]
 > **免责声明（Disclaimer）**：本项目所有行情、官方净值、份额、前十大持有人、持有人结构及公告数据均来自上交所、深交所及公开财经信息平台。模型输出的“疑似国家队估算中心与 9 情景参数敏感性区间”“异动共振强度”及方向定性均仅刻画**可由一级市场份额净申赎观测到的公开量化推演**，不代表包含二级市场直接扫货在内的全部真实成交现金流，**仅用于数据监测与个人复盘研究，不构成任何投资建议或买卖依据**。股市有风险，决策请独立判断。
@@ -16,7 +16,7 @@
 
 ## 为什么做这个项目？（本项目纯粹vibe coding出来的，由Gemini 4 neon和GPT 6 PRO 共同完成，分享出来给大家省省token，有问题可以提issue）
 
-相比常见的“只看单日沪深300成交额”或“拿全部宽基净申赎直接当国家队”的粗糙脚本，**GJDJK v4.4** 重点解决了 6 个实战痛点：
+相比常见的“只看单日沪深300成交额”或“拿全部宽基净申赎直接当国家队”的粗糙脚本，**GJDJK v4.5** 重点解决了 6 个实战痛点：
 
 1. **零云服务器、零外部数据库、零后台常驻（0 MB 空闲内存）**
    - 借助 Win11 原生任务计划程序，**周一至周五每晚 22:30** 等沪深交易所公布当日官方 ETF 份额后自动静默跑一次核实（几秒退出，不驻留托盘）；若当晚关机错过，**下次开机联网后自动补跑**。
@@ -41,7 +41,7 @@
    - 双锚标尺按完整预期池计算前日总规模 $A_{\text{prev}}$ 与滚动 120 日稳健 MAD，默认锁定 **`b_s = 0.65%`（温和线 `0.26%`）**，设置页支持 `0.60% / 0.65% / 0.70%` 一键切换重算（并发占锁安全返回 `409 Conflict` 防失步）。
 6. **默认 5 年全景复盘档案 + 冻结真实夹具 CI 门控**
    - 默认拉满 **5 年（`1,250` 交易日，可调 `30~1,300`）** 全跨度历史，历史日期切换严格截断趋势与窗口统计至 `as_of`，支持永久保存的个人复盘笔记与 5 年全量 **Markdown / CSV** 无截断导出；
-   - 内置 `<2 MB` 冻结真实数据夹具与锁定依赖 `requirements-lock.txt`，每次 `push / PR` 自动运行全量回归测试（**93/93 通过**）。
+   - 内置 `<2 MB` 冻结真实数据夹具与锁定依赖 `requirements-lock.txt`，每次 `push / PR` 自动运行全量回归测试（含单元/集成、浏览器与 API E2E 及白盒对抗测试）。
 
 ---
 
@@ -68,13 +68,15 @@ python -m venv .venv
   .\.venv\Scripts\python.exe app.py --scheduled-check # 执行一次盘后定时巡检并退出（0 MB 驻留）
   .\.venv\Scripts\python.exe app.py --sync-only       # 命令行立即同步并打印结果
   .\.venv\Scripts\python.exe app.py --self-test       # 快速冒烟自检（含 V8 解密、对照池与事件种子验证）
-  .\.venv\Scripts\python.exe -m pytest -v             # 运行全量自动化回归测试（93 项）
+  .\.venv\Scripts\python.exe -m pytest -v             # 运行全量自动化回归测试（含 E2E 与对抗测试）
   ```
 
 ---
 
 ## 详细规格与开发交接
 
+- v4.5 算法与数据源全面审核及样本内外（IS/OOS）验证报告：[docs/ALGORITHM_AUDIT_REPORT.md](docs/ALGORITHM_AUDIT_REPORT.md)
+- v4.5 界面信息精简与文案自然化评审报告：[docs/UI_COPY_REVIEW_REPORT.md](docs/UI_COPY_REVIEW_REPORT.md)
 - v4.0 底层锁定规格与参数契约：[docs/GJDJK_v4.0_SPEC.md](docs/GJDJK_v4.0_SPEC.md)
 - v4.1 双层架构全景、实证对比与运维交接文档：[PROJECT_HANDOFF.md](PROJECT_HANDOFF.md)
 

@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 from unittest.mock import MagicMock, patch
@@ -20,7 +21,7 @@ from src.analyzer import NationalTeamAnalyzer
 from src.config import DATA_DIR, ROOT_DIR
 from src.db import Database
 from src.server import create_app
-from src.sync_service import SyncService
+from src.sync_service import BEIJING_TZ, SyncService, _beijing_now as _orig_beijing_now
 from tests.e2e.cdp_client import EdgeCDPClient
 
 FIXTURE_DB_PATH = ROOT_DIR / "tests" / "fixtures" / "backtest_fixture.db"
@@ -182,7 +183,26 @@ def _side_effect_stubs(db: Database) -> Iterator[dict[str, Any]]:
         mocks["fetcher_calls"].append(("fetch_all_etf_jjgg_metadata",))
         return {}, []
 
+    # Pin wall-clock Beijing time to the frozen DB's latest trade date so static fixtures
+    # never trip DATA_STALE_WARNING on future CI runs after the fixture ages >= 3 weekdays.
+    pinned_dt: datetime | None = None
+    recent_logs = db.get_daily_logs(limit=1)
+    if recent_logs:
+        td_str = str(recent_logs[0].get("trade_date") or "")[:10]
+        try:
+            pinned_dt = datetime.strptime(td_str, "%Y-%m-%d").replace(hour=22, minute=30, tzinfo=BEIJING_TZ)
+        except Exception:
+            pinned_dt = None
+
+    def fake_beijing_now(now: datetime | None = None) -> datetime:
+        if now is not None:
+            return _orig_beijing_now(now)
+        if pinned_dt is not None:
+            return pinned_dt
+        return _orig_beijing_now(None)
+
     with contextlib.ExitStack() as stack:
+        stack.enter_context(patch("src.sync_service._beijing_now", side_effect=fake_beijing_now))
         stack.enter_context(patch("src.server.get_autostart_info", side_effect=fake_get_autostart_info))
         stack.enter_context(patch("src.server.set_autostart", side_effect=fake_set_autostart))
         stack.enter_context(patch("src.notifier._send_win_toast", side_effect=fake_win_toast))
