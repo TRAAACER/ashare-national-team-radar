@@ -449,5 +449,5 @@ def test_v420_alert_dispatch_suppresses_wave_pullback_and_db_filters(tmp_path: P
 
     md_r = client.get("/api/logs/export?fmt=markdown")
     assert md_r.status_code == 200
-    assert "(v4.4.0)" in md_r.text
+    assert "(v4.5.0)" in md_r.text
     assert "持续增持/护盘波段" in md_r.text

@@ -207,16 +207,27 @@ def fetch_benchmark_daily(
         timeout=12.0,
     )
     payload = resp.json()
-    node = (payload.get("data") or {}).get(sym) or {}
+    if not isinstance(payload, dict):
+        return []
+    data_map = payload.get("data")
+    if not isinstance(data_map, dict):
+        return []
+    node = data_map.get(sym)
+    if not isinstance(node, dict):
+        return []
     klines = node.get("day") or []
     rows: list[dict[str, Any]] = []
     prev_close = None
     for item in klines:
-        if len(item) < 6:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
             continue
         trade_date = str(item[0])[:10]
-        close = float(item[2])
-        vol = float(item[5])
+        if len(trade_date) != 10:
+            continue
+        close = _safe_float(item[2])
+        if close is None or close <= 0:
+            continue
+        vol = _safe_float(item[5]) or 0.0
         pct_chg = round((close - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
         prev_close = close
         rows.append(
@@ -395,14 +406,18 @@ def _fetch_etf_daily_sina_json(etf: dict[str, Any], days: int = 320) -> list[dic
     rows: list[dict[str, Any]] = []
     prev_close: float | None = None
     for it in items:
+        if not isinstance(it, dict):
+            continue
         trade_date = str(it.get("day", ""))[:10]
         if len(trade_date) != 10:
             continue
-        o = float(it["open"])
-        h = float(it["high"])
-        l = float(it["low"])
-        c = float(it["close"])
-        vol = float(it.get("volume", 0))
+        o = _safe_float(it.get("open"))
+        h = _safe_float(it.get("high"))
+        l = _safe_float(it.get("low"))
+        c = _safe_float(it.get("close"))
+        if o is None or h is None or l is None or c is None or c <= 0:
+            continue
+        vol = _safe_float(it.get("volume")) or 0.0
         raw_amt = _safe_float(it.get("amount"))
         if raw_amt is not None and raw_amt > 0:
             amt = raw_amt
@@ -440,16 +455,30 @@ def _fetch_etf_daily_tencent(etf: dict[str, Any], days: int = 320) -> list[dict[
         timeout=12.0,
     )
     payload = resp.json()
-    node = (payload.get("data") or {}).get(sym) or {}
+    if not isinstance(payload, dict):
+        return []
+    data_map = payload.get("data")
+    if not isinstance(data_map, dict):
+        return []
+    node = data_map.get(sym)
+    if not isinstance(node, dict):
+        return []
     klines = node.get("day") or []
     rows: list[dict[str, Any]] = []
     prev_close: float | None = None
     for item in klines:
-        if len(item) < 6:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
             continue
         trade_date = str(item[0])[:10]
-        o, c, h, l = float(item[1]), float(item[2]), float(item[3]), float(item[4])
-        vol_lots = float(item[5])  # 腾讯 ETF 成交量单位为手(100份)
+        if len(trade_date) != 10:
+            continue
+        o = _safe_float(item[1])
+        c = _safe_float(item[2])
+        h = _safe_float(item[3])
+        l = _safe_float(item[4])
+        if o is None or c is None or h is None or l is None or c <= 0:
+            continue
+        vol_lots = _safe_float(item[5]) or 0.0  # 腾讯 ETF 成交量单位为手(100份)
         vol_shares = vol_lots * 100.0
         avg_p = (o + c + h + l) / 4.0
         amount = vol_shares * avg_p

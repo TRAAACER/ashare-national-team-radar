@@ -93,6 +93,8 @@ class SyncService:
         self.cfg = load_watchlist()
         self.analyzer = NationalTeamAnalyzer(db)
         self._lock = threading.Lock()
+        self._bg_lock = threading.Lock()
+        self._bg_starting = False
         self._idle_event = threading.Event()
         self._idle_event.set()
         self._stop_requested = threading.Event()
@@ -109,7 +111,7 @@ class SyncService:
 
     def is_busy(self) -> bool:
         """检查本进程或跨进程同步/重算任务是否正在占用锁（供 PUT /api/settings B4 并发防护）."""
-        if self.state.get("is_running") or self._lock.locked():
+        if self.state.get("is_running") or self._bg_starting or self._lock.locked():
             return True
         try:
             return self.db.is_sync_lease_held_by_other(self._owner_id)
@@ -228,9 +230,9 @@ class SyncService:
                 {
                     "code": "HOLDINGS_SOURCE_LAG",
                     "severity": "info",
-                    "title": f"双锚点底牌尚未全覆盖 {exp_rd} 定期报告（12核实名 {core_raw_ok}/{len(core_codes)}，结构 {core_struct_ok}/{len(core_codes)}）",
-                    "detail": f"当前库内最高报告期为 {db_max_rd}（12 只核心宽基全覆盖 {exp_rd} 前，系统每 3 天会自动重试拉取）。",
-                    "action_hint": "东财数据中心同步齐备新报告后，程序将在下次巡检自动补齐并重算。",
+                    "title": f"最新定期报告（{exp_rd}）持仓底牌尚在同步中（实名 {core_raw_ok}/{len(core_codes)}，机构结构 {core_struct_ok}/{len(core_codes)}）",
+                    "detail": f"当前库内最高报告期为 {db_max_rd}（核心宽基全部覆盖 {exp_rd} 前，系统每 3 天会自动重试拉取）。",
+                    "action_hint": "数据中心同步齐备新报告后，程序将在下次巡检自动补齐并重算。",
                 }
             )
 
@@ -245,8 +247,8 @@ class SyncService:
                         "code": "DATA_STALE_WARNING",
                         "severity": "warning",
                         "title": f"最新交易日志停留在 {latest_td}（已滞后 {stale_wdays} 个工作日）",
-                        "detail": f"按北京时间（Asia/Shanghai）推算已超过 {stale_wdays} 个工作日无新日志入库（若非春节/国庆等长假，可能存在行情源异常）。",
-                        "action_hint": "如非法定长假，请点击“立即增量同步”检查行情接口连通性。",
+                        "detail": f"按北京时间推算已超过 {stale_wdays} 个工作日无新日志入库（若非长假，可能存在行情源异常）。",
+                        "action_hint": "如非法定长假，请点击“立即同步检查”确认行情接口连通性。",
                     }
                 )
 
@@ -346,7 +348,7 @@ class SyncService:
         if not should_fetch:
             return False, False, old_max_rd
 
-        self._set_progress("holdings", 87, "正在自动检查宽基 ETF 定期报告双锚点（前十大实名 + cyrjg 结构 + 季度总申赎）...")
+        self._set_progress("holdings", 87, "正在自动检查宽基 ETF 定期报告（前十大实名 + 机构持仓结构 + 季度总申赎）...")
         latest_etf_rows = self.db.get_etf_daily_by_date(latest_market_date)
         latest_closes = {r["code"]: r["close"] for r in latest_etf_rows if r.get("close")}
 
@@ -451,16 +453,48 @@ class SyncService:
         )
         return bool(ok_ch)
 
+    def _run_background_target(self, trigger: str = "manual", force: bool = False) -> None:
+        try:
+            self.run_smart_sync(trigger=trigger, force=force)
+        finally:
+            with self._bg_lock:
+                self._bg_starting = False
+                if not self._lock.locked():
+                    self.state["is_running"] = False
+                    self._idle_event.set()
+
     def run_in_background(self, trigger: str = "manual", force: bool = False) -> bool:
-        if self.state["is_running"] or self._stop_requested.is_set():
-            return False
-        t = threading.Thread(
-            target=self.run_smart_sync,
-            kwargs={"trigger": trigger, "force": force},
-            daemon=True,
-        )
-        t.start()
-        return True
+        with self._bg_lock:
+            if (
+                self._stop_requested.is_set()
+                or self._bg_starting
+                or self.state.get("is_running")
+                or self._lock.locked()
+            ):
+                return False
+            try:
+                if self.db.is_sync_lease_held_by_other(self._owner_id):
+                    return False
+            except Exception:
+                pass
+            self._bg_starting = True
+            self.state["is_running"] = True
+            self.state["trigger"] = trigger
+            self._idle_event.clear()
+        try:
+            t = threading.Thread(
+                target=self._run_background_target,
+                kwargs={"trigger": trigger, "force": force},
+                daemon=True,
+            )
+            t.start()
+            return True
+        except Exception:
+            with self._bg_lock:
+                self._bg_starting = False
+                self.state["is_running"] = False
+                self._idle_event.set()
+            raise
 
     def recompute_with_lock(
         self,
@@ -640,7 +674,7 @@ class SyncService:
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.4.0"
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.5.0"
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -668,7 +702,7 @@ class SyncService:
                     health_alerted = self._dispatch_health_alert(settings, now)
                     msg = f"数据已是最新（核实至 {latest_market_date}），跳过重复抓取" + (
                         f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else (
-                            "（已自动升级至 v4.4.0 三速引擎重算）" if needs_engine_recompute else (
+                            "（已自动升级至 v4.5.0 重算）" if needs_engine_recompute else (
                                 "（已例行检查底牌）" if did_h else ""
                             )
                         )
@@ -722,7 +756,7 @@ class SyncService:
                 raise RuntimeError("用户关闭窗口，已中止同步")
 
             # Step 2.5: 同步官方日频净值 NAV 与复权日增长率（用于精确 NAV 估值与精确拆合份判定）
-            self._set_progress("nav", 38, "正在同步 31 只宽基 ETF 官方日频单位净值 (NAV)...")
+            self._set_progress("nav", 38, "正在同步 31 只宽基 ETF 官方每日单位净值...")
             nav_start = hs300_dates[0] if (is_initial_backfill or force) else (
                 hs300_dates[max(0, len(hs300_dates) - market_days - 5)]
             )
@@ -762,7 +796,7 @@ class SyncService:
                 share_dates = sorted(need_set)
 
             if share_dates:
-                self._set_progress("sse_shares", 54, f"正在抓取上交所 {len(share_dates)} 个交易日 ETF 份额（同步旁路对照池与池外雷达）...")
+                self._set_progress("sse_shares", 54, f"正在抓取上交所 {len(share_dates)} 个交易日 ETF 份额...")
 
                 def _sse_prog(done: int, total: int, text: str) -> None:
                     pct = 54 + int(done / max(1, total) * 22)
@@ -1218,7 +1252,7 @@ class SyncService:
                 )
                 if is_major_conflict or daily_summary_on:
                     alert_verdict = "UNCERTAIN" if final_dir == "UNCERTAIN" else "CONFLICT"
-                    alert_title = f"【证据冲突 · 谨慎采信】{d} (份额已核实)"
+                    alert_title = f"证据冲突 · 暂缓单边判断（{d}）"
                     alerts_to_send.append((dedup_key, log, alert_verdict, final_label, alert_title))
                 continue
 
@@ -1226,7 +1260,7 @@ class SyncService:
                 dedup_key = f"{d}:NEW_CHANNEL"
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue
-                alert_title = f"【低基数新通道异动候选】{d} (主体待季/半年报核实)"
+                alert_title = f"新通道异动候选（{d}，待定期报告核实）"
                 alerts_to_send.append((dedup_key, log, "ANOMALY_NEW_CHANNEL", final_label, alert_title))
                 continue
 
@@ -1236,8 +1270,8 @@ class SyncService:
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue
                 ev_lbl = str(daily_ev.get("label") or final_label)
-                prefix = "反向极端资金异动 · 转向观察" if daily_ev.get("is_counter_wave") else ev_lbl
-                alert_title = f"【{prefix}】{d} (1日独立急报)"
+                prefix = "波段内反向大额波动 · 转向观察" if daily_ev.get("is_counter_wave") else ev_lbl
+                alert_title = f"{prefix}（{d}）"
                 alerts_to_send.append((dedup_key, log, final_dir, ev_lbl, alert_title))
                 continue
 
@@ -1246,7 +1280,7 @@ class SyncService:
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue
                 if daily_summary_on:
-                    alert_title = f"【{final_label}】{d} (份额已核实)"
+                    alert_title = f"{final_label}（{d}）"
                     alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
                 continue
 
@@ -1271,22 +1305,22 @@ class SyncService:
                     continue
                 tm_code = str(decision.get("trigger_mode") or wr.get("trigger_mode") or "")
                 tm_short = {
-                    "WEEKLY_WAVE": "5日波段启动" if wave_transition == "WAVE_ENTER" else "5日主波段",
-                    "TREND_CONFIRMED_10D": "10日中期确认升级",
-                    "FLASH_EXTREME": "1日极端急报",
-                    "WEEKLY_WAVE_AND_FLASH": "5日波段+1日突击共振",
-                    "FLASH_OFFICIAL": "官宣急报",
-                    "WAVE_REVERSAL": "5日波段反转",
+                    "WEEKLY_WAVE": "近5日波段启动" if wave_transition == "WAVE_ENTER" else "近5日主线",
+                    "TREND_CONFIRMED_10D": "趋势确认升级",
+                    "FLASH_EXTREME": "单日大额突发",
+                    "WEEKLY_WAVE_AND_FLASH": "波段与单日共振",
+                    "FLASH_OFFICIAL": "官方公告突发",
+                    "WAVE_REVERSAL": "波段方向切换",
                 }.get(tm_code, "")
                 suffix_parts = [p for p in (tm_short, ev_badge_lbl) if p]
                 ev_suffix = f" · {' / '.join(suffix_parts)}" if suffix_parts else ""
-                alert_title = f"【{final_label}】{d} (份额已核实{ev_suffix})"
+                alert_title = f"{final_label}（{d}{ev_suffix}）"
                 alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
             elif daily_summary_on:
                 dedup_key = f"{d}:DAILY_SUMMARY"
                 if all(self.db.is_channel_sent(dedup_key, ch) for ch in enabled_channels):
                     continue
-                alert_title = f"【波段延续日报 · {final_label}】{d} (份额已核实)"
+                alert_title = f"每日小结 · {final_label}（{d}）"
                 alerts_to_send.append((dedup_key, log, final_dir, final_label, alert_title))
 
         if not alerts_to_send:
@@ -1319,12 +1353,18 @@ class SyncService:
 
         # 多日补录命中多条异动 -> 合并成 1 条精炼摘要推送，不连环弹窗轰炸
         _, latest_log, latest_verdict, _, _ = alerts_to_send[-1]
-        title = f"【开机补录异动汇总】近 {len(alerts_to_send)} 个交易日监测到国家队信号"
+        title = f"开机补录汇总：近 {len(alerts_to_send)} 个交易日监测到国家队信号"
         lines = []
         for _, log, _, a_lbl, _ in alerts_to_send:
             nt_m = log.get("nt_est_mid_yi")
             nt_txt = f"{nt_m:+.1f}亿" if nt_m is not None else "待核实"
-            lines.append(f"- {log['trade_date']} {a_lbl}（国家队估算 {nt_txt}，信号强度 {log.get('nt_confidence', 0):.0f}）")
+            raw_conf = log.get("nt_confidence")
+            try:
+                conf_val = float(raw_conf) if raw_conf is not None else 0.0
+            except (TypeError, ValueError):
+                conf_val = 0.0
+            lbl_txt = a_lbl or ""
+            lines.append(f"- {log['trade_date']} {lbl_txt}（国家队估算 {nt_txt}，信号强度 {conf_val:.0f}）")
         body = "\n".join(lines)
         ok_ch = self._deliver_via_outbox(
             dedup_keys=[(dk, lg["trade_date"], lg["data_stage"]) for dk, lg, _, _, _ in alerts_to_send],

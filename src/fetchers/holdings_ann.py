@@ -7,8 +7,9 @@ import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import urljoin, urlparse
 
 import yaml
 from bs4 import BeautifulSoup
@@ -71,6 +72,54 @@ def _parse_float(val: Any) -> float | None:
 
 def _clean_html(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text or "").replace("&nbsp;", " ").strip()
+
+
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _normalize_safe_http_url(href: str, base_url: str) -> str:
+    raw = (href or "").strip()
+    if not raw:
+        return ""
+    parsed_raw = urlparse(raw)
+    if parsed_raw.scheme and parsed_raw.scheme.lower() not in ("http", "https"):
+        return ""
+    resolved = urljoin(base_url, raw)
+    parsed_res = urlparse(resolved)
+    if parsed_res.scheme.lower() not in ("http", "https") or not parsed_res.netloc:
+        return ""
+    return resolved
+
+
+def _parse_cninfo_pub_date(raw_ts: Any) -> str | None:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    if isinstance(raw_ts, (int, float)):
+        if not math.isfinite(raw_ts) or raw_ts <= 0:
+            return None
+        try:
+            sec = raw_ts / 1000.0 if raw_ts >= 1e11 else float(raw_ts)
+            return datetime.fromtimestamp(sec, tz=_CN_TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    s = str(raw_ts).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        try:
+            num = float(s)
+            if math.isfinite(num) and num > 0:
+                sec = num / 1000.0 if num >= 1e11 else num
+                return datetime.fromtimestamp(sec, tz=_CN_TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    m = re.match(r"^(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:\D|$)", s)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    return None
 
 
 def _quarter_statutory_published_at(report_date: str) -> str:
@@ -1227,8 +1276,8 @@ def fetch_csrc_events() -> list[dict[str, Any]]:
             title = a.get_text(" ", strip=True)
             if not _is_relevant_official_news(title, default_entity=""):
                 continue
-            full_url = f"https://www.csrc.gov.cn{href}" if href.startswith("/") else href
-            if full_url in seen_urls:
+            full_url = _normalize_safe_http_url(href, "https://www.csrc.gov.cn/")
+            if not full_url or full_url in seen_urls:
                 continue
             seen_urls.add(full_url)
             li_parent = a.find_parent("li")
@@ -1315,9 +1364,9 @@ def fetch_crhc_events() -> list[dict[str, Any]]:
                 raw_txt = a.get_text(" ", strip=True)
                 if len(raw_txt) < 8:
                     continue
-                full_url = f"https:{href}" if href.startswith("//") else (
-                    f"https://www.crhc.cn{href}" if href.startswith("/") else href
-                )
+                full_url = _normalize_safe_http_url(href, page_url)
+                if not full_url:
+                    continue
                 parent_txt = a.parent.get_text(" ", strip=True) if a.parent else ""
                 pub_date = (
                     _normalize_official_date(raw_txt)
@@ -1355,9 +1404,12 @@ def fetch_crhc_events() -> list[dict[str, Any]]:
                 u_path = str(rec.get("url") or rec.get("linkUrl") or "").strip()
                 if len(pub_date) != 10:
                     continue
-                full_url = f"https:{u_path}" if u_path.startswith("//") else (
-                    f"https://www.crhc.cn{u_path}" if u_path.startswith("/") else (u_path or "https://www.crhc.cn/")
-                )
+                if u_path:
+                    full_url = _normalize_safe_http_url(u_path, "https://www.crhc.cn/")
+                    if not full_url:
+                        continue
+                else:
+                    full_url = "https://www.crhc.cn/"
                 _add(title, pub_date, full_url, "crhc_xwzx_api")
     except Exception as e:
         logger.debug("CRHC JSON API fetch skipped: %s", e)
@@ -1369,9 +1421,10 @@ def fetch_cct_events() -> list[dict[str, Any]]:
     """抓取中国诚通官网集团动态 https://www.cctgroup.com.cn/cctgroup/xwzx/jtdt/index.html 官方动态."""
     results: list[dict[str, Any]] = []
     try:
+        cct_url = "https://www.cctgroup.com.cn/cctgroup/xwzx/jtdt/index.html"
         resp = request_with_fallback(
             "GET",
-            "https://www.cctgroup.com.cn/cctgroup/xwzx/jtdt/index.html",
+            cct_url,
             timeout=10.0,
             retries=1,
         )
@@ -1386,7 +1439,9 @@ def fetch_cct_events() -> list[dict[str, Any]]:
             title = a.get_text(" ", strip=True)
             if not _is_relevant_official_news(title, default_entity="中国诚通"):
                 continue
-            full_url = f"https://www.cctgroup.com.cn{href}" if href.startswith("/") else href
+            full_url = _normalize_safe_http_url(href, cct_url)
+            if not full_url:
+                continue
             pub_date = _normalize_official_date(li.get_text(" ", strip=True)) or _normalize_official_date(href)
             if not pub_date:
                 continue
@@ -1437,76 +1492,93 @@ def fetch_cninfo_announcements(lookback_days: int = 365) -> list[dict[str, Any]]
         ("中国诚通", "中国诚通 增持"),
         ("诚通金控", "诚通金控"),
     ]
+    max_pages = 10
+    page_size = 50
     for tag, q in queries:
-        try:
-            resp = request_with_fallback(
-                "GET",
-                "http://www.cninfo.com.cn/new/fulltextSearch/full",
-                params={
-                    "searchkey": q,
-                    "sdate": sdate,
-                    "edate": edate,
-                    "isfulltext": "false",
-                    "sortName": "pubdate",
-                    "sortType": "desc",
-                    "pageNum": 1,
-                    "pageSize": 25,
-                },
-                headers={"Referer": "http://www.cninfo.com.cn/"},
-                timeout=12.0,
-            )
-            payload = resp.json()
-            anns = payload.get("announcements") or []
-        except Exception as e:
-            logger.warning("CNINFO search failed for %s: %s", q, e)
-            continue
-
-        for a in anns:
-            ann_id = str(a.get("announcementId") or "").strip()
-            if not ann_id or ann_id in seen:
-                continue
-            title = _clean_html(a.get("announcementTitle", ""))
-            sec_name = _clean_html(a.get("secName", ""))
-            if not title:
-                continue
-            if any(noise in title for noise in EXCLUDE_NOISE):
-                continue
-            matched_ent = ""
-            for ent_label, patterns in STRICT_ENTITIES:
-                if any(p in title for p in patterns):
-                    matched_ent = ent_label
+        fetched_for_q = 0
+        for page_num in range(1, max_pages + 1):
+            try:
+                resp = request_with_fallback(
+                    "GET",
+                    "https://www.cninfo.com.cn/new/fulltextSearch/full",
+                    params={
+                        "searchkey": q,
+                        "sdate": sdate,
+                        "edate": edate,
+                        "isfulltext": "false",
+                        "sortName": "pubdate",
+                        "sortType": "desc",
+                        "pageNum": page_num,
+                        "pageSize": page_size,
+                    },
+                    headers={"Referer": "https://www.cninfo.com.cn/"},
+                    timeout=12.0,
+                )
+                payload = resp.json()
+                if not isinstance(payload, dict):
                     break
-            if not matched_ent:
-                continue
-            if matched_ent != "中央汇金" and not any(h in title for h in RELEVANT_ACTION_HINTS):
-                continue
+                anns = payload.get("announcements") or []
+            except Exception as e:
+                logger.warning("CNINFO search failed for %s (page %d): %s", q, page_num, e)
+                break
 
-            ts_ms = a.get("announcementTime")
-            if isinstance(ts_ms, (int, float)) and ts_ms > 0:
-                pub_date = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d")
-            else:
-                pub_date = edate
+            if not isinstance(anns, list) or not anns:
+                break
 
-            adj_url = str(a.get("adjunctUrl") or "").lstrip("/")
-            full_url = f"http://static.cninfo.com.cn/{adj_url}" if adj_url else ""
-            parsed = parse_announcement_event(title, org_name=sec_name, matched_keyword=matched_ent or tag)
-            if parsed["stage"] == "否定":
-                continue
-            seen[ann_id] = {
-                "ann_id": ann_id,
-                "publish_date": pub_date,
-                "title": title,
-                "org_name": sec_name or matched_ent,
-                "matched_keyword": matched_ent or tag,
-                "event_category": parsed["event_category"],
-                "source": "cninfo",
-                "asset_scope": parsed["asset_scope"],
-                "action": parsed["action"],
-                "stage": parsed["stage"],
-                "target_indices": parsed["target_indices"],
-                "is_executed_etf": parsed["is_executed_etf"],
-                "url": full_url,
-            }
+            for a in anns:
+                if not isinstance(a, dict):
+                    continue
+                ann_id = str(a.get("announcementId") or "").strip()
+                if not ann_id or ann_id in seen:
+                    continue
+                title = _clean_html(a.get("announcementTitle", ""))
+                sec_name = _clean_html(a.get("secName", ""))
+                if not title:
+                    continue
+                if any(noise in title for noise in EXCLUDE_NOISE):
+                    continue
+                matched_ent = ""
+                for ent_label, patterns in STRICT_ENTITIES:
+                    if any(p in title for p in patterns):
+                        matched_ent = ent_label
+                        break
+                if not matched_ent:
+                    continue
+                if matched_ent != "中央汇金" and not any(h in title for h in RELEVANT_ACTION_HINTS):
+                    continue
+
+                pub_date = _parse_cninfo_pub_date(a.get("announcementTime"))
+                if not pub_date:
+                    # 严禁将缺失或非法时间戳伪造为今日日期 edate
+                    continue
+
+                adj_url = str(a.get("adjunctUrl") or "").lstrip("/")
+                full_url = _normalize_safe_http_url(adj_url, "https://static.cninfo.com.cn/") if adj_url else ""
+                parsed = parse_announcement_event(title, org_name=sec_name, matched_keyword=matched_ent or tag)
+                if parsed["stage"] == "否定":
+                    continue
+                seen[ann_id] = {
+                    "ann_id": ann_id,
+                    "publish_date": pub_date,
+                    "title": title,
+                    "org_name": sec_name or matched_ent,
+                    "matched_keyword": matched_ent or tag,
+                    "event_category": parsed["event_category"],
+                    "source": "cninfo",
+                    "asset_scope": parsed["asset_scope"],
+                    "action": parsed["action"],
+                    "stage": parsed["stage"],
+                    "target_indices": parsed["target_indices"],
+                    "is_executed_etf": parsed["is_executed_etf"],
+                    "url": full_url,
+                }
+
+            fetched_for_q += len(anns)
+            total_ann = payload.get("totalAnnouncement")
+            if len(anns) < page_size or payload.get("hasMore") is False:
+                break
+            if isinstance(total_ann, (int, float)) and fetched_for_q >= int(total_ann):
+                break
 
     results = sorted(seen.values(), key=lambda x: x["publish_date"], reverse=True)
     return results

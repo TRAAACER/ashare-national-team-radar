@@ -219,8 +219,8 @@ def dispatch_notification(
 
 def send_test_channel(channel: str, settings: dict[str, Any], port: int = 18688) -> tuple[bool, str]:
     """设置页一键测试指定通知通道."""
-    title = "【预览效果】疑似大额护盘买入 · 测试提醒"
-    body = "这是一条来自 GJDJK 的大号置顶提醒预览。正式运行时，仅在监测到国家队异动或新官宣公告时才会弹出，且不会自动消失，确保您一定能看到。"
+    title = "测试提醒：疑似国家队大额买入"
+    body = "这是一条来自 GJDJK 的桌面提醒预览。实际使用时，仅在监测到国家队异动或新官方公告时才会弹出。"
     url = f"http://127.0.0.1:{port}"
     if channel == "win_toast":
         return _send_win_toast(

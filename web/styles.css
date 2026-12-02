@@ -725,9 +725,20 @@ body {
   gap: 14px;
   margin-bottom: 16px;
 }
-.chart-card-lg { flex: 1.65; min-width: 0; }
+.chart-card-lg { flex: 1; min-width: 0; }
 .chart-card-sm { flex: 1; min-width: 0; }
 .chart-box { width: 100%; }
+
+#lamps-grid:not(.expanded) .lamp-extra { display: none; }
+#etf-detail-table:not(.show-all-cols) .col-extra { display: none; }
+.feeder-details > summary.collapse-toggle {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--primary);
+  padding: 6px 0;
+  user-select: none;
+}
 
 .chart-controls {
   display: flex;

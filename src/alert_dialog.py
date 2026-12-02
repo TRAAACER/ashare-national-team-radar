@@ -1,4 +1,4 @@
-"""大号、置顶、必须手动关闭的 Win11 桌面异动提醒卡片（绝不自动消失）."""
+"""大号、置顶、需手动确认关闭的 Win11 桌面异动提醒卡片."""
 
 from __future__ import annotations
 
@@ -112,8 +112,8 @@ def _fmt_nt_range(
         return "待份额披露"
     if mid is not None:
         if low < -0.05 and high > 0.05:
-            return f"分歧 {mid:+.1f}亿 [{low:+.1f}~{high:+.1f}]"
-        return f"{mid:+.1f}亿 [情景 {low:+.1f}~{high:+.1f}]"
+            return f"分歧 {mid:+.1f}亿（区间 {low:+.1f}~{high:+.1f}）"
+        return f"{mid:+.1f}亿（区间 {low:+.1f}~{high:+.1f}）"
     if low < -0.05 and high > 0.05:
         return f"分歧 {low:+.1f} ~ {high:+.1f} 亿"
     if high <= 0.05 and low < -0.05:
@@ -163,7 +163,7 @@ def _render_alert_html(p: dict[str, Any]) -> str:
             <div class="kpi-val" style="color:{net_color};">{net_str}</div>
           </div>
           <div class="kpi kpi-hi">
-            <div class="kpi-lbl">疑似国家队估算</div>
+            <div class="kpi-lbl">国家队估算净买卖</div>
             <div class="kpi-val" style="color:{nt_color};">{html.escape(nt_str)}</div>
           </div>
         </div>

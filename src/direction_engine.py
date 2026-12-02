@@ -19,43 +19,43 @@ EVIDENCE_TIERS: dict[str, dict[str, str]] = {
         "code": "OFFICIAL_CONFIRMED",
         "label": "已官宣确认",
         "tone": "official",
-        "desc": "近 1~5 个交易日存在方向一致且范围匹配的已执行官方主体 ETF 事件，市场级活跃状态已获官方背书。",
+        "desc": "近 1~5 个交易日有方向及范围一致的已执行官方增持公告，证据确凿。",
     },
     "HIGH_EVIDENCE_CORE": {
         "code": "HIGH_EVIDENCE_CORE",
         "label": "高证据核心",
         "tone": "high",
-        "desc": "实名锚点有效且获得 12 核跨宽基同步脉冲或未截断对照残差正向印证，无散户混战或反号冲突。",
+        "desc": "持仓底牌有效，且核心宽基同步或对照资金超额方向一致，无冲突信号。",
     },
     "NEW_CHANNEL_CANDIDATE": {
         "code": "NEW_CHANNEL_CANDIDATE",
         "label": "新通道候选",
         "tone": "candidate",
-        "desc": "低基数/零实名（w_prior < 5%）精确指数出现 ≥2 家不同发行人同步放量冲击并通过真实成交效率检验，并列输出新通道候选提示。",
+        "desc": "低持仓宽基出现多家基金公司同步放量，并通过成交效率检验，列为新通道候选。",
     },
     "ANCHOR_AGED": {
         "code": "ANCHOR_AGED",
         "label": "锚老化降级",
         "tone": "aged",
-        "desc": "已进入后实名结构锚期（STRUCT_ONLY）或实名底牌距今超 200 天，主体身份确定性降级，仅作结构上界参考。",
+        "desc": "实名持仓报告距今已超 200 天，目前结合机构持仓上限做保守估算。",
     },
     "CONFLICT": {
         "code": "CONFLICT",
         "label": "证据冲突",
         "tone": "conflict",
-        "desc": "未截断对照残差反号、9 情景大额跨零、或触发 E < 0.15 散户混战否决阀，主结论与提醒均已降级拦截单边方向。",
+        "desc": "对照资金方向相反、情景估算分歧过大或散户零散换手偏多，主结论已暂缓单边判定。",
     },
     "INSUFFICIENT_EVIDENCE": {
         "code": "INSUFFICIENT_EVIDENCE",
         "label": "证据不足",
         "tone": "insufficient",
-        "desc": "份额尚未核实、缺少实名锚/正向对照印证，或仅为局部标的孤立申赎/账面静默线索，暂不升级为高证据方向结论。",
+        "desc": "份额尚未核实、缺少持仓底牌印证或仅局部零散波动，暂不升级为高可信方向。",
     },
     "NO_SIGNAL": {
         "code": "NO_SIGNAL",
         "label": "平静无信号",
         "tone": "quiet",
-        "desc": "当日宽基资金流与对照残差均处常态区间，未见显著可识别国家队方向信号。",
+        "desc": "当日宽基资金流与对照资金均处于常态区间，暂无明显国家队动向。",
     },
 }
 
@@ -77,23 +77,23 @@ BROAD_A_INDICES: frozenset[str] = frozenset(
 SOE_THEME_INDICES: frozenset[str] = frozenset({"932038", "932039"})
 
 VERDICT_LABELS_MAP: dict[str, str] = {
-    "STRONG_BUY": "疑似国家队强力入场/护盘",
-    "MODERATE_BUY": "疑似国家队温和净买入",
-    "STRONG_SELL": "疑似国家队大额减持/降温",
-    "MODERATE_SELL": "疑似国家队温和净流出",
-    "ROTATION": "疑似国家队跨宽基调仓",
-    "UNCERTAIN": "情景跨零分歧 · 谨慎采信",
-    "CONFLICT": "证据冲突 · 谨慎采信单边方向",
-    "ANOMALY_NEW_CHANNEL": "低基数新通道异动候选",
-    "WAVE_PULLBACK": "波段内反向资金脉冲 · 主方向待确认",
-    "ISOLATED_FLOW": "局部/孤立单日申赎 · 暂无波段延续",
-    "STEALTH_BUY_CLUE": "对照超额偏买线索（账面静默）",
-    "STEALTH_SELL_CLUE": "对照超额偏卖线索（账面静默）",
-    "QUIET": "未见显著可识别信号",
-    "SHARES_PARTIAL": "沪深份额部分已出 · 待补全",
-    "PRELIM_RESCUE": "收盘初判：疑似尾盘放量护盘（待份额核实）",
-    "PRELIM_SELL": "收盘初判：疑似高位放量压盘（待份额核实）",
-    "PRELIM_WATCH": "收盘初判：宽基显著放量异动（待份额核实）",
+    "STRONG_BUY": "疑似国家队大额买入",
+    "MODERATE_BUY": "疑似国家队温和买入",
+    "STRONG_SELL": "疑似国家队大额卖出",
+    "MODERATE_SELL": "疑似国家队温和卖出",
+    "ROTATION": "跨宽基资金调仓",
+    "UNCERTAIN": "估算分歧较大 · 暂先观察",
+    "CONFLICT": "证据冲突 · 暂缓单边判断",
+    "ANOMALY_NEW_CHANNEL": "新通道异动候选",
+    "WAVE_PULLBACK": "波段内小幅回吐（主方向未变）",
+    "ISOLATED_FLOW": "单日零星申赎（未成波段）",
+    "STEALTH_BUY_CLUE": "对照资金偏买线索",
+    "STEALTH_SELL_CLUE": "对照资金偏卖线索",
+    "QUIET": "暂无明显异动",
+    "SHARES_PARTIAL": "份额部分已出 · 待补全",
+    "PRELIM_RESCUE": "盘面疑似放量买入（待份额核实）",
+    "PRELIM_SELL": "盘面疑似放量卖出（待份额核实）",
+    "PRELIM_WATCH": "盘面放量异动（待份额核实）",
 }
 
 BUY_DIRECTION_CODES: frozenset[str] = frozenset({"STRONG_BUY", "MODERATE_BUY"})
@@ -241,10 +241,12 @@ def evaluate_window_slots(
     max_buy_sync = max((int(s.get("core_sync_buy") or 0) for s in clean_slots), default=0)
     max_sell_sync = max((int(s.get("core_sync_sell") or 0) for s in clean_slots), default=0)
     buy_support = bool(
-        (rff_cum_yi is not None and rff_cum_yi > 0.0) or max_buy_grps >= 2 or max_buy_sync >= 3
+        (rff_cum_yi is not None and rff_cum_yi > 0.0)
+        or (not rff_sufficient and (max_buy_grps >= 2 or max_buy_sync >= 3))
     )
     sell_support = bool(
-        (rff_cum_yi is not None and rff_cum_yi < 0.0) or max_sell_grps >= 2 or max_sell_sync >= 3
+        (rff_cum_yi is not None and rff_cum_yi < 0.0)
+        or (not rff_sufficient and (max_sell_grps >= 2 or max_sell_sync >= 3))
     )
 
     direction = "NEUTRAL"
@@ -308,19 +310,19 @@ def evaluate_window_slots(
 
     pref = label_prefix or f"近{expected_days}日"
     if status == "CONFIRMED_BUY":
-        dir_label = f"{pref}疑似净增持"
+        dir_label = f"{pref}偏买入"
     elif status == "CONFIRMED_SELL":
-        dir_label = f"{pref}疑似净减持"
+        dir_label = f"{pref}偏卖出"
     elif status == "PARTIAL_WINDOW":
         dir_label = f"{pref}数据待补全 ({valid_days}/{expected_days})"
     elif status == "WARMUP":
         dir_label = f"{pref}预热中 ({valid_days}/{expected_days})"
     elif status == "CONFLICT_BLOCKED":
-        dir_label = f"{pref}证据冲突暂缓"
+        dir_label = f"{pref}信号冲突暂缓"
     elif status == "RFF_CONFLICT":
-        dir_label = f"{pref}对照残差冲突"
+        dir_label = f"{pref}对照资金冲突"
     else:
-        dir_label = f"{pref}中性震荡"
+        dir_label = f"{pref}走势平稳"
 
     return {
         "n_days": expected_days,
@@ -961,11 +963,11 @@ def detect_new_channel_candidates(
 
         reason_parts = []
         if has_off:
-            reason_parts.append("官宣ETF事件短窗")
+            reason_parts.append("官方公告联动")
         if has_wave:
-            reason_parts.append("12核低位护盘波段共振")
+            reason_parts.append("核心宽基低位护盘联动")
         if efficiency_unverified:
-            reason_parts.append("缺少真实成交额·效率未核实")
+            reason_parts.append("成交额为估算值，暂未验证")
         candidates.append(
             {
                 "exact_index": ex_idx,
@@ -1164,13 +1166,13 @@ def evaluate_direction_layer(
 
     if data_stage == "VERIFIED" and F_center_raw is not None:
         if verdict_code == "UNCERTAIN":
-            conflict_reasons.append("9情景大额跨零分歧")
+            conflict_reasons.append("各情景估算一正一负分歧较大")
             reason_codes.append("SCENARIO_CROSS_ZERO")
         if abs(F_center_raw) >= T_m:
             # 散户混战底线否决阀（仅否决，绝不加分！）
             if E_core is not None and E_core < 0.15:
                 retail_churn_veto = True
-                conflict_reasons.append(f"核心一级效率 E={E_core*100:.1f}% < 15%（触发散户混战否决阀）")
+                conflict_reasons.append(f"申赎集中度过低（仅 {E_core*100:.1f}%），疑似散户零散交易")
                 reason_codes.append("RETAIL_CHURN_VETO_E")
             # 规则 1：严格同口径自由流通残差 R_ff 反号检测
             if r_ff_pct is not None:
@@ -1178,23 +1180,23 @@ def evaluate_direction_layer(
                     if F_center_raw >= T_m and r_ff_pct <= -0.35 and r_ff_yi <= -0.30 * T_m:
                         r_ff_sign_conflict = True
                         conflict_reasons.append(
-                            f"未截断对照残差反号 (R_ff={r_ff_pct:+.2f}%, {r_ff_yi:+.1f}亿)"
+                            f"普通对照 ETF 资金反向（差值 {r_ff_pct:+.2f}%，约 {r_ff_yi:+.1f}亿）"
                         )
                         reason_codes.append("RFF_SIGN_CONFLICT")
                     elif F_center_raw <= -T_m and r_ff_pct >= 0.35 and r_ff_yi >= 0.30 * T_m:
                         r_ff_sign_conflict = True
                         conflict_reasons.append(
-                            f"未截断对照残差反号 (R_ff={r_ff_pct:+.2f}%, {r_ff_yi:+.1f}亿)"
+                            f"普通对照 ETF 资金反向（差值 {r_ff_pct:+.2f}%，约 {r_ff_yi:+.1f}亿）"
                         )
                         reason_codes.append("RFF_SIGN_CONFLICT")
                 else:
                     if F_center_raw >= T_m and r_ff_pct <= -0.50:
                         r_ff_sign_conflict = True
-                        conflict_reasons.append(f"未截断对照残差反号 (R_ff={r_ff_pct:+.2f}%)")
+                        conflict_reasons.append(f"普通对照 ETF 资金反向（差值 {r_ff_pct:+.2f}%）")
                         reason_codes.append("RFF_SIGN_CONFLICT")
                     elif F_center_raw <= -T_m and r_ff_pct >= 0.50:
                         r_ff_sign_conflict = True
-                        conflict_reasons.append(f"未截断对照残差反号 (R_ff={r_ff_pct:+.2f}%)")
+                        conflict_reasons.append(f"普通对照 ETF 资金反向（差值 {r_ff_pct:+.2f}%）")
                         reason_codes.append("RFF_SIGN_CONFLICT")
             # 规则 2：极高位暴涨日全市场申购狂热且对照组增幅显著反超核心高控盘池（如 2024-09-30），绝不误伤低位护盘
             if (
@@ -1207,7 +1209,7 @@ def evaluate_direction_layer(
             ):
                 r_ff_sign_conflict = True
                 conflict_reasons.append(
-                    f"极高位暴涨日全指数申购狂热且对照反超 (原超额 {raw_excess_pct:+.2f}%)"
+                    f"高位普涨狂热，普通 ETF 申购增速反超核心池（差值 {raw_excess_pct:+.2f}%）"
                 )
                 reason_codes.append("EXTREME_HIGH_FRENZY_OVERTAKE")
 
@@ -1279,12 +1281,18 @@ def evaluate_direction_layer(
             r_ff_aligned = True
         elif verdict_code == "ROTATION" and abs(float(r_ff_pct)) >= 0.15:
             r_ff_aligned = True
+    r_ff_opposed = bool(
+        verdict_code != "ROTATION"
+        and r_ff_info.get("available")
+        and r_ff_yi is not None
+        and F_center_raw is not None
+        and (float(F_center_raw) * float(r_ff_yi) <= 0.0)
+    )
     has_positive_core_support = bool(
         named_anchor_age_days is not None
         and (
             r_ff_aligned
-            or dom_groups_val >= 2
-            or dom_sync_val >= 3
+            or (not r_ff_opposed and (dom_groups_val >= 2 or dom_sync_val >= 3))
             or (verdict_code == "ROTATION" and core_sync_buy >= 1 and core_sync_sell >= 1)
         )
     )
@@ -1352,17 +1360,17 @@ def evaluate_direction_layer(
             ev_code = "INSUFFICIENT_EVIDENCE"
             reason_codes.append("LACK_POSITIVE_SUPPORT")
         label_map = {
-            "STRONG_BUY": "官宣背书 · 强力护盘/增持" if has_matched_official else VERDICT_LABELS_MAP["STRONG_BUY"],
-            "MODERATE_BUY": "官宣背书 · 温和净买入" if has_matched_official else VERDICT_LABELS_MAP["MODERATE_BUY"],
-            "STRONG_SELL": "官宣背书 · 显著净流出" if has_matched_official else VERDICT_LABELS_MAP["STRONG_SELL"],
-            "MODERATE_SELL": "官宣背书 · 温和净流出" if has_matched_official else VERDICT_LABELS_MAP["MODERATE_SELL"],
+            "STRONG_BUY": "官方公告印证 · 强力买入" if has_matched_official else VERDICT_LABELS_MAP["STRONG_BUY"],
+            "MODERATE_BUY": "官方公告印证 · 温和买入" if has_matched_official else VERDICT_LABELS_MAP["MODERATE_BUY"],
+            "STRONG_SELL": "官方公告印证 · 显著卖出" if has_matched_official else VERDICT_LABELS_MAP["STRONG_SELL"],
+            "MODERATE_SELL": "官方公告印证 · 温和卖出" if has_matched_official else VERDICT_LABELS_MAP["MODERATE_SELL"],
             "ROTATION": VERDICT_LABELS_MAP["ROTATION"],
         }
-        dir_label = label_map.get(verdict_code, accounting_verdict_label or VERDICT_LABELS_MAP.get(verdict_code, "未见显著可识别信号"))
+        dir_label = label_map.get(verdict_code, accounting_verdict_label or VERDICT_LABELS_MAP.get(verdict_code, "暂无明显异动"))
         alert_kind = "directional" if verdict_code in ("STRONG_BUY", "STRONG_SELL", "ROTATION") else "none"
 
-    # 8. 严格因果三速架构（v4.4.0：1日极端急报 + 5日主判断 + 10日中期趋势确认）：
-    #    - 1日急报（FAST）：单日极端净流 >= 2.0*T_s（且情景下界同向、无冲突）或匹配已执行官宣事件，独立呈现且不被旧累计静默吞没；
+    # 8. 严格因果三速架构（v4.5.0：1日极端急报 + 5日主判断 + 10日中期趋势确认）：
+    #    - 1日急报（FAST）：单日极端异动 >= 2.0*T_s（且情景同向、无冲突）或匹配已执行官宣事件，独立呈现且不被旧累计静默吞没；
     #    - 5日主判断（MAIN）：固定 5 个交易日槽位、9 情景同路径先累加、保留历史 CONFLICT 记忆、默认主线 2.5*T_s，
     #      真正与“当日必须达日度门槛”解耦（新波段进入加当日同向防左端滑出守卫）；
     #    - 10日中期确认（CONFIRM）：同一内核跑固定 10 个交易日（默认 3.5*T_s）+ 前后不重叠 5 日对比，
@@ -1381,7 +1389,7 @@ def evaluate_direction_layer(
     confirmed10_in_ep = False
     cool_streak = 0
     trend_phase = "NEUTRAL"
-    trend_phase_label = "常态震荡（无单边波段）"
+    trend_phase_label = "走势平稳"
 
     eff_scen_sums = (
         dict(scen_sums_raw)
@@ -1424,7 +1432,7 @@ def evaluate_direction_layer(
         "active": False,
         "kind": "NONE",
         "direction": "NEUTRAL",
-        "label": "今日无独立极端急报",
+        "label": "今日无单日突发异动",
         "amount_yi": round(float(F_center_raw), 1) if (data_stage == "VERIFIED" and F_center_raw is not None) else None,
         "multiple_ts": round(float(F_center_raw) / max(T_s, 1e-6), 2) if (data_stage == "VERIFIED" and F_center_raw is not None) else None,
         "is_counter_wave": False,
@@ -1501,9 +1509,9 @@ def evaluate_direction_layer(
                 daily_event["direction"] = "BUY"
                 daily_event["kind"] = "OFFICIAL_BUY" if off_buy_matched else "EXTREME_BUY"
                 daily_event["label"] = (
-                    f"官宣增持急报（当日 {cur_f:+.1f}亿）"
+                    f"官方增持突发（当日 {cur_f:+.1f}亿）"
                     if off_buy_matched
-                    else f"单日极端流入急报（{cur_f:+.1f}亿 · {cur_f / max(T_s, 1e-6):.1f}×强线）"
+                    else f"单日大额急买（{cur_f:+.1f}亿，达常态线 {cur_f / max(T_s, 1e-6):.1f} 倍）"
                 )
             elif not conflict_reasons and (off_sell_matched or extreme_sell):
                 daily_event_dir = -1
@@ -1511,14 +1519,52 @@ def evaluate_direction_layer(
                 daily_event["direction"] = "SELL"
                 daily_event["kind"] = "OFFICIAL_SELL" if off_sell_matched else "EXTREME_SELL"
                 daily_event["label"] = (
-                    f"官宣减持急报（当日 {cur_f:+.1f}亿）"
+                    f"官方减持突发（当日 {cur_f:+.1f}亿）"
                     if off_sell_matched
-                    else f"单日极端流出急报（{cur_f:+.1f}亿 · {abs(cur_f) / max(T_s, 1e-6):.1f}×强线）"
+                    else f"单日大额急卖（{cur_f:+.1f}亿，达常态线 {abs(cur_f) / max(T_s, 1e-6):.1f} 倍）"
                 )
 
-            # Speed 2（MAIN）：独立 5 日主波段状态机（防左端滑出假启动 + 2日降温滞回退出）
-            can_enter_buy = bool(win5_dir == 1 and cur_f > 0.0)
-            can_enter_sell = bool(win5_dir == -1 and cur_f < 0.0)
+            # Speed 2（MAIN）：独立 5 日主波段状态机（防左端滑出假启动 + 防末日弱尾部入场 + 2日降温滞回退出）
+            post_roll_4 = slots_5[1:]
+            b4_valid = (
+                len(slots_5) == 5
+                and len(post_roll_4) == 4
+                and all(s.get("verified") and s.get("mid") is not None for s in post_roll_4)
+            )
+            b4_no_slot0 = (
+                sum(
+                    float(s["mid"]) / max(float(s.get("T_s") or T_s or 1.0), 1e-6)
+                    for s in post_roll_4
+                )
+                if b4_valid
+                else 0.0
+            )
+
+            def _same_active_5d(d_sign: int) -> int:
+                return sum(
+                    1
+                    for s in slots_5
+                    if s.get("verified")
+                    and s.get("mid") is not None
+                    and d_sign * float(s["mid"]) >= 0.45 * float(s.get("T_m") or T_m)
+                )
+
+            can_enter_buy = bool(
+                win5_dir == 1
+                and cur_f > 0.0
+                and (
+                    daily_event_dir == 1
+                    or (cur_f >= 0.45 * T_m and _same_active_5d(1) >= 2 and b4_no_slot0 >= 0.5 * w_mult)
+                )
+            )
+            can_enter_sell = bool(
+                win5_dir == -1
+                and cur_f < 0.0
+                and (
+                    daily_event_dir == -1
+                    or (cur_f <= -0.45 * T_m and _same_active_5d(-1) >= 2 and b4_no_slot0 <= -0.5 * w_mult)
+                )
+            )
             off_rev_buy = bool(off_buy_matched and not conflict_reasons and cur_f >= 0.0)
             off_rev_sell = bool(off_sell_matched and not conflict_reasons and cur_f <= 0.0)
 
@@ -1588,8 +1634,8 @@ def evaluate_direction_layer(
             if daily_event["active"]:
                 if daily_event["is_counter_wave"]:
                     daily_event["summary"] = (
-                        f"近5日主方向仍偏{'增持' if active_wave_dir == 1 else '减持'}（{window_5['cum_yi']:+.1f}亿），"
-                        f"但今日出现反向极端资金异动（{cur_f:+.1f}亿），窗口主方向暂未反转，建议保持转向观察"
+                        f"近5日仍偏{'买入' if active_wave_dir == 1 else '卖出'}（{window_5['cum_yi']:+.1f}亿），"
+                        f"今日出现反向大额波动（{cur_f:+.1f}亿），暂保持转向观察"
                     )
                 else:
                     daily_event["summary"] = daily_event["label"]
@@ -1601,33 +1647,33 @@ def evaluate_direction_layer(
                 trend_phase = "PARTIAL"
                 trend_phase_label = f"5日窗口覆盖 {window_5['valid_days']}/5 · 暂缓确认"
             elif daily_event["is_counter_wave"]:
-                trend_phase, trend_phase_label = "REVERSAL_WATCH", "波段内反向极端异动 · 转向观察"
+                trend_phase, trend_phase_label = "REVERSAL_WATCH", "波段内反向突发波动 · 转向观察"
             elif active_wave_dir == 1:
                 if win10_dir == 1:
                     if prev5_dir == 1:
-                        trend_phase, trend_phase_label = "SUSTAINED_BUY", "中期持续增持（前后两周延续）"
+                        trend_phase, trend_phase_label = "SUSTAINED_BUY", "中期持续增持"
                     else:
-                        trend_phase, trend_phase_label = "CONFIRMED_BUY", "中期确认增持（5日+10日共振）"
+                        trend_phase, trend_phase_label = "CONFIRMED_BUY", "增持趋势确认"
                 elif win10_dir == -1:
-                    trend_phase, trend_phase_label = "REVERSAL_WATCH", "近期转强增持 · 10日仍带前期流出背景"
+                    trend_phase, trend_phase_label = "REVERSAL_WATCH", "近5日转强增持（10日仍偏弱）"
                 else:
-                    trend_phase, trend_phase_label = "EMERGING_BUY", "近5日增持启动（待10日中期确认）"
+                    trend_phase, trend_phase_label = "EMERGING_BUY", "近5日开始增持"
             elif active_wave_dir == -1:
                 if win10_dir == -1:
                     if prev5_dir == -1:
-                        trend_phase, trend_phase_label = "SUSTAINED_SELL", "中期持续减持（前后两周延续）"
+                        trend_phase, trend_phase_label = "SUSTAINED_SELL", "中期持续减持"
                     else:
-                        trend_phase, trend_phase_label = "CONFIRMED_SELL", "中期确认减持（5日+10日共振）"
+                        trend_phase, trend_phase_label = "CONFIRMED_SELL", "减持趋势确认"
                 elif win10_dir == 1:
-                    trend_phase, trend_phase_label = "REVERSAL_WATCH", "近期转弱流出 · 10日累计仍正（关注切换）"
+                    trend_phase, trend_phase_label = "REVERSAL_WATCH", "近5日转弱流出（10日仍偏正）"
                 else:
-                    trend_phase, trend_phase_label = "EMERGING_SELL", "近5日减持启动（待10日中期确认）"
+                    trend_phase, trend_phase_label = "EMERGING_SELL", "近5日开始减持"
             elif win10_dir == 1:
-                trend_phase, trend_phase_label = "COOLING_BUY", "中期累计偏买 · 近5日增持放缓/降温"
+                trend_phase, trend_phase_label = "COOLING_BUY", "10日偏买，近5日放缓"
             elif win10_dir == -1:
-                trend_phase, trend_phase_label = "COOLING_SELL", "中期累计偏卖 · 近5日减持放缓/降温"
+                trend_phase, trend_phase_label = "COOLING_SELL", "10日偏卖，近5日放缓"
             else:
-                trend_phase, trend_phase_label = "NEUTRAL", "常态震荡（无明确单边波段）"
+                trend_phase, trend_phase_label = "NEUTRAL", "走势平稳"
 
             # 统一终判路由（CONFLICT 永远最高优先级，绝不被 5 日波段或官宣覆盖）
             if conflict_reasons:
@@ -1643,7 +1689,7 @@ def evaluate_direction_layer(
                     pending_reversal_days = opp_streak_now
                     dir_code = "WAVE_PULLBACK"
                     if daily_event["is_counter_wave"]:
-                        dir_label = "波段内反向极端异动 · 转向观察"
+                        dir_label = "波段内反向大额波动 · 转向观察"
                         anti_whipsaw_reason = daily_event["summary"]
                         trigger_mode = "FLASH_COUNTER_WAVE"
                         alert_kind = "flash_event"
@@ -1651,36 +1697,74 @@ def evaluate_direction_layer(
                         reason_codes.append("COUNTER_WAVE_FLASH_EVENT")
                     else:
                         dir_label = (
-                            "增持波段内反向资金脉冲（5日主方向仍偏增持）"
+                            "偏买波段内反向小幅脉冲（主方向未变）"
                             if active_wave_dir == 1
-                            else "减持波段内反向资金脉冲（5日主方向仍偏减持）"
+                            else "偏卖波段内反向小幅脉冲（主方向未变）"
                         )
                         anti_whipsaw_reason = (
-                            f"近5日累计 {window_5['cum_yi']:+.1f}亿（已核实 {window_5['valid_days']}/5）"
-                            f"仍处{'增持' if active_wave_dir == 1 else '减持'}波段，"
-                            f"今日反向净流 {cur_f:+.1f}亿 暂按波段内反向资金脉冲观察，窗口主方向尚待延续确认"
+                            f"近5日累计 {window_5['cum_yi']:+.1f}亿（核实 {window_5['valid_days']}/5日）"
+                            f"仍处{'偏买' if active_wave_dir == 1 else '偏卖'}波段，"
+                            f"今日反向 {cur_f:+.1f}亿 暂作波段内波动观察"
                         )
                         alert_kind = "none"
                         alert_transition_eligible = False
                         reason_codes.append("ANTI_WHIPSAW_WAVE_PULLBACK")
                     ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
-                elif verdict_code == "ROTATION" and not daily_event["active"] and wave_transition == "WAVE_CONTINUE":
-                    # 波段持续期内的跨宽基调仓日：保留 ROTATION 日度提示，波段状态仍展示 5 日主波段
+                elif verdict_code == "ROTATION" and not daily_event["active"] and (active_wave_dir * cur_f > -T_m):
+                    # 波段持续期或放缓观察期内的跨宽基调仓日：保留 ROTATION 日度提示，波段状态仍展示 5 日主波段
                     trigger_mode = "WEEKLY_WAVE"
                     alert_kind = "directional"
                     alert_transition_eligible = False
+                elif active_wave_dir * cur_f <= 0.0:
+                    if (-active_wave_dir * cur_f) >= 0.45 * T_m:
+                        anti_whipsaw_applied = True
+                        opp_streak_now = (opp_streak_prev + 1) if opp_dir_prev == -active_wave_dir else 1
+                        pending_reversal_dir = "sell" if active_wave_dir == 1 else "buy"
+                        pending_reversal_days = opp_streak_now
+                        dir_code = "WAVE_PULLBACK"
+                        dir_label = (
+                            "偏买波段内反向小幅脉冲（主方向未变）"
+                            if active_wave_dir == 1
+                            else "偏卖波段内反向小幅脉冲（主方向未变）"
+                        )
+                        anti_whipsaw_reason = (
+                            f"近5日累计 {window_5['cum_yi']:+.1f}亿（核实 {window_5['valid_days']}/5日）"
+                            f"仍处{'偏买' if active_wave_dir == 1 else '偏卖'}波段，"
+                            f"今日反向 {cur_f:+.1f}亿 暂作波段内波动观察"
+                        )
+                        ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
+                        reason_codes.append("ANTI_WHIPSAW_WAVE_PULLBACK")
+                    else:
+                        dir_code = "QUIET"
+                        dir_label = VERDICT_LABELS_MAP["QUIET"]
+                        ev_code = (
+                            "OFFICIAL_CONFIRMED"
+                            if has_matched_official
+                            else ("ANCHOR_AGED" if anchor_aged else "NO_SIGNAL")
+                        )
+                        reason_codes.append("WAVE_OPPOSITE_QUIET_DAY")
+                    alert_kind = "none"
+                    alert_transition_eligible = False
                 else:
-                    # 当日顺向或平淡（含 T01 当日 QUIET 但 5 日独立达标场景！）
+                    # 当日严格同向（active_wave_dir * cur_f > 0.0）
                     is_strong_wave = bool(
                         daily_event_dir == active_wave_dir
                         or abs(cur_f) >= T_s
-                        or (win10_dir == active_wave_dir and abs(float(window_5["b_score"])) >= 4.0)
+                        or (
+                            win10_dir == active_wave_dir
+                            and abs(float(window_5["b_score"])) >= 4.0
+                            and abs(cur_f) >= 0.45 * T_m
+                        )
                     )
                     if active_wave_dir == 1:
                         dir_code = "STRONG_BUY" if is_strong_wave else "MODERATE_BUY"
                     else:
                         dir_code = "STRONG_SELL" if is_strong_wave else "MODERATE_SELL"
 
+                    rff_5d_aligned = bool(
+                        window_5.get("rff_cum_yi") is not None
+                        and active_wave_dir * float(window_5["rff_cum_yi"]) > 0.0
+                    )
                     if (active_wave_dir == 1 and off_buy_matched) or (active_wave_dir == -1 and off_sell_matched):
                         ev_code = "OFFICIAL_CONFIRMED"
                     elif anchor_aged:
@@ -1688,7 +1772,14 @@ def evaluate_direction_layer(
                     elif not window_5["rff_sufficient"]:
                         ev_code = "INSUFFICIENT_EVIDENCE"
                         reason_codes.append("RFF_COVERAGE_INSUFFICIENT")
-                    elif named_anchor_age_days is not None and (window_5["evidence_support"] or has_positive_core_support):
+                    elif not rff_5d_aligned and not (daily_event_dir == active_wave_dir and r_ff_aligned):
+                        ev_code = "INSUFFICIENT_EVIDENCE"
+                        reason_codes.append("RFF_SIGN_NOT_ALIGNED")
+                    elif named_anchor_age_days is not None and (
+                        window_5["evidence_support"]
+                        or has_positive_core_support
+                        or rff_5d_aligned
+                    ):
                         ev_code = "HIGH_EVIDENCE_CORE"
                     else:
                         ev_code = "INSUFFICIENT_EVIDENCE"
@@ -1713,14 +1804,14 @@ def evaluate_direction_layer(
                     if verdict_code == "QUIET":
                         reason_codes.append("WINDOW_5D_INDEPENDENT_CONFIRM")
 
-                    lbl_pref = "官宣背书 · " if ev_code == "OFFICIAL_CONFIRMED" else (
-                        "10日确认 · " if win10_dir == active_wave_dir else "近5日波段 · "
+                    lbl_pref = "官方公告印证 · " if ev_code == "OFFICIAL_CONFIRMED" else (
+                        "趋势延续 · " if win10_dir == active_wave_dir else "近5日波段 · "
                     )
                     base_lbl = {
-                        "STRONG_BUY": "疑似国家队强力增持/护盘",
-                        "MODERATE_BUY": "疑似国家队持续净增持",
-                        "STRONG_SELL": "疑似国家队显著净减持",
-                        "MODERATE_SELL": "疑似国家队持续净减持",
+                        "STRONG_BUY": "疑似国家队强力买入",
+                        "MODERATE_BUY": "疑似国家队持续买入",
+                        "STRONG_SELL": "疑似国家队显著卖出",
+                        "MODERATE_SELL": "疑似国家队持续卖出",
                     }[dir_code]
                     dir_label = f"{lbl_pref}{base_lbl}"
                     alert_kind = "directional"
@@ -1734,9 +1825,9 @@ def evaluate_direction_layer(
                 if daily_event["kind"] in ("EXTREME_BUY", "EXTREME_SELL"):
                     dir_code = "STRONG_BUY" if daily_event_dir == 1 else "STRONG_SELL"
                     dir_label = (
-                        "单日极端突击 · 疑似国家队强力入场"
+                        "单日大额买入 · 疑似国家队入场"
                         if daily_event_dir == 1
-                        else "单日极端突击 · 疑似国家队大额流出"
+                        else "单日大额卖出 · 疑似国家队流出"
                     )
                     if has_matched_official:
                         ev_code = "OFFICIAL_CONFIRMED"
@@ -1772,30 +1863,29 @@ def evaluate_direction_layer(
                     pending_reversal_dir = "buy" if cur_dir == 1 else "sell"
                     pending_reversal_days = opp_streak_now
                     dir_label = (
-                        "反向买入脉冲待确认（防隔日翻脸）"
+                        "反向买入波动待观察"
                         if cur_dir == 1
-                        else "反向卖出脉冲待确认（防隔日翻脸）"
+                        else "反向卖出波动待观察"
                     )
                     anti_whipsaw_reason = (
-                        f"近 {wctx.get('cooldown_trading_days', 5)} 日内刚确认反向信号，"
-                        f"单日估算 {cur_f:+.1f}亿 未达 1 日急报线(±{flash_thr:.0f}亿)且未形成反向 5 日波段，暂静默观察"
+                        f"近 {wctx.get('cooldown_trading_days', 5)} 日内刚出现反向波段，"
+                        f"单日估算 {cur_f:+.1f}亿 未达单日突发门槛（±{flash_thr:.0f}亿），暂先观察"
                     )
                     reason_codes.append("ANTI_WHIPSAW_WAVE_PULLBACK")
                 else:
                     dir_code = "ISOLATED_FLOW"
-                    dir_label = "单日脉冲 · 未形成 5 日波段"
+                    dir_label = "单日零星申赎（未成波段）"
                     if not window_5["is_complete"]:
                         w5_note = f"（近5日有效覆盖仅 {window_5['valid_days']}/5，暂缓波段确认）"
                     elif window_5["conflict_blocked"]:
                         w5_note = f"（{window_5['conflict_review_note']}）"
                     elif window_5["rff_conflict"]:
-                        w5_note = f"（近5日自由流通对照残差 R_ff={window_5['rff_cum_yi']:+.1f}亿 与方向冲突）"
+                        w5_note = f"（近5日对照资金差 {window_5['rff_cum_yi']:+.1f}亿 与当前方向相反）"
                     else:
                         w5_note = ""
                     anti_whipsaw_reason = (
-                        f"单日估算 {cur_f:+.1f}亿 未达极端急报线(±{flash_thr:.0f}亿)，"
-                        f"且近5日累计 {window_5['cum_yi']:+.1f}亿（B5={window_5['b_score']:+.2f}）"
-                        f"未达 5 日主线(±{w_mult:.1f}×强线 ≈ ±{weekly_thr:.0f}亿){w5_note}，暂静默观察不弹窗"
+                        f"单日估算 {cur_f:+.1f}亿 未达单日突发门槛（±{flash_thr:.0f}亿），"
+                        f"且近5日累计 {window_5['cum_yi']:+.1f}亿 未达5日确认线（约 ±{weekly_thr:.0f}亿）{w5_note}，暂先观察不弹窗"
                     )
                     reason_codes.append("NO_WEEKLY_WAVE_SUPPORT")
                 ev_code = "ANCHOR_AGED" if anchor_aged else "INSUFFICIENT_EVIDENCE"
@@ -1814,29 +1904,29 @@ def evaluate_direction_layer(
 
         # 波段主胶囊标签（清晰区分 5 日主波段与 10 日降温背景，避免 10 日正累计冒充“当前还在买”）
         if conflict_reasons:
-            reg_code, reg_label, reg_tone = "NEUTRAL", "证据冲突（暂缓波段确认）", "neutral"
+            reg_code, reg_label, reg_tone = "NEUTRAL", "证据冲突 · 暂缓波段确认", "neutral"
         elif active_wave_dir == 1:
             reg_code = "BUY_WAVE"
             reg_tone = "buy"
             reg_label = (
-                "5日主波段 · 中期持续增持"
+                "偏买波段 · 趋势延续"
                 if win10_dir == 1
-                else "5日主波段 · 疑似增持启动"
+                else "偏买波段 · 初步形成"
             )
         elif active_wave_dir == -1:
             reg_code = "SELL_WAVE"
             reg_tone = "sell"
             reg_label = (
-                "5日主波段 · 中期持续减持"
+                "偏卖波段 · 趋势延续"
                 if win10_dir == -1
-                else "5日主波段 · 疑似减持启动"
+                else "偏卖波段 · 初步形成"
             )
         elif win10_dir == 1:
-            reg_code, reg_label, reg_tone = "NEUTRAL", "10日偏买 · 近5日增持放缓", "neutral"
+            reg_code, reg_label, reg_tone = "NEUTRAL", "10日偏买 · 近5日放缓", "neutral"
         elif win10_dir == -1:
-            reg_code, reg_label, reg_tone = "NEUTRAL", "10日偏卖 · 近5日减持放缓", "neutral"
+            reg_code, reg_label, reg_tone = "NEUTRAL", "10日偏卖 · 近5日放缓", "neutral"
         else:
-            reg_code, reg_label, reg_tone = "NEUTRAL", "常态震荡（无单边波段）", "neutral"
+            reg_code, reg_label, reg_tone = "NEUTRAL", "走势平稳", "neutral"
 
         prev_reg = str(wctx.get("prev_regime_code") or "NEUTRAL")
         prev_reg_days = int(wctx.get("prev_regime_days") or 0)
@@ -1899,11 +1989,11 @@ def evaluate_direction_layer(
             [today_slot], n_days=10, thr_mult=3.5, cur_T_s=T_s, cur_T_m=T_m, label_prefix="近10日"
         )
         if data_stage == "VERIFIED" and not conflict_reasons and cum5 >= 2.5 * T_s:
-            r_c, r_l, r_t = "BUY_WAVE", "5日主波段 · 疑似增持", "buy"
+            r_c, r_l, r_t = "BUY_WAVE", "偏买波段 · 初步形成", "buy"
         elif data_stage == "VERIFIED" and not conflict_reasons and cum5 <= -2.5 * T_s:
-            r_c, r_l, r_t = "SELL_WAVE", "5日主波段 · 疑似减持", "sell"
+            r_c, r_l, r_t = "SELL_WAVE", "偏卖波段 · 初步形成", "sell"
         else:
-            r_c, r_l, r_t = "NEUTRAL", "常态震荡（无单边波段）", "neutral"
+            r_c, r_l, r_t = "NEUTRAL", "走势平稳", "neutral"
         alert_transition_eligible = alert_kind in ("directional", "conflict", "candidate", "flash_event")
         wave_regime = {
             "regime_code": r_c,

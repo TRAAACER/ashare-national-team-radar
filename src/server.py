@@ -31,6 +31,18 @@ def _csv_safe_text(val: Any) -> str:
     return s
 
 
+def _normalize_optional_date(raw: str | None) -> tuple[str | None, bool]:
+    """将可选日期入参规范化为 YYYY-MM-DD；空值或纯空白返回 (None, False)，非法格式返回 (None, True)."""
+    s = (raw or "").strip()
+    if not s:
+        return None, False
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        return None, True
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}", False
+
+
 class SyncRequest(BaseModel):
     force: bool = False
 
@@ -96,7 +108,7 @@ class TestNotifyRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.4.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.5.0")
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -110,7 +122,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         st = sync_service.get_status()
         ai = get_autostart_info()
         st["app_id"] = "GJDJK"
-        st["engine_revision"] = "v4.4.0"
+        st["engine_revision"] = "v4.5.0"
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
         st["recent_runs"] = db.get_recent_sync_runs(limit=8)
@@ -144,16 +156,25 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         sel_group_id = bm_info.get("group")
         effective_scope = "ALL" if (flow_scope != "GROUP" or not sel_group_id or sel_group_id == "SOE") else "GROUP"
 
-        latest = db.get_daily_log(trade_date) if trade_date else db.get_latest_daily_log()
+        td_norm, trade_date_invalid = _normalize_optional_date(trade_date)
+        if trade_date_invalid:
+            latest = None
+        elif td_norm:
+            latest = db.get_daily_log(td_norm)
+        else:
+            latest = db.get_latest_daily_log()
         as_of_date = latest["trade_date"] if latest else None
+        cutoff_date: str | None = as_of_date or td_norm
+
         all_logs = db.get_daily_logs(limit=1500)
         chronological_full = list(reversed(all_logs))
-        # 修复 B8：查询历史 trade_date 时，趋势图与 5/20/60/250/1250 日窗口统计严格截断至 as_of_date（杜绝未来数据渗入历史视图）
-        chronological = (
-            [x for x in chronological_full if x["trade_date"] <= as_of_date]
-            if as_of_date
-            else chronological_full
-        )
+        # 修复 B8 / GAP-09：查询历史 trade_date 时，即使该日期无日志（非交易日或早于全库），仍严格截断至 cutoff_date（格式非法则返回空切片）
+        if trade_date_invalid:
+            chronological = []
+        elif cutoff_date:
+            chronological = [x for x in chronological_full if x["trade_date"] <= cutoff_date]
+        else:
+            chronological = chronological_full
         trend_slice = chronological[-days:] if len(chronological) > days else chronological
 
         sel_bm_rows = {r["trade_date"]: r for r in db.get_all_benchmarks(benchmark, limit=None)}
@@ -244,8 +265,12 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         available_dates = [x["trade_date"] for x in all_logs]
         latest_benchmarks = db.get_benchmarks_by_date(latest["trade_date"]) if latest else {}
 
-        # 池外宽基异动雷达（仅观察，不计入国家队估算金额；严格截断至 as_of_date）
-        radar_raw = db.get_aux_events("OUT_OF_POOL_RADAR", until_date=as_of_date, limit=30)
+        # 池外宽基异动雷达（仅观察，不计入国家队估算金额；严格截断至 cutoff_date）
+        radar_raw = (
+            []
+            if trade_date_invalid
+            else db.get_aux_events("OUT_OF_POOL_RADAR", until_date=cutoff_date, limit=30)
+        )
         radar_items: list[dict[str, Any]] = []
         radar_date: str | None = None
         if radar_raw:
@@ -294,7 +319,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             "core_pool_count": core_pool_count,
             "out_of_pool_radar": {"trade_date": radar_date, "items": radar_items},
             "active_official_events": active_official_events,
-            "recent_announcements": db.get_announcements(limit=5, until_date=as_of_date),
+            "recent_announcements": (
+                []
+                if trade_date_invalid
+                else db.get_announcements(limit=5, until_date=cutoff_date)
+            ),
             "sync_status": sync_service.get_status(),
         }
 
@@ -308,10 +337,20 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         limit: int = Query(default=100, ge=1, le=1500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
+        start_norm, start_invalid = _normalize_optional_date(start_date)
+        end_norm, end_invalid = _normalize_optional_date(end_date)
+        if start_invalid or end_invalid or (start_norm and end_norm and start_norm > end_norm):
+            return {
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "items": [],
+            }
         total = db.count_daily_logs(
             verdict_filter=verdict,
-            start_date=start_date or None,
-            end_date=end_date or None,
+            start_date=start_norm,
+            end_date=end_norm,
             keyword=keyword or None,
             only_with_note=only_with_note,
         )
@@ -319,8 +358,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             limit=limit,
             offset=offset,
             verdict_filter=verdict,
-            start_date=start_date or None,
-            end_date=end_date or None,
+            start_date=start_norm,
+            end_date=end_norm,
             keyword=keyword or None,
             only_with_note=only_with_note,
         )
@@ -341,14 +380,19 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         keyword: str | None = Query(default=None),
         only_with_note: bool = Query(default=False),
     ) -> Response:
-        items = db.get_daily_logs(
-            limit=2000,
-            verdict_filter=verdict,
-            start_date=start_date or None,
-            end_date=end_date or None,
-            keyword=keyword or None,
-            only_with_note=only_with_note,
-        )
+        start_norm, start_invalid = _normalize_optional_date(start_date)
+        end_norm, end_invalid = _normalize_optional_date(end_date)
+        if start_invalid or end_invalid or (start_norm and end_norm and start_norm > end_norm):
+            items: list[dict[str, Any]] = []
+        else:
+            items = db.get_daily_logs(
+                limit=2000,
+                verdict_filter=verdict,
+                start_date=start_norm,
+                end_date=end_norm,
+                keyword=keyword or None,
+                only_with_note=only_with_note,
+            )
         if fmt == "csv":
             buf = io.StringIO()
             writer = csv.writer(buf)
@@ -366,7 +410,7 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "1日独立急报",
                     "证据等级",
                     "原始账面口径",
-                    "异常信号强度",
+                    "信号强度",
                     "全池净申赎(亿元)",
                     "疑似国家队估算中心(亿)",
                     "疑似国家队估算下限(亿)",
@@ -377,9 +421,19 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                     "个人复盘备注",
                 ]
             )
+            ev_tier_fallback = {
+                "OFFICIAL_CONFIRMED": "已官宣确认",
+                "HIGH_EVIDENCE_CORE": "高证据核心",
+                "NEW_CHANNEL_CANDIDATE": "新通道候选",
+                "ANCHOR_AGED": "锚老化降级",
+                "CONFLICT": "证据冲突",
+                "INSUFFICIENT_EVIDENCE": "证据不足",
+                "NO_SIGNAL": "平静无信号",
+            }
             for it in items:
                 it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
-                ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
+                raw_ev_tier = str(it_meta.get("evidence_tier") or "")
+                ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or ev_tier_fallback.get(raw_ev_tier, raw_ev_tier)
                 wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
                 wr_lbl = wr_obj.get("regime_label") or ""
                 tp_lbl = wr_obj.get("trend_phase_label") or it_meta.get("trend_phase_label") or ""
@@ -420,14 +474,29 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
         # Markdown 复盘档案导出
         lines = [
-            "# A股国家队动向每日监控日志 (v4.4.0)",
+            "# A股国家队动向每日监控日志 (v4.5.0)",
             "",
             f"> 导出条数：{len(items)} 条",
             "",
         ]
+        stage_label_map = {
+            "VERIFIED": "份额已核实",
+            "SHARES_PARTIAL": "部分份额待补全",
+            "MARKET_PRELIM": "盘面初判",
+        }
+        ev_tier_fallback_md = {
+            "OFFICIAL_CONFIRMED": "已官宣确认",
+            "HIGH_EVIDENCE_CORE": "高证据核心",
+            "NEW_CHANNEL_CANDIDATE": "新通道候选",
+            "ANCHOR_AGED": "锚老化降级",
+            "CONFLICT": "证据冲突",
+            "INSUFFICIENT_EVIDENCE": "证据不足",
+            "NO_SIGNAL": "平静无信号",
+        }
         for it in items:
             it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
-            ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or it_meta.get("evidence_tier") or ""
+            raw_ev_tier = str(it_meta.get("evidence_tier") or "")
+            ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or ev_tier_fallback_md.get(raw_ev_tier, raw_ev_tier)
             ev_tag = f" ｜ **证据等级**：{ev_lbl}" if ev_lbl else ""
             wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
             wr_lbl = wr_obj.get("regime_label") or ""
@@ -443,18 +512,32 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             )
             nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
             nt_rng = (
-                f"{it['nt_est_mid_yi']:+.1f} 亿 [9情景 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}]"
-                if it.get("nt_est_mid_yi") is not None and it.get("nt_est_low_yi") is not None
+                f"{it['nt_est_mid_yi']:+.1f} 亿（区间 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}）"
+                if (
+                    it.get("nt_est_mid_yi") is not None
+                    and it.get("nt_est_low_yi") is not None
+                    and it.get("nt_est_high_yi") is not None
+                )
                 else "待披露"
             )
             hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
-            lines.append(f"## {it['trade_date']} · {it.get('verdict_label', '')}（信号强度 {it.get('nt_confidence', 0):.0f}）")
-            lines.append(f"- **状态**：`{it['data_stage']}`{wr_tag}{tri_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
+            stage_lbl = stage_label_map.get(str(it.get("data_stage") or ""), str(it.get("data_stage") or ""))
+            verdict_lbl = it.get("verdict_label") or ""
+            raw_conf = it.get("nt_confidence")
+            try:
+                conf_val = float(raw_conf) if raw_conf is not None else 0.0
+            except (TypeError, ValueError):
+                conf_val = 0.0
+            auto_sum = it.get("auto_summary") or ""
+            user_tags = it.get("user_tags") or ""
+            user_note = it.get("user_note") or ""
+            lines.append(f"## {it['trade_date']} · {verdict_lbl}（信号强度 {conf_val:.0f}）")
+            lines.append(f"- **状态**：{stage_lbl}{wr_tag}{tri_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
             if it.get("rotation_desc"):
                 lines.append(f"- **调仓路径**：{it['rotation_desc']}")
-            lines.append(f"- **自动摘要**：{it.get('auto_summary', '')}")
-            if it.get("user_tags") or it.get("user_note"):
-                lines.append(f"- **个人批注**：{('[' + it['user_tags'] + '] ') if it.get('user_tags') else ''}{it.get('user_note', '')}")
+            lines.append(f"- **自动摘要**：{auto_sum}")
+            if user_tags or user_note:
+                lines.append(f"- **个人批注**：{('[' + user_tags + '] ') if user_tags else ''}{user_note}")
             lines.append("")
         md_bytes = "\n".join(lines).encode("utf-8")
         return Response(
@@ -465,11 +548,14 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
     @app.get("/api/logs/{trade_date}")
     def api_log_detail(trade_date: str) -> dict[str, Any]:
-        log = db.get_daily_log(trade_date)
+        td_norm, td_invalid = _normalize_optional_date(trade_date)
+        if td_invalid or not td_norm:
+            raise HTTPException(status_code=404, detail="Not found")
+        log = db.get_daily_log(td_norm)
         if not log:
-            raise HTTPException(status_code=404, detail=f"未找到 {trade_date} 的日志")
-        etfs = db.get_etf_daily_by_date(trade_date)
-        inv_by_code = db.get_inventory_by_date(trade_date)
+            raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
+        etfs = db.get_etf_daily_by_date(td_norm)
+        inv_by_code = db.get_inventory_by_date(td_norm)
         for r in etfs:
             iv = inv_by_code.get(r["code"])
             if iv:
@@ -482,9 +568,12 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
     @app.put("/api/logs/{trade_date}/note")
     def api_update_note(trade_date: str, req: NoteUpdateRequest) -> dict[str, Any]:
-        updated = db.update_user_note(trade_date, req.user_note.strip(), req.user_tags.strip())
+        td_norm, td_invalid = _normalize_optional_date(trade_date)
+        if td_invalid or not td_norm:
+            raise HTTPException(status_code=404, detail="Not found")
+        updated = db.update_user_note(td_norm, req.user_note.strip(), req.user_tags.strip())
         if not updated:
-            raise HTTPException(status_code=404, detail=f"未找到 {trade_date} 的日志")
+            raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
         return {"status": "ok", "log": updated}
 
     @app.get("/api/holdings")
@@ -562,10 +651,10 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             return s
 
         tier_labels = {
-            "A_HUIJIN": "Tier A · 中央汇金",
-            "B_POLICY": "Tier B · 政策国家队",
-            "B_CANDIDATE": "观察候选 · 北京诚旸（诚通旗下平台·私募资金权属待核）",
-            "C_LONGTERM": "Tier C · 社保养老",
+            "A_HUIJIN": "汇金主力",
+            "B_POLICY": "政策国家队",
+            "B_CANDIDATE": "观察候选 · 北京诚旸",
+            "C_LONGTERM": "社保/养老长线",
         }
 
         by_entity: dict[str, dict[str, Any]] = {}

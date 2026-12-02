@@ -113,7 +113,7 @@ def test_ci_frozen_fixture_end_to_end_recompute_and_api(tmp_path: Path) -> None:
 
     st = client.get("/api/status").json()
     assert st["app_id"] == "GJDJK"
-    assert st["engine_revision"] == "v4.4.0"
+    assert st["engine_revision"] == "v4.5.0"
 
     dash_latest = client.get("/api/dashboard?days=60").json()
     latest_wr = ((dash_latest.get("latest") or {}).get("meta") or {}).get("wave_regime") or {}

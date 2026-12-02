@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections import defaultdict
@@ -16,6 +17,21 @@ import pandas as pd
 from src.fetchers.http_client import request_with_fallback
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_positive_shares(raw_val: Any) -> float | None:
+    if raw_val is None or pd.isna(raw_val):
+        return None
+    s = str(raw_val).strip().replace(",", "")
+    if not s or s in ("-", "--", "---", "nan", "NaN", "None", "null"):
+        return None
+    try:
+        val = float(s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
 
 # 池外宽基发现层：匹配沪深宽基/红利/央企代表性指数 ETF，剔除货币/债券/跨境/商品/单一行业题材
 BROAD_BASE_INCLUDE_RE = re.compile(
@@ -63,22 +79,23 @@ def fetch_sse_shares_for_date(
         headers={"Referer": "https://www.sse.com.cn/"},
         timeout=12.0,
     )
-    data = resp.json()
-    items = data.get("result") or []
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get("result") or []
     rows: list[dict[str, Any]] = []
     radar_local: list[dict[str, Any]] = []
     excl = radar_exclude_codes if radar_exclude_codes is not None else target_codes
 
     for it in items:
+        if not isinstance(it, dict):
+            continue
         code = str(it.get("SEC_CODE", "")).strip()
-        raw_vol = it.get("TOT_VOL")
-        if not code or raw_vol in (None, "", "-"):
+        vol_wan = _parse_positive_shares(it.get("TOT_VOL"))
+        if not code or vol_wan is None:
             continue
-        try:
-            shares = float(str(raw_vol).replace(",", "")) * 10000.0
-        except ValueError:
-            continue
-        if shares <= 0:
+        shares = vol_wan * 10000.0
+        if not math.isfinite(shares) or shares <= 0:
             continue
         stat_date = str(it.get("STAT_DATE") or "").strip()[:10]
         if len(stat_date) != 10:
@@ -193,13 +210,13 @@ def fetch_szse_shares_range(
                 df["基金代码"] = df["基金代码"].astype(str).str.strip()
                 sub = df[df["基金代码"].isin(target_codes)]
                 for _, r in sub.iterrows():
-                    raw_val = r.get("基金份额")
-                    if pd.isna(raw_val):
+                    shares = _parse_positive_shares(r.get("基金份额"))
+                    if shares is None:
                         continue
-                    shares = float(str(raw_val).replace(",", ""))
-                    if shares <= 0:
+                    try:
+                        d_norm = pd.to_datetime(r["日期"]).strftime("%Y-%m-%d")
+                    except Exception:
                         continue
-                    d_norm = pd.to_datetime(r["日期"]).strftime("%Y-%m-%d")
                     all_rows.append(
                         {
                             "trade_date": d_norm,
@@ -212,19 +229,16 @@ def fetch_szse_shares_range(
                     name_col = next((c for c in ("基金简称", "证券简称", "基金名称") if c in df.columns), None)
                     extra_df = df[~df["基金代码"].isin(excl)]
                     for _, r in extra_df.iterrows():
-                        raw_val = r.get("基金份额")
-                        if pd.isna(raw_val):
-                            continue
-                        try:
-                            shares = float(str(raw_val).replace(",", ""))
-                        except ValueError:
-                            continue
-                        if shares < 5e8:
+                        shares = _parse_positive_shares(r.get("基金份额"))
+                        if shares is None or shares < 5e8:
                             continue
                         nm = str(r.get(name_col) or "").strip() if name_col else ""
                         if not is_broad_base_etf_name(nm):
                             continue
-                        d_norm = pd.to_datetime(r["日期"]).strftime("%Y-%m-%d")
+                        try:
+                            d_norm = pd.to_datetime(r["日期"]).strftime("%Y-%m-%d")
+                        except Exception:
+                            continue
                         if d_norm >= radar_cutoff:
                             radar_sink.append(
                                 {
@@ -343,14 +357,14 @@ def fetch_szse_latest_snapshot(target_codes: set[str], trade_date: str) -> list[
             raw_d = r.get(date_col)
             if pd.isna(raw_d):
                 continue
-            eff_date = pd.to_datetime(raw_d).strftime("%Y-%m-%d")
+            try:
+                eff_date = pd.to_datetime(raw_d).strftime("%Y-%m-%d")
+            except Exception:
+                continue
             if eff_date != trade_date:
                 continue
-            raw = r.get("基金份额")
-            if pd.isna(raw):
-                continue
-            shares = float(str(raw).replace(",", ""))
-            if shares <= 0:
+            shares = _parse_positive_shares(r.get("基金份额"))
+            if shares is None:
                 continue
             rows.append(
                 {

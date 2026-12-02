@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.3.0 · Win11 桌面版</div>
+          <div class="brand-sub">GJDJK v4.5.0 · 桌面版</div>
         </div>
       </div>
 
@@ -49,10 +49,10 @@
         <div class="sync-mini-card">
           <div class="sync-mini-row">
             <span class="status-dot" id="sidebar-status-dot"></span>
-            <span class="sync-mini-title" id="sidebar-status-text">已就绪</span>
+            <span class="sync-mini-title" id="sidebar-status-text">待同步</span>
           </div>
           <div class="sync-mini-meta" id="sidebar-latest-date">最新交易日：--</div>
-          <div class="sync-mini-meta" id="sidebar-autostart">定时巡检：检测中</div>
+          <div class="sync-mini-meta" id="sidebar-autostart">自动巡检：检测中</div>
           <button class="btn btn-primary btn-sm btn-block" id="btn-sync-now" style="margin-top:10px;">
             立即同步检查
           </button>
@@ -90,77 +90,71 @@
         <header class="page-header">
           <div>
             <h1 class="page-title">今日动向全景</h1>
-            <p class="page-subtitle" id="overview-subtitle">沪深双所 31 只宽基 ETF 份额净申赎 + 12 只汇金核心池五维共振识别</p>
+            <p class="page-subtitle" id="overview-subtitle">跟踪沪深 31 只宽基 ETF 资金流与国家队动向</p>
           </div>
           <div class="header-actions">
             <label class="date-picker-wrap">
               <span>查看日期</span>
               <select id="overview-date-select" class="select-input"></select>
             </label>
-            <button class="btn btn-ghost" id="btn-open-methodology" title="查看买卖估算与五维模型公式说明">
+            <button class="btn btn-ghost" id="btn-open-methodology" title="查看数据口径与判断说明">
               口径说明
             </button>
           </div>
         </header>
 
-        <!-- 核心结论 Hero 卡片（三维呈现：① 观测净申赎与质量 · ② 国家队证据等级与方向定性 · ③ 条件估算中心与9情景敏感性区间） -->
+        <!-- 核心结论 Hero 卡片 -->
         <div class="card hero-card" id="hero-card">
           <div class="hero-left">
             <div class="hero-badges">
               <span class="verdict-pill quiet" id="hero-verdict-pill">加载中...</span>
-              <span class="wave-pill neutral hidden" id="hero-wave-pill" title="严格因果三速波段状态机（1日急报 / 5日主判断 / 10日中期确认）">--</span>
-              <span class="evidence-pill high hidden" id="hero-evidence-pill" title="② 国家队七态证据等级徽章">--</span>
+              <span class="evidence-pill high hidden" id="hero-evidence-pill" title="当前证据可信度等级">--</span>
               <span class="stage-pill" id="hero-stage-pill">--</span>
               <span class="date-tag" id="hero-date-tag">--</span>
             </div>
-            <!-- v4.4.0 三速独立状态条：近5日主判断 / 近10日中期趋势 / 今日1日急报（期限严格隔离，互不冒充） -->
+            <!-- v4.5.0 三速独立状态条 -->
             <div class="trispeed-strip hidden" id="hero-trispeed-bar">
               <div class="trispeed-cell" id="ts-cell-5d">
-                <div class="ts-head"><span class="ts-tag">5日主判断</span><span class="ts-cov" id="ts-5d-cov">--</span></div>
+                <div class="ts-head"><span class="ts-tag">近5日主线</span><span class="ts-cov" id="ts-5d-cov">--</span></div>
                 <div class="ts-val" id="ts-5d-val">--</div>
                 <div class="ts-sub" id="ts-5d-sub">--</div>
               </div>
               <div class="trispeed-cell" id="ts-cell-10d">
-                <div class="ts-head"><span class="ts-tag">10日中期趋势</span><span class="ts-cov" id="ts-10d-cov">--</span></div>
+                <div class="ts-head"><span class="ts-tag">近10日趋势</span><span class="ts-cov" id="ts-10d-cov">--</span></div>
                 <div class="ts-val" id="ts-10d-val">--</div>
                 <div class="ts-sub" id="ts-10d-sub">--</div>
               </div>
               <div class="trispeed-cell" id="ts-cell-1d">
-                <div class="ts-head"><span class="ts-tag">1日独立急报</span><span class="ts-cov" id="ts-1d-cov">--</span></div>
+                <div class="ts-head"><span class="ts-tag">今日单日</span><span class="ts-cov" id="ts-1d-cov">--</span></div>
                 <div class="ts-val" id="ts-1d-val">--</div>
                 <div class="ts-sub" id="ts-1d-sub">--</div>
               </div>
             </div>
-            <div class="direction-meta-strip hidden" id="hero-direction-strip"></div>
             <p class="hero-summary" id="hero-summary">
-              正在读取本地历史数据，首次启动将自动回填近 5 年（1,250 个交易日）行情、官方净值与交易所份额...
+              正在读取本地历史数据，首次启动将自动回填近 5 年行情、净值与交易所份额...
             </p>
-            <div class="whipsaw-callout hidden" id="hero-whipsaw-callout">
-              <span class="callout-tag whipsaw">双速防抖 · 静默观察</span>
-              <span id="hero-whipsaw-text"></span>
-            </div>
             <div class="official-callout hidden" id="hero-official-callout">
-              <span class="callout-tag official">已官宣 ETF 事件</span>
+              <span class="callout-tag official">官方公告</span>
               <span id="hero-official-text"></span>
             </div>
             <div class="new-channel-callout hidden" id="hero-new-channel-callout">
-              <span class="callout-tag candidate">低基数新通道候选（并列提示）</span>
+              <span class="callout-tag candidate">新通道参考</span>
               <span id="hero-new-channel-text"></span>
             </div>
             <div class="conflict-callout hidden" id="hero-conflict-callout">
-              <span class="callout-tag conflict">证据冲突提示</span>
+              <span class="callout-tag conflict">信号冲突提示</span>
               <span id="hero-conflict-text"></span>
             </div>
             <div class="rotation-callout hidden" id="hero-rotation-callout">
-              <span class="rotation-label">跨宽基分化/调仓路径</span>
+              <span class="rotation-label">调仓方向</span>
               <span id="hero-rotation-text"></span>
             </div>
             <div class="revision-callout hidden" id="hero-revision-callout">
-              <span class="revision-label">底牌库存校准修订</span>
+              <span class="revision-label">底牌校准</span>
               <span id="hero-revision-text"></span>
             </div>
             <div class="broken-anchor-callout hidden" id="hero-broken-anchor-callout">
-              <span class="revision-label">断锚冷启动提示</span>
+              <span class="revision-label">历史数据提示</span>
               <span id="hero-broken-anchor-text"></span>
             </div>
             <div class="index-strip" id="hero-index-strip">
@@ -173,14 +167,14 @@
 
           <div class="hero-metrics">
             <div class="metric-box">
-              <div class="metric-label">① 观测净申赎与数据质量</div>
+              <div class="metric-label">宽基全池净申赎</div>
               <div class="metric-value" id="metric-pool-flow">--</div>
               <div class="metric-sub" id="metric-pool-split">流入 -- / 流出 --</div>
             </div>
             <div class="metric-box highlight-box">
-              <div class="metric-label">③ 条件估算中心与 9 情景参数敏感性区间</div>
+              <div class="metric-label">国家队估算净买卖</div>
               <div class="metric-value" id="metric-nt-range">--</div>
-              <div class="metric-sub" id="metric-nt-mid">V4_LOCKED_wcap 守恒递推 + 同指数精选对照</div>
+              <div class="metric-sub" id="metric-nt-mid">等待盘后份额披露</div>
             </div>
           </div>
 
@@ -191,44 +185,46 @@
             </svg>
             <div class="score-center">
               <div class="score-num" id="hero-score-num">--</div>
-              <div class="score-caption">异动共振强度</div>
+              <div class="score-caption">信号强度</div>
             </div>
           </div>
         </div>
 
-        <!-- 8 大宽基国家队买卖方块阵（一眼看清各宽基买了多少、卖了多少） -->
+        <!-- 8 大宽基资金分布 -->
         <div class="section-head">
-          <h2 class="section-title">各宽基国家队估算买卖方块</h2>
-          <span class="section-hint">点击任意宽基方块可一键切换下方趋势曲线 · 红=净买入，绿=净卖出，灰=基本未动</span>
+          <h2 class="section-title">8 大宽基资金分布</h2>
+          <span class="section-hint">点击方块切换下方趋势图 · 红=偏买入，绿=偏卖出，灰=平稳</span>
         </div>
         <div class="group-blocks-grid" id="group-blocks-grid"></div>
 
         <!-- 区间累计统计条 -->
-        <div class="window-grid window-grid-5" id="window-stats-grid">
-          <div class="stat-tile"><div class="stat-title">近 5 交易日</div><div class="stat-val" id="ws-5-net">--</div><div class="stat-sub" id="ws-5-sub">--</div></div>
+        <div class="window-grid" id="window-stats-grid">
           <div class="stat-tile"><div class="stat-title">近 20 交易日</div><div class="stat-val" id="ws-20-net">--</div><div class="stat-sub" id="ws-20-sub">--</div></div>
           <div class="stat-tile"><div class="stat-title">近 60 交易日</div><div class="stat-val" id="ws-60-net">--</div><div class="stat-sub" id="ws-60-sub">--</div></div>
           <div class="stat-tile"><div class="stat-title">近 1 年累计</div><div class="stat-val" id="ws-250-net">--</div><div class="stat-sub" id="ws-250-sub">--</div></div>
           <div class="stat-tile"><div class="stat-title">近 5 年累计</div><div class="stat-val" id="ws-1250-net">--</div><div class="stat-sub" id="ws-1250-sub">--</div></div>
         </div>
 
-        <!-- 五维透明信号灯（异动共振强度 · 固定权重永不重归一化 + 12核独立尾盘扩展角标） -->
+        <!-- 五维信号灯 -->
         <div class="section-head">
           <div class="section-head-left">
-            <h2 class="section-title">五维透明信号灯（异动共振强度 · 固定权重）</h2>
-            <span class="section-hint">综合分表示异动共振强度（反向亮灯扣分，永不重归一）· 灯 4 仅作一级集中度/散户否决参考</span>
+            <h2 class="section-title">五维信号灯</h2>
+            <span class="section-hint">综合衡量资金异动与证据一致性</span>
           </div>
-          <span class="tail-badge-pill hidden" id="tail-badge-pill" title="12只汇金核心池独立尾盘30分扩展角标（0%主分权重）"></span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="tail-badge-pill hidden" id="tail-badge-pill" title="12只核心池尾盘30分钟成交参考（不计入主评分）"></span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-lamps">查看信号拆解</button>
+          </div>
         </div>
         <div class="lamps-grid" id="lamps-grid"></div>
 
-        <!-- 资金流趋势双轴图 + 8大宽基结构图 -->
+        <!-- 资金流趋势双轴图 -->
         <div class="charts-row">
           <div class="card chart-card-lg">
             <div class="card-head">
               <div>
                 <h3 class="card-title" id="trend-chart-title">沪深300 国家队估算买卖 vs 沪深300</h3>
-                <p class="card-desc">默认展示所选宽基的国家队估算买卖量 · 可切换全池净申赎或全宽基合计 · 点击柱体跳转当天明细</p>
+                <p class="card-desc">默认展示所选宽基的国家队估算动向，点击柱体可跳转当天明细</p>
               </div>
               <div class="chart-controls">
                 <select id="trend-benchmark-select" class="select-input input-sm" title="切换叠加的宽基指数曲线">
@@ -265,57 +261,44 @@
             </div>
             <div id="chart-trend" class="chart-box" style="height:360px;"></div>
           </div>
-
-          <div class="card chart-card-sm">
-            <div class="card-head">
-              <div>
-                <h3 class="card-title" id="groups-chart-title">当日 8 大宽基国家队动向</h3>
-                <p class="card-desc" id="groups-chart-desc">按指数归集国家队估算买卖中值（亿元），一眼辨别跨宽基换仓方向</p>
-              </div>
-              <div class="chart-controls">
-                <div class="segmented" id="groups-metric-tabs" title="切换 8 大宽基排行统计口径">
-                  <button class="seg-btn active" data-metric="NT">国家队动向</button>
-                  <button class="seg-btn" data-metric="POOL">全池净申赎</button>
-                </div>
-              </div>
-            </div>
-            <div id="chart-groups" class="chart-box" style="height:360px;"></div>
-          </div>
         </div>
 
-        <!-- 零成本池外宽基异动雷达（复用全市场交易所份额回包，仅作轻观察，绝不计入国家队估算金额） -->
+        <!-- 池外宽基异动雷达 -->
         <div class="card radar-card hidden" id="out-of-pool-radar-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">池外宽基异动雷达 <span class="radar-note">仅观察 · 不计入国家队估算金额</span></h3>
-              <p class="card-desc" id="out-of-pool-radar-desc">零额外请求旁路扫描沪深全市场宽基 ETF 单日份额异动，辅助及早发现主监控池之外的新增宽基通道</p>
+              <h3 class="card-title">池外宽基异动雷达 <span class="radar-note">仅作观察，不计入估算</span></h3>
+              <p class="card-desc" id="out-of-pool-radar-desc">监控池以外份额变动较大的宽基 ETF，仅作趋势观察参考</p>
             </div>
           </div>
           <div class="radar-chips-wrap" id="out-of-pool-radar-list"></div>
         </div>
 
-        <!-- 核心宽基 ETF 当日完整明细 -->
+        <!-- 宽基 ETF 当日明细 -->
         <div class="card table-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">核心宽基 ETF 当日完整明细</h3>
-              <p class="card-desc" id="etf-table-desc">覆盖沪深双所 31 只主力宽基与国新央企 ETF（官方 NAV 估值与真实交易所成交额，*表示降级估算额）</p>
+              <h3 class="card-title">宽基 ETF 当日明细</h3>
+              <p class="card-desc" id="etf-table-desc">覆盖 31 只主力宽基 ETF（* 表示估算成交额）</p>
             </div>
-            <div class="filter-pills" id="etf-group-pills"></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="filter-pills" id="etf-group-pills"></div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-etf-cols">展开全部列</button>
+            </div>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" id="etf-detail-table">
               <thead>
                 <tr>
                   <th>代码 / 名称</th>
-                  <th>方向</th>
-                  <th class="num">收盘价</th>
+                  <th>所属指数</th>
+                  <th class="col-extra num">收盘价</th>
                   <th class="num">涨跌幅</th>
                   <th class="num">成交额(亿)</th>
-                  <th class="num" title="当日成交额 ÷ 近20日成交额中位数（抗暴量失真）">较常态量能</th>
-                  <th class="num" title="真实申赎-成交效率 E = |ΔS·NAV| / 真实成交额">效率 E</th>
-                  <th class="num">总份额(亿份)</th>
-                  <th class="num">份额变动(亿份)</th>
+                  <th class="num" title="当日成交额对比近20日正常水平">较常态量能</th>
+                  <th class="col-extra num" title="申赎金额占成交额比例，越高越像机构大单集中申赎">集中度</th>
+                  <th class="col-extra num">总份额(亿份)</th>
+                  <th class="col-extra num">份额变动(亿份)</th>
                   <th class="num">全池净申赎(亿)</th>
                   <th class="num">国家队估买卖(亿)</th>
                 </tr>
@@ -331,7 +314,7 @@
         <header class="page-header">
           <div>
             <h1 class="page-title">每日历史记录日志</h1>
-            <p class="page-subtitle">近 5 年每日动向档案与个人复盘笔记，点击任意一天可查看当日完整明细与写批注</p>
+            <p class="page-subtitle">近 5 年每日动向与复盘笔记，点击卡片查看明细并记录批注</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-ghost" id="btn-export-md">导出 Markdown</button>
@@ -342,15 +325,15 @@
         <div class="card filter-bar-card">
           <div class="filter-row">
             <div class="filter-pills" id="journal-verdict-pills">
-              <button class="pill active" data-verdict="ALL">全部记录</button>
-              <button class="pill" data-verdict="ANOMALY">仅看异动</button>
-              <button class="pill" data-verdict="BUY">疑似买入</button>
-              <button class="pill" data-verdict="SELL">疑似卖出</button>
-              <button class="pill" data-verdict="ROTATION">跨宽基调仓</button>
-              <button class="pill" data-verdict="WAVE_PULLBACK">波段回吐/反抽</button>
+              <button class="pill active" data-verdict="ALL">全部</button>
+              <button class="pill" data-verdict="ANOMALY">异动</button>
+              <button class="pill" data-verdict="BUY">买入</button>
+              <button class="pill" data-verdict="SELL">卖出</button>
+              <button class="pill" data-verdict="ROTATION">调仓</button>
+              <button class="pill" data-verdict="WAVE_PULLBACK">波段回吐</button>
               <button class="pill" data-verdict="CONFLICT">证据冲突</button>
-              <button class="pill" data-verdict="ANOMALY_NEW_CHANNEL">新通道候选</button>
-              <button class="pill" data-verdict="UNCERTAIN">情景分歧</button>
+              <button class="pill" data-verdict="ANOMALY_NEW_CHANNEL">新通道</button>
+              <button class="pill" data-verdict="UNCERTAIN">分歧</button>
             </div>
             <div class="filter-inputs">
               <input type="date" id="journal-start-date" class="text-input input-sm" title="起始日期" />
@@ -372,12 +355,12 @@
         </div>
       </section>
 
-      <!-- 视图 3：双锚底牌与公告 -->
+      <!-- 视图 3：公告与持仓底牌 -->
       <section class="view" id="view-holdings">
         <header class="page-header">
           <div>
-            <h1 class="page-title">官宣公告与双锚底牌视图</h1>
-            <p class="page-subtitle">实名 Top-10（分 Tier A 汇金 / Tier B 政策 / 观察候选 B_CANDIDATE / Tier C 长线）+ 2026H1+ cyrjg 机构/联接结构上界 + 实时库存 H_t [L, U]</p>
+            <h1 class="page-title">公告与持仓底牌</h1>
+            <p class="page-subtitle">汇总定期报告实名持仓、机构持仓上限与每日申赎，推算当前底牌仓位</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-ghost" id="btn-refresh-holdings">刷新底牌与公告</button>
@@ -386,24 +369,24 @@
 
         <div class="window-grid" style="grid-template-columns: repeat(4, 1fr);">
           <div class="stat-tile">
-            <div class="stat-title">实名 Top-10 锚点期</div>
+            <div class="stat-title">实名持仓锚点期</div>
             <div class="stat-val" id="h-report-date">--</div>
-            <div class="stat-sub" id="h-report-meta">来源：东财前十大（保留 rank）</div>
+            <div class="stat-sub" id="h-report-meta">来源：定期报告前十大持有人</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-title">机构结构锚点期 (cyrjg)</div>
+            <div class="stat-title">机构持仓锚点期</div>
             <div class="stat-val text-blue" id="h-struct-date">--</div>
-            <div class="stat-sub" id="h-struct-meta">2026H1+ 后实名官方第二锚点</div>
+            <div class="stat-sub" id="h-struct-meta">最新机构持仓结构报告期</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-title">国家队实名持仓总估值 (A+B)</div>
+            <div class="stat-title">国家队实名持仓总估值</div>
             <div class="stat-val text-red" id="h-total-val">--</div>
-            <div class="stat-sub">按最新净值/收盘价估算（不含观察/长线）</div>
+            <div class="stat-sub">按最新净值估算（不含观察与长线）</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-title">已校准宽基 / 观察候选</div>
+            <div class="stat-title">已覆盖宽基 / 观察名单</div>
             <div class="stat-val" id="h-covered-cnt">--</div>
-            <div class="stat-sub" id="h-cand-sub">观察候选层单独追踪，不计入主估算</div>
+            <div class="stat-sub" id="h-cand-sub">观察名单单独追踪，不计入主估算</div>
           </div>
         </div>
 
@@ -411,8 +394,8 @@
           <div class="card chart-card-sm" style="flex: 1;">
             <div class="card-head">
               <div>
-                <h3 class="card-title">按国家队主体持仓分布（Tier A+B，亿元）</h3>
-                <p class="card-desc">狭义汇金 (Tier A) / 国新 / 诚通金控 / 证金 / 外管局 (Tier B)</p>
+                <h3 class="card-title">按国家队主体持仓分布（亿元）</h3>
+                <p class="card-desc">汇金 / 国新 / 诚通 / 证金 / 外管局</p>
               </div>
             </div>
             <div id="chart-entities" class="chart-box" style="height:300px;"></div>
@@ -421,56 +404,59 @@
           <div class="card chart-card-lg" style="flex: 1.2;">
             <div class="card-head">
               <div>
-                <h3 class="card-title">多源官方主体事件（证监会 / 国新 / 诚通 / 巨潮）</h3>
-                <p class="card-desc">结构化解析 主体×资产范围(ETF/指数/个股)×动作×阶段；仅已执行的 ETF 事件在 1~5 交易日短窗内激活市场级背书</p>
+                <h3 class="card-title">官方主体公告（证监会 / 国新 / 诚通 / 巨潮）</h3>
+                <p class="card-desc">汇总证监会、国新、诚通及巨潮官方公告，仅已落地的 ETF 事件激活短窗参考</p>
               </div>
             </div>
             <div class="ann-list" id="ann-list"></div>
           </div>
         </div>
 
-        <!-- B_CANDIDATE 独立观察候选层（北京诚旸投资） -->
+        <!-- 独立观察候选层（北京诚旸投资） -->
         <div class="card table-card hidden" id="candidate-holdings-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">观察候选层（B_CANDIDATE · 仅观察归档，不计入主估算 A+B）</h3>
-              <p class="card-desc">审慎证据纪律：北京诚旸投资（诚通旗下平台·私募产品资金权属待核）独立展示跟踪，未获官方公告或跨周期实证前绝不并入 Tier A+B 主估算</p>
+              <h3 class="card-title">观察候选层（仅独立追踪，不计入主估算）</h3>
+              <p class="card-desc">北京诚旸投资目前作为独立观察对象单独追踪，未获得官方公告或跨期实证前暂不并入主估算</p>
             </div>
           </div>
           <div class="candidate-chips-wrap" id="candidate-holdings-list"></div>
         </div>
 
-        <!-- 联接基金季频持仓参考（FEEDER_QUARTERLY · 严格不作汇金正触发） -->
+        <!-- 联接基金季频持仓参考 -->
         <div class="card table-card hidden" id="feeder-quarterly-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">联接基金季频持仓参考（FEEDER_QUARTERLY）</h3>
-              <p class="card-desc" id="feeder-quarterly-desc">目标 ETF 季报精确联接份额（强制期初+申购-赎回=期末守恒校验）及核心联接基金 np-cnotice 单行「基金投资」去重金额（2026Q1+ 仅作结构参考，绝不作汇金正触发）</p>
+              <h3 class="card-title">联接基金季频持仓参考</h3>
+              <p class="card-desc" id="feeder-quarterly-desc">汇总目标 ETF 季报与核心联接基金持仓明细，仅作结构参考，不作为买入信号</p>
             </div>
           </div>
-          <div class="table-wrap table-wrap-scroll">
-            <table class="data-table data-table-compact">
-              <thead>
-                <tr>
-                  <th>目标 ETF</th>
-                  <th>报告期</th>
-                  <th>采集口径</th>
-                  <th>联接主体 / 去重份额类</th>
-                  <th class="num">期末持仓 / 基金投资</th>
-                  <th class="num">占目标 ETF</th>
-                  <th class="num">季内申购 / 赎回(亿份)</th>
-                </tr>
-              </thead>
-              <tbody id="feeder-quarterly-body"></tbody>
-            </table>
-          </div>
+          <details class="feeder-details">
+            <summary class="collapse-toggle" data-toggle-feeder>展开联接基金季频明细</summary>
+            <div class="table-wrap table-wrap-scroll" style="margin-top:10px;">
+              <table class="data-table data-table-compact">
+                <thead>
+                  <tr>
+                    <th>目标 ETF</th>
+                    <th>报告期</th>
+                    <th>采集口径</th>
+                    <th>联接主体 / 份额类别</th>
+                    <th class="num">期末持仓 / 基金投资</th>
+                    <th class="num">占目标 ETF</th>
+                    <th class="num">季内申购 / 赎回(亿份)</th>
+                  </tr>
+                </thead>
+                <tbody id="feeder-quarterly-body"></tbody>
+              </table>
+            </div>
+          </details>
         </div>
 
         <div class="card table-card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">31 只宽基 ETF 双锚底牌、季度总申赎抵消率与实时库存总览</h3>
-              <p class="card-desc" id="holdings-gross-summary">同屏对照实名锚点 (Tier A+B)、cyrjg 机构上界、eastmoney_gmbd 季频总申赎与抵消率 K/C、以及守恒库存 H_t [L ~ U]</p>
+              <h3 class="card-title">31 只宽基 ETF 底牌与当前持仓估算</h3>
+              <p class="card-desc" id="holdings-gross-summary">同屏对照实名持仓、机构持仓上限、季度申赎对冲与当前持仓估算区间</p>
             </div>
           </div>
           <div class="table-wrap">
@@ -478,11 +464,11 @@
               <thead>
                 <tr>
                   <th>ETF 代码 / 名称</th>
-                  <th class="num">实名锚点 (Tier A+B)</th>
-                  <th class="num">cyrjg 机构上界 (直持/宽)</th>
-                  <th class="num">季频总申赎 / 抵消率 K/C</th>
-                  <th class="num">当前库存 H_t [L ~ U]</th>
-                  <th>实名 / 观察 / 长线持有人明细</th>
+                  <th class="num">实名持仓</th>
+                  <th class="num">机构上限 (直持/宽)</th>
+                  <th class="num">季度申赎 / 对冲比</th>
+                  <th class="num">当前持仓估算 [区间]</th>
+                  <th>持有人明细</th>
                 </tr>
               </thead>
               <tbody id="holdings-table-body"></tbody>
@@ -495,8 +481,8 @@
       <section class="view" id="view-settings">
         <header class="page-header">
           <div>
-            <h1 class="page-title">桌面行为、提醒规则与 Webhook 设置</h1>
-            <p class="page-subtitle">开机自动补录漏日数据、本地去重防打扰，所有配置保存在本地 SQLite</p>
+            <h1 class="page-title">桌面行为、提醒规则与推送设置</h1>
+            <p class="page-subtitle">配置自动巡检、提醒门槛与通知通道，所有设置保存在本地</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-primary" id="btn-save-settings">保存全部设置</button>
@@ -504,15 +490,15 @@
         </header>
 
         <div class="settings-grid">
-          <!-- Win11 晚间定时自动巡检与同步 -->
+          <!-- 工作日盘后定时自动巡检 -->
           <div class="card settings-card">
-            <h3 class="card-title">Win11 零后台常驻 · 周一至周五盘后定时巡检</h3>
-            <p class="card-desc">不占托盘与内存：周一至周五晚上等交易所公布官方 ETF 份额后自动静默跑一次核实；经双速引擎确认买入/卖出（或数据源故障）才弹大号卡片，无事直接静默退出（若当晚关机错过，下次开机自动补跑）。4月初年报 / 9月初半年报实名底牌亦会全自动检查更新。</p>
+            <h3 class="card-title">工作日盘后自动巡检</h3>
+            <p class="card-desc">工作日盘后自动核实官方份额，仅在出现异动或异常时提醒</p>
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">周一至周五盘后自动定时巡检（推荐开启）</div>
-                <div class="setting-hint" id="set-autostart-hint">写入 Win11 原生任务计划程序（免管理员权限），默认周一至周五 22:30 核实官方结论，错过自动开机补跑</div>
+                <div class="setting-label">工作日盘后自动巡检（推荐开启）</div>
+                <div class="setting-hint" id="set-autostart-hint">注册本地定时巡检，工作日 22:30 核实，关机错过自动补跑</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-autostart" />
@@ -522,16 +508,16 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">工作日自动巡检时间（建议 22:00 ~ 23:00）</div>
-                <div class="setting-hint">上交所/深交所通常在 20:00 ~ 22:00 公布当日 ETF 份额（放量日可能稍晚），默认 22:30 确保拿到正式核实结论</div>
+                <div class="setting-label">工作日自动巡检时间</div>
+                <div class="setting-hint">沪深交易所通常晚间公布当日份额，建议设为 22:00 后</div>
               </div>
               <input type="time" id="set-schedule-time" class="text-input input-num" value="22:30" />
             </div>
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">首次/全量历史回填交易日数</div>
-                <div class="setting-hint">默认 1250 个交易日（约 5 年，可调范围 30~1300；全新电脑首次回补约 2 分钟）</div>
+                <div class="setting-label">历史数据回填交易日数</div>
+                <div class="setting-hint">默认回填近 5 年（1250 交易日，可调 30~1300）</div>
               </div>
               <input type="number" id="set-backfill-days" class="text-input input-num" min="30" max="1300" />
             </div>
@@ -544,12 +530,12 @@
           <!-- 告警触发规则 -->
           <div class="card settings-card">
             <h3 class="card-title">提醒触发与防打扰规则</h3>
-            <p class="card-desc">仅对交易所份额核实后的正式结论弹窗（不用盘面猜想打扰），同一交易日不重复轰炸。</p>
+            <p class="card-desc">仅在交易所份额核实后推送正式结论，同日不重复打扰</p>
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">数据源异常 / 连续缺数自动弹窗预警（推荐开启）</div>
-                <div class="setting-hint">若连续 ≥2 天份额未核实或连续同步报错，自动弹醒目提醒提示排查接口或升级 akshare</div>
+                <div class="setting-label">数据源异常自动预警（推荐开启）</div>
+                <div class="setting-hint">连续多日缺少份额或接口报错时弹出异常预警</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-health-notify" />
@@ -559,8 +545,8 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">每日核实后必发精简日报</div>
-                <div class="setting-hint">关闭 = 平时静默仅异动才通知；开启 = 每天份额核实后固定发一条小结</div>
+                <div class="setting-label">每日核实后发送简报</div>
+                <div class="setting-hint">关闭仅异动提醒，开启则每日核实后发送一条小结</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-daily-summary" />
@@ -570,8 +556,8 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">波段持续期间每日大额继续弹窗</div>
-                <div class="setting-hint">关闭（推荐）= 仅在 5 日波段启动、10 日确认升级、波段反转或 1 日极端/官宣急报时弹窗（月均 1~2 次，不连续刷屏）；开启 = 同波段内每日大额继续弹窗</div>
+                <div class="setting-label">波段持续期间每日继续提醒</div>
+                <div class="setting-hint">关闭仅在波段启动或切换时提醒，开启则波段内每日提醒</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-wave-daily-repeat" />
@@ -581,8 +567,8 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">新官宣增持公告立刻高优推送</div>
-                <div class="setting-hint">巨潮资讯网监测到中央汇金/国新/诚通新公告时立即提醒</div>
+                <div class="setting-label">新官方增持公告立即推送</div>
+                <div class="setting-hint">监测到汇金、国新、诚通新公告时立即推送</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-ann-notify" />
@@ -592,8 +578,8 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">双锚自动动态校准标尺（推荐开启）</div>
-                <div class="setting-hint" id="set-scale-live-hint">按前日总规模 A_prev 占比 + 近120日稳健 MAD 自动伸缩刻度，无内生性漂移</div>
+                <div class="setting-label">动态校准告警门槛（推荐开启）</div>
+                <div class="setting-hint" id="set-scale-live-hint">随市场总规模与近期波动自动调整触发门槛</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="set-auto-calibrate" />
@@ -603,10 +589,10 @@
 
             <div class="setting-item">
               <div>
-                <div class="setting-label">双锚标尺灵敏度档位（强信号锚 b_s）</div>
-                <div class="setting-hint">v4.0 实证锁定默认 0.65%（温和线 0.26%）；切换后保存将自动按新标尺重算全历史</div>
+                <div class="setting-label">动态标尺灵敏度档位</div>
+                <div class="setting-hint">默认 0.65%，调整后保存将按新档位重算历史记录</div>
               </div>
-              <div class="segmented" id="set-scale-bs-tabs" title="切换 v4.0 双锚标尺强信号基准比例 b_s">
+              <div class="segmented" id="set-scale-bs-tabs" title="切换强信号基准比例">
                 <button type="button" class="seg-btn" data-bs="0.60">0.60% 偏敏</button>
                 <button type="button" class="seg-btn active" data-bs="0.65">0.65% 默认</button>
                 <button type="button" class="seg-btn" data-bs="0.70">0.70% 保守</button>
@@ -615,7 +601,7 @@
 
             <div class="threshold-row">
               <label>
-                <span>手动净申赎告警线 (亿元，仅关闭双锚自动校准时生效)</span>
+                <span>手动净申赎告警线 (亿元，仅关闭动态校准时生效)</span>
                 <input type="number" step="10" id="set-alert-flow" class="text-input" />
               </label>
             </div>
@@ -623,14 +609,14 @@
 
           <!-- 全套通知通道 -->
           <div class="card settings-card settings-card-full">
-            <h3 class="card-title">通知与 Webhook 推送通道（可按需开关并一键测试）</h3>
+            <h3 class="card-title">通知与 Webhook 推送通道</h3>
             <div class="channels-grid">
-              <!-- Win11 原生大号置顶提醒卡片 -->
+              <!-- Win11 大号置顶提醒卡片 -->
               <div class="channel-box">
                 <div class="channel-head">
                   <div>
-                    <div class="setting-label">Win11 大号置顶提醒卡片（需手动关闭）</div>
-                    <div class="setting-hint">大尺寸高对比浅色弹窗，绝不自动消失，直到您点击“我知道了”或“打开看板”</div>
+                    <div class="setting-label">桌面置顶弹窗提醒</div>
+                    <div class="setting-hint">弹出高对比桌面提示卡，需手动点击关闭</div>
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="win_toast">预览弹窗</button>
@@ -644,7 +630,7 @@
                 <div class="channel-head">
                   <div>
                     <div class="setting-label">飞书机器人 Webhook</div>
-                    <div class="setting-hint">支持飞书群自定义机器人，可选填加签 Secret</div>
+                    <div class="setting-hint">支持飞书群自定义机器人，可选填加签密钥</div>
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="feishu">一键测试</button>
@@ -662,7 +648,7 @@
                 <div class="channel-head">
                   <div>
                     <div class="setting-label">企业微信机器人 Webhook</div>
-                    <div class="setting-hint">企业微信群机器人 Markdown 消息推送</div>
+                    <div class="setting-hint">支持企业微信群机器人消息推送</div>
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="wecom">一键测试</button>
@@ -679,7 +665,7 @@
                 <div class="channel-head">
                   <div>
                     <div class="setting-label">个人微信推送（Server酱 / PushPlus）</div>
-                    <div class="setting-hint">无需建群，直接把异动摘要推到你的个人微信</div>
+                    <div class="setting-hint">无需建群，直接将异动摘要推送到个人微信</div>
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="personal_wechat">一键测试</button>
@@ -700,7 +686,7 @@
                 <div class="channel-head">
                   <div>
                     <div class="setting-label">自定义通用 Webhook</div>
-                    <div class="setting-hint">以 POST JSON 发送标题、摘要与结构化金额字段</div>
+                    <div class="setting-hint">以 POST JSON 格式推送标题、摘要与金额数据</div>
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="custom_webhook">一键测试</button>
@@ -807,14 +793,14 @@
   <div class="modal-backdrop hidden" id="method-modal">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.3 双层双速架构（Layer 1 守恒核 + Layer 2 滚动周度波段与日度急报）说明</h3>
+        <h3>GJDJK v4.5.0 口径与使用说明</h3>
         <button class="btn-icon" id="btn-close-method">✕</button>
       </div>
       <div class="modal-body">
-        <p><strong>① 观测净申赎与数据质量</strong>：基于沪深交易所官方每日总份额与东财官方日频单位净值 <code>NAV</code>，采用精确折算因子 <code>a_t = NAV_{t-1}(1+r_t)/NAV_t</code> 叠加份额同向确认识别真实拆合份；严格 12 只汇金核心池齐备（结合 <code>JJGG</code> 官方停复牌/折算公告豁免）+ 沪深 ≥90% 覆盖才升格 <code>VERIFIED</code>，剔除未确认启发式拆份。</p>
-        <p><strong>② Layer 2 双速引擎（滚动 5 日周度主判断 + 日度极端急报，v4.3）</strong>：综合 <strong>未截断精选对照残差 R_ff</strong>、<strong>12 核跨宽基同步脉冲</strong>、<strong>官方已执行 ETF 事件短窗（1~5 交易日且校验方向+范围）</strong> 与 <strong><code>E &lt; 15%</code> 散户否决阀</strong>，并采用严格零前视双速决策：<strong>慢速主通道</strong>要求近 5 个交易日滚动累计达 <code>±1.8×强线</code>、9 情景同号且无 5 日 <code>R_ff</code> 冲突方确立周度波段；<strong>快速急报通道</strong>在单日出现 <code>≥2.0×强线</code> 极端扫货/砸盘或官宣匹配时零延迟触发（绝不错过重大拐点）。未形成周度波段且未达急报线的单日脉冲归为 <code>ISOLATED_FLOW</code> 静默退出，波段内反向回吐归为 <code>WAVE_PULLBACK</code> 静默防隔日翻脸；周一至周五 22:30 自动静默巡检，仅在有确认买入/卖出（或重大冲突/新通道候选）时弹窗。</p>
-        <p><strong>③ Layer 1 守恒估算中心与 9 情景参数敏感性区间</strong>：延续 <code>V4_LOCKED_wcap</code> 守恒库存递推（<code>w_prior = min(w_prior, r_struct)</code>，实名锚与结构锚双时钟独立追踪），在全部 9 条情景路径 <code>(m_buy, m_sell) ∈ {0.5, 1.0, 2.0}²</code> 上严格满足 <code>0 ≤ L_t ≤ H_t ≤ U_t ≤ S_t</code>。五维信号灯表征「异动共振强度」，灯 4 改口为「一级集中度参考（散户否决参考）」。</p>
-        <p><strong>可观测物理边界诚实声明</strong>：日频一级份额数据仅刻画「可由一级市场净申赎观测到的国家队动向」，无法捕捉二级市场直接扫货换手；9 情景包络是<strong>显式模型情景区间</strong>而非统计学 95% 置信区间；池外宽基雷达与观察候选层（北京诚旸投资）均不计入国家队估算金额。</p>
+        <p><strong>1. 数据来源与核实</strong>：每日收盘后自动同步沪深交易所官方 ETF 份额与基金净值，核心宽基与全市场覆盖达标后标记为「份额已核实」。</p>
+        <p><strong>2. 三速方向判断</strong>：同时跟踪「近5日主线」（累计达 2.5 倍强阈值且无方向冲突时确认波段）、「近10日趋势」与「今日单日」（单日大额突发或官方增持公告时即时提醒）；波段内小幅回吐或零星波动保持静默。</p>
+        <p><strong>3. 国家队估算区间</strong>：结合定期报告实名持仓、机构持仓上限与每日申赎变化，给出多情景下的保守估算中值与波动区间，并通过「信号强度」综合评估证据一致性。</p>
+        <p><strong>4. 使用边界提示</strong>：本工具基于一级市场 ETF 份额申赎推算机构动向，无法直接观测二级市场买卖；「池外宽基异动」与「观察候选」仅作辅助参考，不计入国家队估算金额。</p>
       </div>
     </div>
   </div>

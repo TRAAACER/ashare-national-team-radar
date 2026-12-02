@@ -52,6 +52,13 @@ V4_LOCKED_BASE_SPEC: dict[str, Any] = {
     "cap_w_by_struct": True,
 }
 
+V45_PROD_SPEC: dict[str, Any] = dict(
+    V4_LOCKED_BASE_SPEC,
+    f2_zombie_governance=True,
+    unclamped_ctl=True,
+    frenzy_guard=True,
+)
+
 M4_DIAG_SPEC: dict[str, Any] = {
     "use_ctl": True,
     "use_recon": True,
@@ -110,6 +117,30 @@ def _sample_std(vals: list[float]) -> float:
     mean_v = sum(vals) / n
     var = sum((x - mean_v) ** 2 for x in vals) / (n - 1)
     return math.sqrt(max(0.0, var))
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float | None:
+    """计算严格有限正权重序列的加权中位数（用于 F2 对照池僵尸零流降权）."""
+    clean = [
+        (float(v), float(w))
+        for v, w in pairs
+        if _is_finite(v) and _is_finite(w) and float(w) > 0.0
+    ]
+    if not clean:
+        return None
+    clean.sort(key=lambda x: x[0])
+    total_w = sum(w for _, w in clean)
+    if total_w <= 0.0:
+        return None
+    half = 0.5 * total_w
+    cum = 0.0
+    for i, (v, w) in enumerate(clean):
+        cum += w
+        if abs(cum - half) <= 1e-12 and i + 1 < len(clean):
+            return 0.5 * (v + clean[i + 1][0])
+        if cum >= half:
+            return v
+    return clean[-1][0]
 
 
 def _odds(p: float, m: float) -> float:
@@ -550,28 +581,6 @@ def evaluate_v4_lamp5_counter_cyclical(
 
     if data_stage == "VERIFIED" and F_hat_yi is not None and _is_finite(F_hat_yi):
         f_val = float(F_hat_yi)
-        if (pos <= 40.0 or pct <= -0.35) and f_val >= tm:
-            score = round(_clamp(74.0 + (40.0 - min(pos, 40.0)) * 0.5 + abs(min(0.0, pct)) * 8.0, 74.0, 100.0), 1)
-            return {
-                "id": "counter_cyclical_context",
-                "name": "逆周期位置与量能",
-                "state": "buy",
-                "score": score,
-                "value_text": f"低位逆势托盘 (60日分位 {pos:.0f}%)",
-                "threshold_text": "低位≤40%/跌≤-0.35% 托盘 · 高位≥75%/涨≥+0.6% 降温",
-                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），配合国家队净买入 {f_val:+.1f}亿，逆周期护盘特征显著。",
-            }
-        if (pos >= 75.0 or pct >= 0.60) and f_val <= -tm:
-            score = round(_clamp(72.0 + max(0.0, pos - 75.0) * 0.7 + max(0.0, pct) * 8.0, 72.0, 100.0), 1)
-            return {
-                "id": "counter_cyclical_context",
-                "name": "逆周期位置与量能",
-                "state": "sell",
-                "score": score,
-                "value_text": f"高位逢高降温 (60日分位 {pos:.0f}%)",
-                "threshold_text": "低位≤40%/跌≤-0.35% 托盘 · 高位≥75%/涨≥+0.6% 降温",
-                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），配合国家队净卖出 {f_val:+.1f}亿，符合逆周期降温特征。",
-            }
         if pos >= 85.0 and f_val >= tm:
             return {
                 "id": "counter_cyclical_context",
@@ -579,8 +588,72 @@ def evaluate_v4_lamp5_counter_cyclical(
                 "state": "neutral",
                 "score": 20.0,
                 "value_text": f"极高位申购警惕追涨 (60日分位 {pos:.0f}%)",
-                "threshold_text": "低位≤40%/跌≤-0.35% 托盘 · 高位≥75%/涨≥+0.6% 降温",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
                 "detail": f"沪深300 处于近60日价格区间 {pos:.0f}% 极高位，此时净买入不具备低位托底特征，显式降分警示追涨风险。",
+            }
+        if pos <= 40.0 and f_val >= tm:
+            score = round(_clamp(74.0 + (40.0 - min(pos, 40.0)) * 0.5 + abs(min(0.0, pct)) * 8.0, 74.0, 100.0), 1)
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "buy",
+                "score": score,
+                "value_text": f"低位逆势托盘 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），配合国家队净买入 {f_val:+.1f}亿，逆周期护盘特征显著。",
+            }
+        if pos < 75.0 and pct <= -0.35 and f_val >= tm:
+            score = round(_clamp(70.0 + abs(min(0.0, pct)) * 8.0, 70.0, 94.0), 1)
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "buy",
+                "score": score,
+                "value_text": f"回调逆势承接 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}% 且当日回撤 {pct:+.2f}%，配合国家队净买入 {f_val:+.1f}亿，呈现回调承接特征。",
+            }
+        if pct <= -0.35 and f_val >= tm:
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "neutral",
+                "score": 28.0,
+                "value_text": f"中高位回调承接 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 处于近60日区间 {pos:.0f}% 中高位，虽当日回撤 {pct:+.2f}% 且净买入 {f_val:+.1f}亿，位置偏高按中性观察。",
+            }
+        if pos >= 75.0 and f_val <= -tm:
+            score = round(_clamp(72.0 + max(0.0, pos - 75.0) * 0.7 + max(0.0, pct) * 8.0, 72.0, 100.0), 1)
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "sell",
+                "score": score,
+                "value_text": f"高位逢高降温 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），配合国家队净卖出 {f_val:+.1f}亿，符合逆周期降温特征。",
+            }
+        if pos > 40.0 and pct >= 0.60 and f_val <= -tm:
+            score = round(_clamp(68.0 + max(0.0, pct) * 8.0, 68.0, 94.0), 1)
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "sell",
+                "score": score,
+                "value_text": f"反弹逢涨减仓 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}% 且当日反弹 {pct:+.2f}%，配合国家队净卖出 {f_val:+.1f}亿，呈现逢涨减仓特征。",
+            }
+        if pct >= 0.60 and f_val <= -tm:
+            return {
+                "id": "counter_cyclical_context",
+                "name": "逆周期位置与量能",
+                "state": "neutral",
+                "score": 30.0,
+                "value_text": f"低位反弹净流出 (60日分位 {pos:.0f}%)",
+                "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+                "detail": f"沪深300 处于近60日区间 {pos:.0f}% 低位，当日反弹 {pct:+.2f}% 出现净流出 {f_val:+.1f}亿，不构成高位降温信号。",
             }
         return {
             "id": "counter_cyclical_context",
@@ -588,12 +661,12 @@ def evaluate_v4_lamp5_counter_cyclical(
             "state": "neutral",
             "score": 24.0,
             "value_text": f"位置中性 (60日分位 {pos:.0f}%)",
-            "threshold_text": "低位≤40%/跌≤-0.35% 托盘 · 高位≥75%/涨≥+0.6% 降温",
-            "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），未见显著低位托底或高位降温背离（与灯1独立，不重复计票）。",
+            "threshold_text": "低位≤40%托盘 · 回调承接 · 高位≥75%降温",
+            "detail": f"沪深300 前日处于近60日价格区间 {pos:.0f}%（当日 {pct:+.2f}%），未见明显低位护盘或高位减仓信号。",
         }
 
     # 未核实日（MARKET_PRELIM / SHARES_PARTIAL）盘面逆周期初判
-    if (pos <= 40.0 or pct <= -0.60) and pct <= 0.50 and vr >= 1.35:
+    if pos <= 40.0 and pct <= 0.50 and vr >= 1.35:
         score = round(_clamp(65.0 + abs(min(0.0, pct)) * 10.0, 65.0, 92.0), 1)
         return {
             "id": "counter_cyclical_context",
@@ -603,6 +676,17 @@ def evaluate_v4_lamp5_counter_cyclical(
             "value_text": f"低位放量疑似托盘 (60日分位 {pos:.0f}%)",
             "threshold_text": "低位≤40%放量托盘 / 高位≥75%巨量降温",
             "detail": f"沪深300 位于60日区间 {pos:.0f}%（{pct:+.2f}%），核心宽基量比 {vr:.2f}x 显著放量，待份额核实。",
+        }
+    if pos < 75.0 and pct <= -0.60 and vr >= 1.35:
+        score = round(_clamp(65.0 + abs(min(0.0, pct)) * 10.0, 65.0, 92.0), 1)
+        return {
+            "id": "counter_cyclical_context",
+            "name": "逆周期位置与量能",
+            "state": "buy",
+            "score": score,
+            "value_text": f"回调放量疑似承接 (60日分位 {pos:.0f}%)",
+            "threshold_text": "低位≤40%放量托盘 / 高位≥75%巨量降温",
+            "detail": f"沪深300 位于60日区间 {pos:.0f}%（{pct:+.2f}%），回撤伴随核心宽基量比 {vr:.2f}x 放量，待份额核实。",
         }
     if pos >= 75.0 and pct >= 0.0 and vr >= 1.80:
         return {
@@ -762,6 +846,7 @@ class NationalTeamAnalyzer:
             ins_risk = bool(meta.get("insurer_risk", False))
             style = INDEX_STYLE_MAP.get(ex_idx, "broad")
             prev_r: dict[str, Any] | None = None
+            zero_flow_hist: list[int] = []
             for row in series:
                 d = row["trade_date"]
                 sh = float(row["total_shares"]) if _is_finite(row.get("total_shares")) and float(row["total_shares"]) > 0 else None
@@ -792,6 +877,11 @@ class NationalTeamAnalyzer:
                             sp_adj = (p_sh * a_t if is_sp else p_sh) / 1e8
                             d_yi = (sh - (p_sh * a_t if is_sp else p_sh)) / 1e8
                             aum_prev = (p_sh / 1e8) * p_nav
+                            z20 = (
+                                sum(zero_flow_hist[-20:]) / len(zero_flow_hist[-20:])
+                                if len(zero_flow_hist) >= 5
+                                else 0.0
+                            )
                             if sp_adj > 0 and aum_prev >= 1.5:
                                 q_raw = d_yi / sp_adj
                                 q_j = _clamp(q_raw, -0.10, 0.10)
@@ -802,10 +892,13 @@ class NationalTeamAnalyzer:
                                         "q_j": q_j,
                                         "q_j_unclamped": q_j_unclamped,
                                         "aum_prev_yi": aum_prev,
+                                        "d_yi": d_yi,
+                                        "zero_rate_20d": z20,
                                         "insurer_risk": ins_risk,
                                         "style": style,
                                     }
                                 )
+                            zero_flow_hist.append(1 if abs(d_yi) < 1e-4 else 0)
                 if sh is not None:
                     prev_r = {"d": d, "sh": sh, "nav": nav}
         return out
@@ -932,13 +1025,13 @@ class NationalTeamAnalyzer:
         min_log_date: str | None = None,
         lease_owner_id: str | None = None,
         enable_wave_regime: bool = True,
+        spec_mode: str = "v4.5",
     ) -> int:
         """
-        v4.0 全量严格因果重算引擎：
+        v4.5 全量严格因果重算引擎（兼容 spec_mode='v4_locked'）：
           1) Step 1：精确 NAV 拆合份与净申赎、20日中位数常态量比、DB 5日尾盘基线、真实成交效率 eff_ratio；
-          2) Step 2 & 3：9 条联合情景库存守恒递推 + M4 诊断基准 + 披露日重放修订 + 断锚冷启动比例截顶；
-          3) Step 4：t-1 A_prev 双锚稳健 MAD 标尺 + 统一状态机 + 动态高证据核心通道 + 固定 5 灯 + 12 核 tail_badge；
-          4) 单次原子短事务发布 etf_daily 派生列 + etf_inventory_daily + daily_logs（100% 保护 user_notes）。
+          2) Step 2 & 3 & 4：单趟因果按日期正序推进（F2 对照池僵尸零流降权 + 9情景库存守恒 + F3 狂热日库存缓冲隔离 + Layer 2 三速引擎）；
+          3) 单次原子短事务发布 etf_daily 派生列 + etf_inventory_daily + daily_logs（100% 保护 user_notes）。
         """
         raw_rows = self.db.get_all_etf_daily()
         if not raw_rows:
@@ -954,12 +1047,14 @@ class NationalTeamAnalyzer:
         earliest_code_date: dict[str, str] = {}
         latest_code_date: dict[str, str] = {}
         first_share_dates: list[str] = []
+        main_zero20: dict[tuple[str, str], float] = {}
 
         # === Step 1: 精确拆合份、净流、20日中位量比、5日尾盘基线、真实成交效率 ===
         for code, series in by_code.items():
             series.sort(key=lambda x: x["trade_date"])
             amt_window: list[float] = []
             tail_amt_window: list[float] = []
+            zero_flow_hist_m: list[int] = []
             prev_share_row: dict[str, Any] | None = None
             prev_trading_had_missing_shares = False
             prev_close_val: float | None = None
@@ -1098,6 +1193,15 @@ class NationalTeamAnalyzer:
                     if prev_share_row is not None:
                         prev_trading_had_missing_shares = True
 
+                if flow_status in ("ok", "split_adjusted") and D_yi is not None:
+                    z20_m = (
+                        sum(zero_flow_hist_m[-20:]) / len(zero_flow_hist_m[-20:])
+                        if len(zero_flow_hist_m) >= 5
+                        else 0.0
+                    )
+                    main_zero20[(code, d)] = z20_m
+                    zero_flow_hist_m.append(1 if abs(float(D_yi)) < 1e-4 else 0)
+
                 eff_ratio: float | None = None
                 if F_yi is not None and amt > 0 and amt_est == 0:
                     eff_ratio = round(abs(F_yi) * 1e8 / amt, 6)
@@ -1191,11 +1295,16 @@ class NationalTeamAnalyzer:
         halt_split_map = self._load_pit_halt_split_map()
         all_pit_announcements = self._load_all_pit_announcements()
 
-        # === Step 2 & 3: 9 条联合情景路径 + M4 诊断基准（全因果单趟按日期正序推进）===
+        # === Step 2, 3 & 4: 单趟全因果按日期正序推进（9联合情景 + M4 + 对照池治理 + 狂热防护 + Layer 2 三速引擎）===
+        base_spec = V4_LOCKED_BASE_SPEC if spec_mode == "v4_locked" else V45_PROD_SPEC
+        use_f2_gov = bool(base_spec.get("f2_zombie_governance"))
+        use_unclamped_ctl = bool(base_spec.get("unclamped_ctl"))
+        use_frenzy_guard = bool(base_spec.get("frenzy_guard"))
+
         all_paths: dict[str, dict[str, Any]] = {}
         for mb, ms in SCENARIO_GRID_9:
             key = f"b{int(round(mb * 10)):02d}_s{int(round(ms * 10)):02d}"
-            all_paths[key] = dict(V4_LOCKED_BASE_SPEC, m_buy=mb, m_sell=ms)
+            all_paths[key] = dict(base_spec, m_buy=mb, m_sell=ms)
         all_paths["M4"] = dict(M4_DIAG_SPEC)
         center_key = "b10_s10"
         grid_keys = [f"b{int(round(mb * 10)):02d}_s{int(round(ms * 10)):02d}" for mb, ms in SCENARIO_GRID_9]
@@ -1205,15 +1314,38 @@ class NationalTeamAnalyzer:
         day_pit_info: dict[str, dict[str, dict[str, Any]]] = {}
         day_q_by_idx: dict[str, dict[str, tuple[float | None, int, bool]]] = {}
         day_style_base: dict[str, dict[str, float | None]] = {}
-        # 每日每路径结果缓存：day_etf_inv[d][code] -> {center, scen_dF_map, m4_dF, anchor_status, ...}
         day_etf_inv: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         inventory_rows_to_write: list[dict[str, Any]] = []
+        frenzy_dates: set[str] = set()
 
         # 动态高证据核心通道 E_t^hi 状态（仅依 center 路径严格因果更新）
         hi_channel_state: dict[str, tuple[bool, int]] = {
             c: (c in self.huijin_core_codes, 0) for c in self.etf_map
         }
         day_hi_channel: dict[str, set[str]] = {}
+
+        hist_nt_ratios: list[float] = []
+        rolling_F_slots: list[float | None] = []
+        rolling_core_F_slots: list[float | None] = []
+        rolling_r_ff_slots: list[float | None] = []
+        wave_tracker = WaveRegimeTracker(
+            cooldown_trading_days=5,
+            weekly_wave_mult=2.5,
+            confirm_10d_mult=3.5,
+            flash_mult=2.0,
+        )
+        last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
+        buy_streak = 0
+        sell_streak = 0
+        daily_logs_all: dict[str, dict[str, Any]] = {}
+        prev_processed_date: str | None = None
+
+        def _trading_day_gap(d1: str, d2: str) -> int:
+            if d1 in cal_date_to_idx and d2 in cal_date_to_idx:
+                return cal_date_to_idx[d2] - cal_date_to_idx[d1]
+            i1 = bisect.bisect_left(trading_calendar, d1)
+            i2 = bisect.bisect_left(trading_calendar, d2)
+            return i2 - i1
 
         for d in dates_sorted:
             day_rows = enriched_by_date[d]
@@ -1226,7 +1358,7 @@ class NationalTeamAnalyzer:
                     ns=ns,
                     ss=ss,
                     trade_date=d,
-                    w_zero=V4_LOCKED_BASE_SPEC["w_zero"],
+                    w_zero=base_spec["w_zero"],
                     cap_w_by_struct=True,
                 )
             day_pit_info[d] = pit_info
@@ -1287,15 +1419,19 @@ class NationalTeamAnalyzer:
                 if r["_exact_index"] in exog_nc_target_indices and pit_info[r["code"]]["w_prior"] < 0.05
             }
 
+            hs300_bm_d = bm_by_date.get(d, {}).get("000300") or {}
+            hs300_pct_d = float(hs300_bm_d["pct_chg"]) if _is_finite(hs300_bm_d.get("pct_chg")) else 0.0
+            hs300_pos60_d = bm_feat.get(("000300", d), {"pos_prev": 0.5})["pos_prev"] * 100.0
+
             # 整理当日精选对照池（区分纯净标的与商业险资大户污染标的）及宽基风格基线
-            style_q_clean: dict[str, list[float]] = defaultdict(list)
+            style_q_clean: dict[str, list[tuple[float, float]]] = defaultdict(list)
             q_by_idx_d: dict[str, tuple[float | None, int, bool]] = {}
             all_indices_today = set(by_idx.keys()) | {
                 ex for (td_c, ex) in control_pool_q.keys() if td_c == d
             }
             for ex_idx in all_indices_today:
-                clean_peers: list[float] = []
-                risky_peers: list[float] = []
+                clean_peers_w: list[tuple[float, float]] = []
+                risky_peers_w: list[tuple[float, float]] = []
                 for pr in by_idx.get(ex_idx, []):
                     pc = pr["code"]
                     if pc in excluded_nc_controls:
@@ -1307,18 +1443,35 @@ class NationalTeamAnalyzer:
                         sp_peer = float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"])
                         if sp_peer > 0:
                             denom = max(0.5, 1.0 - p_hist)
-                            # Layer 2 未截断对照流率：不采用 Layer 1 的 ±10% 截断（仅 ±50% 极端防误值），保留 924 狂热日真实对照组暴冲信号
-                            q_j = _clamp((float(pr["_D_yi"]) / sp_peer) / denom, -0.50, 0.50)
-                            clean_peers.append(q_j)
+                            d_yi_p = float(pr["_D_yi"])
+                            q_j = _clamp((d_yi_p / sp_peer) / denom, -0.50, 0.50)
+                            if use_f2_gov:
+                                z20_p = main_zero20.get((pc, d), 0.0)
+                                is_zz_p = abs(d_yi_p) < 1e-4 and (z20_p > 0.50 or aum_p < 5.0)
+                                w_p = 0.35 if is_zz_p else 1.0
+                            else:
+                                w_p = 1.0
+                            clean_peers_w.append((q_j, w_p))
                 for cr in control_pool_q.get((d, ex_idx), []):
                     q_l2 = cr.get("q_j_unclamped", cr["q_j"])
-                    if cr["insurer_risk"]:
-                        risky_peers.append(q_l2)
+                    if use_f2_gov:
+                        d_yi_c = float(cr.get("d_yi", 0.0))
+                        z20_c = float(cr.get("zero_rate_20d", 0.0))
+                        aum_c = float(cr.get("aum_prev_yi", 0.0))
+                        is_zz_c = abs(d_yi_c) < 1e-4 and (z20_c > 0.50 or aum_c < 5.0)
+                        w_c = 0.35 if is_zz_c else 1.0
                     else:
-                        clean_peers.append(q_l2)
-                use_peers = clean_peers if clean_peers else risky_peers
-                q_idx_val = float(median(use_peers)) if use_peers else None
-                # 检测全指数同步暴增（|q_ctl| >= 2.5% 且目标高控盘均值同向 >= 2.5%）-> 降权对照防过度扣减
+                        w_c = 1.0
+                    if cr["insurer_risk"]:
+                        risky_peers_w.append((q_l2, w_c))
+                    else:
+                        clean_peers_w.append((q_l2, w_c))
+                use_peers_w = clean_peers_w if clean_peers_w else risky_peers_w
+                if use_f2_gov:
+                    q_idx_val = _weighted_median(use_peers_w) if use_peers_w else None
+                else:
+                    q_idx_val = float(median([v for v, _ in use_peers_w])) if use_peers_w else None
+
                 hi_rel = [
                     float(pr["_D_yi"]) / (float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"]))
                     for pr in by_idx.get(ex_idx, [])
@@ -1332,23 +1485,30 @@ class NationalTeamAnalyzer:
                     and (q_idx_val * float(median(hi_rel))) > 0
                     and abs(float(median(hi_rel))) >= 0.025
                 )
-                q_by_idx_d[ex_idx] = (q_idx_val, len(use_peers), whole_surge)
-                if clean_peers:
+                q_by_idx_d[ex_idx] = (q_idx_val, len(use_peers_w), whole_surge)
+                if clean_peers_w:
                     st_k = INDEX_STYLE_MAP.get(ex_idx, "broad")
-                    style_q_clean[st_k].extend(clean_peers)
+                    style_q_clean[st_k].extend(clean_peers_w)
 
             day_q_by_idx[d] = q_by_idx_d
-            day_style_base[d] = {
-                st_k: float(median(vals)) if vals else None
-                for st_k, vals in style_q_clean.items()
-            }
+            if use_f2_gov:
+                day_style_base[d] = {
+                    st_k: _weighted_median(vals) if vals else None
+                    for st_k, vals in style_q_clean.items()
+                }
+            else:
+                day_style_base[d] = {
+                    st_k: float(median([v for v, _ in vals])) if vals else None
+                    for st_k, vals in style_q_clean.items()
+                }
 
             # 为每只 ETF 构建去自身同精确指数对照 q_ctl（融合主池低控盘 + 精选对照池）
             for r in day_rows:
                 code = r["code"]
                 ex_idx = r["_exact_index"]
-                clean_peers_e: list[float] = []
-                risky_peers_e: list[float] = []
+                clean_peers_ew: list[tuple[float, float]] = []
+                risky_peers_ew: list[tuple[float, float]] = []
+                q_bound = 0.50 if use_unclamped_ctl else 0.10
                 for pr in by_idx.get(ex_idx, []):
                     pc = pr["code"]
                     if pc == code or pc in excluded_nc_controls:
@@ -1360,20 +1520,43 @@ class NationalTeamAnalyzer:
                         sp_peer = float(pr["_S_prev_yi"]) * float(pr["_a_t"]) if pr["_is_split"] else float(pr["_S_prev_yi"])
                         if sp_peer > 0:
                             denom = max(0.5, 1.0 - p_hist)
-                            q_j = _clamp((float(pr["_D_yi"]) / sp_peer) / denom, -0.10, 0.10)
-                            clean_peers_e.append(q_j)
+                            d_yi_p = float(pr["_D_yi"])
+                            q_j = _clamp((d_yi_p / sp_peer) / denom, -q_bound, q_bound)
+                            if use_f2_gov:
+                                z20_p = main_zero20.get((pc, d), 0.0)
+                                is_zz_p = abs(d_yi_p) < 1e-4 and (z20_p > 0.50 or aum_p < 5.0)
+                                w_p = 0.35 if is_zz_p else 1.0
+                            else:
+                                w_p = 1.0
+                            clean_peers_ew.append((q_j, w_p))
                 for cr in control_pool_q.get((d, ex_idx), []):
-                    if cr["insurer_risk"]:
-                        risky_peers_e.append(cr["q_j"])
+                    q_c_val = cr.get("q_j_unclamped", cr["q_j"]) if use_unclamped_ctl else cr["q_j"]
+                    if use_f2_gov:
+                        d_yi_c = float(cr.get("d_yi", 0.0))
+                        z20_c = float(cr.get("zero_rate_20d", 0.0))
+                        aum_c = float(cr.get("aum_prev_yi", 0.0))
+                        is_zz_c = abs(d_yi_c) < 1e-4 and (z20_c > 0.50 or aum_c < 5.0)
+                        w_c = 0.35 if is_zz_c else 1.0
                     else:
-                        clean_peers_e.append(cr["q_j"])
-                peers_e = clean_peers_e if clean_peers_e else risky_peers_e
-                q_ctl = float(median(peers_e)) if peers_e else None
+                        w_c = 1.0
+                    if cr["insurer_risk"]:
+                        risky_peers_ew.append((q_c_val, w_c))
+                    else:
+                        clean_peers_ew.append((q_c_val, w_c))
+                peers_ew = clean_peers_ew if clean_peers_ew else risky_peers_ew
+                if use_f2_gov:
+                    q_ctl = _weighted_median(peers_ew) if peers_ew else None
+                else:
+                    q_ctl = float(median([v for v, _ in peers_ew])) if peers_ew else None
                 _, _, idx_surge = q_by_idx_d.get(ex_idx, (None, 0, False))
-                ctl_dw = 0.50 if idx_surge else 1.0
-                ctl_cache[(d, code)] = (q_ctl, len(peers_e), ctl_dw)
+                if use_unclamped_ctl:
+                    ctl_dw = 0.50 if (idx_surge and hs300_pos60_d < 75.0 and hs300_pct_d < 3.0) else 1.0
+                else:
+                    ctl_dw = 0.50 if idx_surge else 1.0
+                ctl_cache[(d, code)] = (q_ctl, len(peers_ew), ctl_dw)
 
-            # 逐 ETF 在 10 条路径（9 联合情景 + M4 诊断）上推进守恒状态
+            # 逐 ETF 在 10 条路径（9 联合情景 + M4 诊断）上推进守恒状态（先算今日候选步，再做狂热因果门控并提交状态）
+            pending_commits: list[dict[str, Any]] = []
             for r in day_rows:
                 code = r["code"]
                 S_now_raw = r["_S_yi"]
@@ -1398,15 +1581,17 @@ class NationalTeamAnalyzer:
                 center_rec: dict[str, Any] = {}
                 center_p_prev = 0.0
                 m4_dF = 0.0
+                path_tentatives: dict[str, dict[str, Any]] = {}
 
                 for pkey, spec in all_paths.items():
                     st_map = path_states[pkey]
                     st = st_map.get(code)
                     rev_yi = 0.0
                     p_prev_step = 0.0
+                    has_valid_flow = False
+                    D_f_val = 0.0
 
                     if st is None:
-                        # 冷启动安全初始化（精确报告日直接锚定，断锚/非报告日仅用不早于实名期的 cyrjg 比例截顶）
                         is_exact_rd = bool(ns and info["has_match_ab"] and ns["report_date"] == d)
                         exact_h = float(ns["H_ab_yi"]) if (ns and _is_finite(ns.get("H_ab_yi"))) else (
                             float(ns["nt_shares"]) / 1e8 if (ns and _is_finite(ns.get("nt_shares"))) else None
@@ -1430,6 +1615,7 @@ class NationalTeamAnalyzer:
                             "L": L0,
                             "U": U0,
                             "S_last": S_now,
+                            "r_hot": 0.0,
                             "last_named_rd": ns["report_date"] if ns else "",
                             "last_struct_rd": ss["report_date"] if ss else "",
                             "H_hist": {d: (H0, L0, U0)},
@@ -1438,14 +1624,26 @@ class NationalTeamAnalyzer:
                         st_map[code] = st
                         dH_step = 0.0
                         dF_step = 0.0
+                        path_tentatives[pkey] = {
+                            "is_cold": True,
+                            "H_tent": H0,
+                            "L_tent": L0,
+                            "U_tent": U0,
+                            "has_valid_flow": False,
+                            "D_f": 0.0,
+                            "dH_step": 0.0,
+                            "dF_step": 0.0,
+                            "rev_yi": 0.0,
+                        }
                     else:
                         if is_sp and a_t > 0:
                             st["H"] *= a_t
                             st["L"] *= a_t
                             st["U"] *= a_t
                             st["S_last"] *= a_t
+                            st["r_hot"] = float(st.get("r_hot", 0.0)) * a_t
 
-                        # 披露日重放状态修订（不计入当日交易，不回写过去每日预测；含 08-31 重放同步启用 w_prior=min(w_prior, r_struct)）
+                        # 披露日重放状态修订（不计入当日交易，不回写过去每日预测）
                         if spec.get("use_recon"):
                             need_replay_rd: str | None = None
                             anchor_bounds: tuple[float, float] | None = None
@@ -1488,6 +1686,7 @@ class NationalTeamAnalyzer:
                                     Ub = _clamp(anchor_bounds[1], Lb, S_anc)
                                     H_rep = _clamp(H_old_anc, Lb, Ub)
                                     L_rep = Lb
+                                    rep_hot = 0.0
                                     ss_same = next(
                                         (
                                             x for x in struct_snaps.get(code, [])
@@ -1496,7 +1695,6 @@ class NationalTeamAnalyzer:
                                         None,
                                     )
                                     if is_complete_no_match_replay and ns and _is_finite(ns.get("h10_yi")):
-                                        # Phase 1.3: COMPLETE_NO_MATCH 点估计锚在 [0, h10]，上界放宽至 min(S_anc, wide_inst_yi, 2.5 * h10_yi)
                                         u_cap_list = [S_anc, 2.5 * float(ns["h10_yi"])]
                                         if ss_same and _is_finite(ss_same.get("wide_inst_yi")):
                                             u_cap_list.append(float(ss_same["wide_inst_yi"]))
@@ -1518,6 +1716,9 @@ class NationalTeamAnalyzer:
                                             H_rep *= ra
                                             L_rep *= ra
                                             U_rep *= ra
+                                            rep_hot *= ra
+                                        if spec.get("frenzy_guard"):
+                                            rep_hot *= 0.95
                                         if (
                                             _is_finite(rr["_D_yi"])
                                             and _is_finite(rr["_S_prev_yi"])
@@ -1527,11 +1728,16 @@ class NationalTeamAnalyzer:
                                             rr_sp_adj = float(rr["_S_prev_yi"]) * float(rr["_a_t"]) if rr["_is_split"] else float(rr["_S_prev_yi"])
                                             rr_sn = float(rr["_S_yi"])
                                             rr_d = float(rr["_D_yi"])
+                                            d_eff_r = rr_d
+                                            if spec.get("frenzy_guard") and rr_d < 0.0 and rep_hot > 0.0:
+                                                abs_r = min(rep_hot, abs(rr_d))
+                                                rep_hot -= abs_r
+                                                d_eff_r = rr_d + abs_r
                                             rq_c, rn_c, r_ctl_dw = ctl_cache.get((rep_d, code), (None, 0, 1.0))
                                             rbf = _get_etf_market_feat(code, rep_d)
                                             rz_r = rbf["ret"] / rbf["sigma20_prev"]
                                             dH_r = step_v4_dH(
-                                                D=rr_d,
+                                                D=d_eff_r,
                                                 S_prev=rr_sp_adj,
                                                 S_now=rr_sn,
                                                 H_prev=H_rep,
@@ -1545,6 +1751,9 @@ class NationalTeamAnalyzer:
                                                 spec=spec,
                                                 ctl_downweight=r_ctl_dw,
                                             )
+                                            if spec.get("frenzy_guard") and rep_d in frenzy_dates and rr_d > 0.0:
+                                                dH_r = 0.0
+                                                rep_hot += rr_d
                                             H_rep = _clamp(H_rep + dH_r, 0.0, rr_sn)
                                             L_rep = max(0.0, L_rep + min(0.0, rr_d))
                                             U_rep = min(rr_sn, U_rep + max(0.0, rr_d))
@@ -1557,24 +1766,35 @@ class NationalTeamAnalyzer:
                                         H_rep *= a_t
                                         L_rep *= a_t
                                         U_rep *= a_t
+                                        rep_hot *= a_t
                                     rev_yi = H_rep - st["H"]
                                     st["H"] = H_rep
                                     st["L"] = L_rep
                                     st["U"] = U_rep
+                                    st["r_hot"] = rep_hot
+
+                        if spec.get("frenzy_guard"):
+                            st["r_hot"] = float(st.get("r_hot", 0.0)) * 0.95
 
                         if not _is_finite(D_raw) or not _is_finite(S_prev_raw) or float(S_prev_raw) <= 0:
                             p_prev_step = _clamp(st["H"] / st["S_last"], 0.0, 1.0) if st["S_last"] > 0 else 0.0
                             dH_step = 0.0
                             dF_step = 0.0
-                            st["H"] = _clamp(st["H"], 0.0, S_now)
-                            st["L"] = 0.0
-                            st["U"] = S_now
+                            H_tent = _clamp(st["H"], 0.0, S_now)
+                            L_tent = 0.0
+                            U_tent = S_now
                         else:
-                            D_f = float(D_raw)
+                            has_valid_flow = True
+                            D_f_val = float(D_raw)
+                            D_eff = D_f_val
+                            if spec.get("frenzy_guard") and D_f_val < 0.0 and float(st.get("r_hot", 0.0)) > 0.0:
+                                absorbed = min(float(st["r_hot"]), abs(D_f_val))
+                                st["r_hot"] = float(st["r_hot"]) - absorbed
+                                D_eff = D_f_val + absorbed
                             S_prev_adj = float(S_prev_raw) * a_t if is_sp else float(S_prev_raw)
                             p_prev_step = _clamp(st["H"] / S_prev_adj, 0.0, 1.0) if S_prev_adj > 0 else 0.0
                             dH_step = step_v4_dH(
-                                D=D_f,
+                                D=D_eff,
                                 S_prev=S_prev_adj,
                                 S_now=S_now,
                                 H_prev=st["H"],
@@ -1588,14 +1808,22 @@ class NationalTeamAnalyzer:
                                 spec=spec,
                                 ctl_downweight=ctl_dw,
                             )
-                            st["H"] = _clamp(st["H"] + dH_step, 0.0, S_now)
-                            st["L"] = max(0.0, st["L"] + min(0.0, D_f))
-                            st["U"] = min(S_now, st["U"] + max(0.0, D_f))
+                            H_tent = _clamp(st["H"] + dH_step, 0.0, S_now)
+                            L_tent = max(0.0, st["L"] + min(0.0, D_f_val))
+                            U_tent = min(S_now, st["U"] + max(0.0, D_f_val))
                             dF_step = dH_step * nav_eff
 
-                        st["S_last"] = S_now
-                        st["H_hist"][d] = (st["H"], st["L"], st["U"])
-                        st["dates_seen"].append(d)
+                        path_tentatives[pkey] = {
+                            "is_cold": False,
+                            "H_tent": H_tent,
+                            "L_tent": L_tent,
+                            "U_tent": U_tent,
+                            "has_valid_flow": has_valid_flow,
+                            "D_f": D_f_val,
+                            "dH_step": dH_step,
+                            "dF_step": dF_step,
+                            "rev_yi": rev_yi,
+                        }
 
                     if pkey == "M4":
                         m4_dF = dF_step
@@ -1604,9 +1832,9 @@ class NationalTeamAnalyzer:
                         if pkey == center_key:
                             center_p_prev = p_prev_step
                             center_rec = {
-                                "H": st["H"],
-                                "L": st["L"],
-                                "U": st["U"],
+                                "H": path_tentatives[pkey]["H_tent"],
+                                "L": path_tentatives[pkey]["L_tent"],
+                                "U": path_tentatives[pkey]["U_tent"],
                                 "rev_yi": rev_yi,
                                 "dH": dH_step,
                                 "dF": dF_step,
@@ -1648,58 +1876,60 @@ class NationalTeamAnalyzer:
                     "_struct_age": info["struct_age_days"],
                 }
                 day_etf_inv[d][code] = inv_entry
-                inventory_rows_to_write.append(inv_entry)
+                pending_commits.append(
+                    {
+                        "code": code,
+                        "S_now": S_now,
+                        "inv_entry": inv_entry,
+                        "path_tentatives": path_tentatives,
+                    }
+                )
 
-        # === Step 4: 按时间正序推进全预期池 t-1 A_prev 双锚标尺、严格交易日记忆、Layer 2 方向引擎与三速波段 ===
-        hist_nt_ratios: list[float] = []
-        rolling_F_slots: list[float | None] = []
-        rolling_core_F_slots: list[float | None] = []
-        rolling_r_ff_slots: list[float | None] = []
-        wave_tracker = WaveRegimeTracker(
-            cooldown_trading_days=5,
-            weekly_wave_mult=2.5,
-            confirm_10d_mult=3.5,
-            flash_mult=2.0,
-        )
-        last_valid_aum_by_code: dict[str, tuple[str, float]] = {}
-        buy_streak = 0
-        sell_streak = 0
-        daily_logs_all: dict[str, dict[str, Any]] = {}
-        prev_processed_date: str | None = None
-
-        def _trading_day_gap(d1: str, d2: str) -> int:
-            if d1 in cal_date_to_idx and d2 in cal_date_to_idx:
-                return cal_date_to_idx[d2] - cal_date_to_idx[d1]
-            i1 = bisect.bisect_left(trading_calendar, d1)
-            i2 = bisect.bisect_left(trading_calendar, d2)
-            return i2 - i1
-
-        for d in dates_sorted:
-            day_rows = enriched_by_date[d]
             if len(day_rows) < 5:
+                for pc in pending_commits:
+                    c_code = pc["code"]
+                    c_snow = pc["S_now"]
+                    for pkey, tent in pc["path_tentatives"].items():
+                        if not tent["is_cold"]:
+                            st = path_states[pkey][c_code]
+                            st["H"] = tent["H_tent"]
+                            st["L"] = tent["L_tent"]
+                            st["U"] = tent["U_tent"]
+                            st["S_last"] = c_snow
+                            st["H_hist"][d] = (st["H"], st["L"], st["U"])
+                            st["dates_seen"].append(d)
+                    inventory_rows_to_write.append(pc["inv_entry"])
                 continue
 
-            # 固定交易日历槽位对齐：若相邻两个处理日之间存在中间交易日缺数（且非稀疏跨月断档），补入 verified=False 占位槽，严禁借老日凑满 5/10 日
-            if prev_processed_date is not None and _days_between(prev_processed_date, d) <= 25:
-                p_idx = cal_date_to_idx.get(prev_processed_date)
-                c_idx = cal_date_to_idx.get(d)
-                if p_idx is not None and c_idx is not None and c_idx > p_idx + 1:
-                    for miss_d in trading_calendar[p_idx + 1 : c_idx]:
-                        rolling_F_slots.append(None)
-                        rolling_core_F_slots.append(None)
-                        rolling_r_ff_slots.append(None)
-                        buy_streak = 0
-                        sell_streak = 0
-                        if enable_wave_regime:
-                            wave_tracker.commit_day(
-                                trade_date=miss_d,
-                                data_stage="MISSING",
-                                F_center_raw=None,
-                                T_m=12.0,
-                                T_s=30.0,
-                                final_direction="MISSING",
-                                wave_regime={},
-                            )
+            # 固定交易日历槽位对齐：若相邻两个处理日之间存在中间交易日缺数（且非稀疏跨月断档），补入 verified=False 占位槽，严禁借老日凑满 5/10 日；
+            # 若间隔 > 25 天（稀疏测试库跨季/跨年断档），同步重置滚动槽位与连买/连卖计数，与 WaveRegimeTracker._reset_on_sparse_gap 对齐。
+            if prev_processed_date is not None:
+                if _days_between(prev_processed_date, d) <= 25:
+                    p_idx = cal_date_to_idx.get(prev_processed_date)
+                    c_idx = cal_date_to_idx.get(d)
+                    if p_idx is not None and c_idx is not None and c_idx > p_idx + 1:
+                        for miss_d in trading_calendar[p_idx + 1 : c_idx]:
+                            rolling_F_slots.append(None)
+                            rolling_core_F_slots.append(None)
+                            rolling_r_ff_slots.append(None)
+                            buy_streak = 0
+                            sell_streak = 0
+                            if enable_wave_regime:
+                                wave_tracker.commit_day(
+                                    trade_date=miss_d,
+                                    data_stage="MISSING",
+                                    F_center_raw=None,
+                                    T_m=12.0,
+                                    T_s=30.0,
+                                    final_direction="MISSING",
+                                    wave_regime={},
+                                )
+                else:
+                    rolling_F_slots.clear()
+                    rolling_core_F_slots.clear()
+                    rolling_r_ff_slots.clear()
+                    buy_streak = 0
+                    sell_streak = 0
             prev_processed_date = d
 
             # 1. 严格逐代码完备性门控（零前视 PIT：优先精确停牌日期匹配，无显式日期时缩窄为 0~3 交易日且 <=7 自然日，绝不窥视未来复牌日）
@@ -1742,10 +1972,8 @@ class NationalTeamAnalyzer:
                 if rr.get("share_source") == "szse_snapshot":
                     return False
                 st_f = rr.get("flow_status")
-                # 剔除未确认的启发式 "split"（仅认可 ok 与经确认/净值跳变核实的 split_adjusted）
                 if st_f in ("ok", "split_adjusted"):
                     return True
-                # 新上市 ETF 上市首日天然无前一日份额（missing_prev），若当日官方份额已到账则视为完备
                 if (
                     st_f == "missing_prev"
                     and earliest_code_date.get(c) == d
@@ -1790,7 +2018,6 @@ class NationalTeamAnalyzer:
                     if 0 < _signed_days(prev_d_a, d) <= 15:
                         aum_prev_yi += prev_aum
 
-            # 推进每只 ETF 最新有效规模缓存（供下一交易日停牌/缺失时保底，严格只用当日或此前数据）
             for r in day_rows:
                 if _is_finite(r.get("_S_yi")) and float(r["_S_yi"]) > 0 and _is_finite(r.get("_nav_eff")) and float(r["_nav_eff"]) > 0:
                     last_valid_aum_by_code[r["code"]] = (d, float(r["_S_yi"]) * float(r["_nav_eff"]))
@@ -1807,7 +2034,7 @@ class NationalTeamAnalyzer:
             )
             self.latest_scale = day_scale
 
-            # 3. 聚合 9 情景全池 & 双时钟（实名锚时钟 + 结构锚时钟独立追踪，即使 MARKET_PRELIM 未出份额日也保持双时钟准确）
+            # 3. 聚合 9 情景全池 & 双时钟
             inv_map_d = day_etf_inv.get(d, {})
             pit_map_d = day_pit_info.get(d, {})
             has_flow_rows = any(r.get("_F_yi") is not None for r in day_rows)
@@ -1865,6 +2092,91 @@ class NationalTeamAnalyzer:
             T_m = float(day_scale["T_m"])
             T_s = float(day_scale["T_s"])
 
+            # 计算严格因果 R_ff，并判定 F3 狂热/冲突流入日库存隔离门控
+            r_ff_info = (
+                compute_untruncated_control_residual(
+                    day_rows=day_rows,
+                    inv_map=inv_map_d,
+                    q_by_idx=day_q_by_idx.get(d, {}),
+                    style_base_by_style=day_style_base.get(d, {}),
+                )
+                if data_stage == "VERIFIED"
+                else {
+                    "available": False,
+                    "r_ff_yi": None,
+                    "r_ff_pct": None,
+                    "n_indices": 0,
+                    "used_style_fallback": False,
+                    "whole_index_surge": False,
+                }
+            )
+
+            is_frenzy_inflow_day = False
+            if (
+                use_frenzy_guard
+                and data_stage == "VERIFIED"
+                and F_center_raw is not None
+                and F_center_raw >= T_m
+                and r_ff_info.get("available")
+            ):
+                rff_pct_d = r_ff_info.get("r_ff_pct")
+                rff_yi_d = r_ff_info.get("r_ff_yi")
+                raw_ex_d = r_ff_info.get("raw_excess_pct")
+                rff_sign_conf_d = False
+                if rff_pct_d is not None:
+                    if rff_yi_d is not None:
+                        rff_sign_conf_d = float(rff_pct_d) <= -0.35 and float(rff_yi_d) <= -0.30 * T_m
+                    else:
+                        rff_sign_conf_d = float(rff_pct_d) <= -0.50
+                high_frenzy_overtake_d = bool(
+                    not rff_sign_conf_d
+                    and F_center_raw >= T_s
+                    and r_ff_info.get("whole_index_surge")
+                    and raw_ex_d is not None
+                    and float(raw_ex_d) <= -1.0
+                    and (
+                        hs300_pos60_d >= 85.0
+                        or (
+                            hs300_pct_d >= 3.0
+                            and (hs300_pos60_d >= 75.0 or (rff_pct_d is not None and float(rff_pct_d) < 0.0))
+                        )
+                    )
+                )
+                is_frenzy_inflow_day = bool(rff_sign_conf_d or high_frenzy_overtake_d)
+                if is_frenzy_inflow_day:
+                    frenzy_dates.add(d)
+
+            # 正式提交当日 10 条路径库存状态（狂热流入日保留当日 nt_est_mid_yi 供 Layer 2 判 CONFLICT，但库存不吸收 D_f>0 而转入 r_hot 缓冲）
+            for pc in pending_commits:
+                c_code = pc["code"]
+                c_snow = pc["S_now"]
+                inv_e = pc["inv_entry"]
+                for pkey, tent in pc["path_tentatives"].items():
+                    if tent["is_cold"]:
+                        continue
+                    spec_p = all_paths[pkey]
+                    st = path_states[pkey][c_code]
+                    if (
+                        spec_p.get("frenzy_guard")
+                        and is_frenzy_inflow_day
+                        and tent["has_valid_flow"]
+                        and tent["D_f"] > 0.0
+                    ):
+                        st["r_hot"] = float(st.get("r_hot", 0.0)) + tent["D_f"]
+                        st["H"] = _clamp(st["H"], 0.0, c_snow)
+                    else:
+                        st["H"] = tent["H_tent"]
+                    st["L"] = tent["L_tent"]
+                    st["U"] = tent["U_tent"]
+                    st["S_last"] = c_snow
+                    st["H_hist"][d] = (st["H"], st["L"], st["U"])
+                    st["dates_seen"].append(d)
+                cst_c = path_states[center_key][c_code]
+                inv_e["h_est_yi"] = round(cst_c["H"], 4)
+                inv_e["h_low_yi"] = round(cst_c["L"], 4)
+                inv_e["h_high_yi"] = round(cst_c["U"], 4)
+                inventory_rows_to_write.append(inv_e)
+
             # 核心池当日估算净额与同步计数（供 Layer 2 新通道旁路分支与方向层使用）
             core_rows_d = [r for r in day_rows if self._is_huijin_core(r["code"])]
             core_F_today = sum(
@@ -1912,37 +2224,13 @@ class NationalTeamAnalyzer:
                 "nt_20d_yi": round(cum20, 1),
             }
 
-            # Layer 2 前置计算：严格 PIT 短窗官方已执行 ETF 事件、未截断对照残差 R_ff、以及 <5% 三阶段新通道候选
-            active_official_events = resolve_active_official_events(
-                trade_date=d,
-                dates_sorted=dates_sorted,
-                date_to_idx=date_to_idx,
-                announcements=all_pit_announcements,
-                window_trading_days=5,
-            )
-            r_ff_info = (
-                compute_untruncated_control_residual(
-                    day_rows=day_rows,
-                    inv_map=inv_map_d,
-                    q_by_idx=day_q_by_idx.get(d, {}),
-                    style_base_by_style=day_style_base.get(d, {}),
-                )
-                if data_stage == "VERIFIED"
-                else {
-                    "available": False,
-                    "r_ff_yi": None,
-                    "r_ff_pct": None,
-                    "n_indices": 0,
-                    "used_style_fallback": False,
-                    "whole_index_surge": False,
-                }
-            )
+            # Layer 2 前置计算：严格 PIT 短窗官方已执行 ETF 事件、R_ff 槽位、以及 <5% 三阶段新通道候选
+            active_official_events = pit_ev_today
             rolling_r_ff_slots.append(
                 float(r_ff_info["r_ff_yi"])
                 if data_stage == "VERIFIED" and r_ff_info.get("available") and r_ff_info.get("r_ff_yi") is not None
                 else None
             )
-            hs300_pos60_d = round(bm_feat.get(("000300", d), {"pos_prev": 0.5})["pos_prev"] * 100.0, 1)
             clean_q_map_d = {k: v[0] for k, v in day_q_by_idx.get(d, {}).items()}
             new_channel_candidates = (
                 detect_new_channel_candidates(
@@ -1954,7 +2242,7 @@ class NationalTeamAnalyzer:
                     core_cum5_yi=core_cum5,
                     core_sync_buy=core_sync_buy_today,
                     T_s=T_s,
-                    hs300_pos60_prev=hs300_pos60_d,
+                    hs300_pos60_prev=round(hs300_pos60_d, 1),
                     clean_q_by_idx=clean_q_map_d,
                 )
                 if data_stage == "VERIFIED"
@@ -2240,24 +2528,24 @@ class NationalTeamAnalyzer:
                 )[:2]
                 out_txt = "、".join(f"{g['group_name']}({g['nt_est_mid_yi']:+.1f}亿)" for g in out_groups) or "大盘宽基"
                 in_txt = "、".join(f"{g['group_name']}({g['nt_est_mid_yi']:+.1f}亿)" for g in in_groups) or "中小/新宽基"
-                rotation_desc = f"{out_txt} → {in_txt}（国家队口径对冲约 {rotation_matched_yi:.0f}亿）"
+                rotation_desc = f"{out_txt} → {in_txt}（跨指数调仓约 {rotation_matched_yi:.0f}亿）"
                 is_pure_rotation = abs(F_center_raw) <= 0.30 * (G_in + G_out) and abs(F_center_raw) < T_s
 
             if is_pure_rotation:
-                verdict_code, verdict_label = "ROTATION", "跨宽基资金分化/疑似调仓"
+                verdict_code, verdict_label = "ROTATION", "跨宽基资金调仓"
             elif F_center_raw >= T_s and F_min_raw >= 0.65 * T_m:
-                verdict_code, verdict_label = "STRONG_BUY", "疑似大额护盘买入"
+                verdict_code, verdict_label = "STRONG_BUY", "疑似国家队大额买入"
             elif F_center_raw <= -T_s and F_max_raw <= -0.65 * T_m:
                 verdict_code = "STRONG_SELL"
-                verdict_label = "疑似大额逢高减仓" if hs300_pos60_prev >= 55.0 else "疑似大额净流出"
+                verdict_label = "疑似国家队逢高减仓" if hs300_pos60_prev >= 55.0 else "疑似国家队大额卖出"
             elif (F_center_raw >= T_m and F_min_raw > 0.0) or (b_st >= 3 and cum5 >= 1.75 * T_s and F_min_raw > 0.0):
-                verdict_code, verdict_label = "MODERATE_BUY", "疑似温和净买入"
+                verdict_code, verdict_label = "MODERATE_BUY", "疑似国家队温和买入"
             elif (F_center_raw <= -T_m and F_max_raw < 0.0) or (s_st >= 3 and cum5 <= -1.75 * T_s and F_max_raw < 0.0):
-                verdict_code, verdict_label = "MODERATE_SELL", "疑似温和净卖出"
+                verdict_code, verdict_label = "MODERATE_SELL", "疑似国家队温和卖出"
             elif (F_min_raw < 0.0 < F_max_raw) and abs(F_center_raw) >= T_m:
-                verdict_code, verdict_label = "UNCERTAIN", "情景跨零分歧 · 待观察"
+                verdict_code, verdict_label = "UNCERTAIN", "估算分歧较大 · 暂先观察"
             else:
-                verdict_code, verdict_label = "QUIET", "未见显著可识别信号"
+                verdict_code, verdict_label = "QUIET", "暂无明显异动"
         else:
             # 未核实日（MARKET_PRELIM / SHARES_PARTIAL）严禁进入正式方向告警
             if (hs300_pos60_prev <= 40.0 or market_pct <= -0.50) and market_pct <= 0.50:
@@ -2268,7 +2556,7 @@ class NationalTeamAnalyzer:
                 prelim_dir = "neutral"
 
         # === §3.5 固定权重五维透明信号灯（永不重归一化）===
-        bs_tag = f"双锚({day_scale.get('b_s_pct', 0.65):.2f}%)" if day_scale.get("mode") == "auto" else "手动标尺"
+        bs_tag = f"动态标尺({day_scale.get('b_s_pct', 0.65):.2f}%)" if day_scale.get("mode") == "auto" else "手动阈值"
 
         # --- 灯 1: nt_flow_signal (35%) ---
         if data_stage != "VERIFIED" or F_center_raw is None or F_min_raw is None or F_max_raw is None:
@@ -2278,31 +2566,31 @@ class NationalTeamAnalyzer:
                 "state": "na",
                 "score": 0.0,
                 "value_text": f"部分覆盖 {completeness_pct:.0f}%" if data_stage == "SHARES_PARTIAL" else "待交易所披露",
-                "threshold_text": f"{bs_tag}：±{T_m:.0f}亿 / ±{T_s:.0f}亿",
-                "detail": "官方份额尚未全部核实，灯1置空（0贡献、不重归一化）。",
+                "threshold_text": f"{bs_tag}：温和 ±{T_m:.0f}亿 / 强信号 ±{T_s:.0f}亿",
+                "detail": "官方份额尚未全部披露，暂不评分。",
             }
         else:
             abs_f = abs(F_center_raw)
             if verdict_code == "ROTATION":
                 l1_state = "neutral"
                 l1_score = round(_clamp(58.0 + (G_in + G_out) / 4.0, 58.0, 88.0), 1)
-                l1_detail = f"国家队估算净额 {nt_mid:+.1f}亿（9情景 {nt_low:+.1f}~{nt_high:+.1f}亿），但双向对冲达 {rotation_matched_yi:.0f}亿，呈跨宽基调仓结构。"
+                l1_detail = f"国家队估算净额 {nt_mid:+.1f}亿（情景区间 {nt_low:+.1f}~{nt_high:+.1f}亿），但不同宽基方向对冲约 {rotation_matched_yi:.0f}亿，整体呈调仓结构。"
             elif verdict_code == "UNCERTAIN":
                 l1_state = "neutral"
                 l1_score = 35.0
-                l1_detail = f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景包络 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，按纪律拒判单边方向。"
+                l1_detail = f"国家队中心估算 {nt_mid:+.1f}亿，但各情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 一正一负分歧较大，暂不判定单边方向。"
             elif verdict_code in ("STRONG_BUY", "STRONG_SELL"):
                 l1_state = "buy" if F_center_raw > 0 else "sell"
                 l1_score = round(_clamp(84.0 + (abs_f - T_s) / max(5.0, T_s * 0.12), 84.0, 100.0), 1)
-                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（9情景 {nt_low:+.1f}~{nt_high:+.1f}亿），突破{bs_tag}强线 ±{T_s:.0f}亿且最保守情景同向确认。"
+                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（情景区间 {nt_low:+.1f}~{nt_high:+.1f}亿），突破{bs_tag}强信号线 ±{T_s:.0f}亿且各情景方向一致。"
             elif verdict_code in ("MODERATE_BUY", "MODERATE_SELL"):
                 l1_state = "buy" if F_center_raw > 0 else "sell"
                 l1_score = round(_clamp(62.0 + max(0.0, abs_f - T_m) / max(1.0, T_s - T_m) * 22.0, 62.0, 84.0), 1)
-                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（9情景 {nt_low:+.1f}~{nt_high:+.1f}亿），达到{bs_tag}温和线 ±{T_m:.0f}亿且全情景不跨零。"
+                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（情景区间 {nt_low:+.1f}~{nt_high:+.1f}亿），达到{bs_tag}温和线 ±{T_m:.0f}亿且各情景方向一致。"
             else:
                 l1_state = "neutral"
                 l1_score = round(_clamp(abs_f / max(1.0, T_m) * 40.0, 5.0, 40.0), 1)
-                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（9情景 {nt_low:+.1f}~{nt_high:+.1f}亿），处于常态观望区间。"
+                l1_detail = f"国家队估算 {nt_mid:+.1f}亿（情景区间 {nt_low:+.1f}~{nt_high:+.1f}亿），处于常态观望区间。"
 
             if has_rotation and not is_pure_rotation:
                 l1_detail += f"（伴随跨宽基对冲约 {rotation_matched_yi:.0f}亿）"
@@ -2319,7 +2607,7 @@ class NationalTeamAnalyzer:
                 "state": l1_state,
                 "score": l1_score,
                 "value_text": f"{nt_mid:+.1f}亿 [{nt_low:+.1f}~{nt_high:+.1f}]",
-                "threshold_text": f"{bs_tag}：±{T_m:.0f}亿 / ±{T_s:.0f}亿",
+                "threshold_text": f"{bs_tag}：温和 ±{T_m:.0f}亿 / 强信号 ±{T_s:.0f}亿",
                 "detail": l1_detail,
             }
 
@@ -2350,12 +2638,12 @@ class NationalTeamAnalyzer:
             dom_g300 = g300_buy if l2_state == "buy" else (g300_sell if l2_state == "sell" else max(g300_buy, g300_sell))
             lamp2 = {
                 "id": "inventory_evidence",
-                "name": "库存与实体证据纯度",
+                "name": "核心持仓验证",
                 "state": l2_state,
                 "score": l2_score,
-                "value_text": f"高证据 {F_hi:+.1f}亿 ({min(100, round(purity * 100))}%) · 300 {dom_g300}/4",
-                "threshold_text": f"高证据通道({len(hi_pool_codes)}只)纯度≥55% 或 300≥3/4同步",
-                "detail": f"动态高证据核心通道（{len(hi_pool_codes)}只）贡献 {F_hi:+.1f}亿（纯度 {min(100, round(purity * 100))}%）；沪深300四巨头 {g300_buy} 买 / {g300_sell} 卖。",
+                "value_text": f"核心池 {F_hi:+.1f}亿 ({min(100, round(purity * 100))}%) · 沪深300 {dom_g300}/4",
+                "threshold_text": f"核心通道占比≥55% 或 沪深300四主力≥3只同步",
+                "detail": f"核心重仓通道（{len(hi_pool_codes)}只）贡献 {F_hi:+.1f}亿（占比 {min(100, round(purity * 100))}%），沪深300四只主力 ETF 中 {g300_buy} 买 / {g300_sell} 卖。",
             }
         else:
             vol_spike_300 = sum(1 for r in hs300_giants if (r.get("amount_ratio") or 1.0) >= 1.45)
@@ -2370,24 +2658,24 @@ class NationalTeamAnalyzer:
                 l2_score = round(_clamp(spike_ratio * 42.0, 10.0, 42.0), 1)
             lamp2 = {
                 "id": "inventory_evidence",
-                "name": "库存与实体证据纯度",
+                "name": "核心持仓验证",
                 "state": l2_state,
                 "score": l2_score,
-                "value_text": f"300放量 {vol_spike_300}/4 · 核心 {vol_spike_hi}/{max(1, len(hi_rows_p))}",
-                "threshold_text": "300四巨头 ≥3/4 放量同步",
-                "detail": f"份额未核实，按高证据通道同步放量观察：沪深300四巨头 {vol_spike_300}/4 放量，高证据核心 {vol_spike_hi}/{max(1, len(hi_rows_p))} 放量。",
+                "value_text": f"沪深300放量 {vol_spike_300}/4 · 核心 {vol_spike_hi}/{max(1, len(hi_rows_p))}",
+                "threshold_text": "沪深300四主力 ≥3/4 放量同步",
+                "detail": f"份额未全部披露，先看盘面放量：沪深300四主力 {vol_spike_300}/4 放量，核心通道 {vol_spike_hi}/{max(1, len(hi_rows_p))} 放量。",
             }
 
         # --- 灯 3: control_residual (15%)，跨可用精确指数独立按残差符号亮灯 ---
         if data_stage != "VERIFIED":
             lamp3 = {
                 "id": "control_residual",
-                "name": "同指数对照残差",
+                "name": "同指数对照资金差",
                 "state": "na",
                 "score": 0.0,
                 "value_text": "待份额核实",
                 "threshold_text": "温和 ±0.8% / 强信号 ±1.5%",
-                "detail": "官方份额尚未全部核实，灯3置空（0贡献、不重归一化）。",
+                "detail": "官方份额尚未全部披露，暂不评分。",
             }
         else:
             idx_res_buckets: dict[str, list[float]] = defaultdict(list)
@@ -2402,12 +2690,12 @@ class NationalTeamAnalyzer:
             if not idx_medians:
                 lamp3 = {
                     "id": "control_residual",
-                    "name": "同指数对照残差",
+                    "name": "同指数对照资金差",
                     "state": "neutral",
                     "score": 30.0,
                     "value_text": "无可用对照池",
                     "threshold_text": "温和 ±0.8% / 强信号 ±1.5%",
-                    "detail": "当日无可配对的同精确指数低控盘对照 ETF，平稳记中性 30 分（不重归一化）。",
+                    "detail": "当日暂无可配对的同指数普通 ETF 对照，暂按中性 30 分处理。",
                 }
             else:
                 ctl_res_pct = float(median(idx_medians))
@@ -2428,25 +2716,25 @@ class NationalTeamAnalyzer:
                     l3_score = round(_clamp(20.0 + abs(ctl_res_pct) / 0.8 * 22.0, 18.0, 42.0), 1)
                 lamp3 = {
                     "id": "control_residual",
-                    "name": "同指数对照残差",
+                    "name": "同指数对照资金差",
                     "state": l3_state,
                     "score": l3_score,
                     "value_text": f"超额 {ctl_res_pct:+.2f}% ({len(idx_medians)}指数)",
                     "threshold_text": "温和 ±0.8% / 强信号 ±1.5%",
-                    "detail": f"高控盘宽基相对同精确指数低控盘对照池的超额申赎率中位数为 {ctl_res_pct:+.2f}%（覆盖 {len(idx_medians)} 个精确跟踪指数），用于剥离全市场共因。",
+                    "detail": f"核心宽基相对同指数普通 ETF 的超额申赎率中位数为 {ctl_res_pct:+.2f}%（覆盖 {len(idx_medians)} 个指数），用于剔除市场整体情绪干扰。",
                 }
 
-        # --- 灯 4: primary_efficiency (15%)，改口为「一级集中度参考（散户否决参考）」，仅真实成交额 ---
+        # --- 灯 4: primary_efficiency (15%)，改口为「申赎集中度（散户过滤）」，仅真实成交额 ---
         E_core: float | None = None
         if data_stage != "VERIFIED" or F_center_raw is None:
             lamp4 = {
                 "id": "primary_efficiency",
-                "name": "一级集中度参考（散户否决参考）",
+                "name": "申赎集中度（散户过滤）",
                 "state": "na",
                 "score": 0.0,
                 "value_text": "待份额核实",
-                "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
-                "detail": "官方份额尚未全部核实，灯4置空（0贡献、不重归一化）。",
+                "threshold_text": "散户杂波警戒 <15% / 大单集中 ≥38%",
+                "detail": "官方份额尚未全部披露，暂不评分。",
             }
         else:
             eff_rows = [
@@ -2467,12 +2755,12 @@ class NationalTeamAnalyzer:
             if not eff_rows:
                 lamp4 = {
                     "id": "primary_efficiency",
-                    "name": "一级集中度参考（散户否决参考）",
+                    "name": "申赎集中度（散户过滤）",
                     "state": "na",
                     "score": 0.0,
-                    "value_text": "无真实成交额(估算降级)",
-                    "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
-                    "detail": "当日高证据核心池成交额为估算降级值，灯4显式置空（0贡献、不重归一化）。",
+                    "value_text": "成交额为估算值，暂不评分",
+                    "threshold_text": "散户杂波警戒 <15% / 大单集中 ≥38%",
+                    "detail": "核心池成交额为估算值，本项暂不评分。",
                 }
             else:
                 sum_flow_yuan = sum(abs(float(r["_F_yi"])) * 1e8 for r in eff_rows)
@@ -2482,27 +2770,27 @@ class NationalTeamAnalyzer:
                 if above_noise and E_core >= 0.50:
                     l4_state = "buy" if F_center_raw > 0 else "sell"
                     l4_score = round(_clamp(84.0 + (E_core - 0.50) * 50.0, 84.0, 100.0), 1)
-                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，显著高于散户混战底线(15%)，仅作集中度参考与否决校验，不作独立身份确认。"
+                    l4_detail = f"核心池（{len(eff_rows)}只）申赎集中度 {E_core*100:.1f}%，明显高于散户分散交易阈值（15%），资金集中特征明显。"
                 elif above_noise and E_core >= 0.38:
                     l4_state = "buy" if F_center_raw > 0 else "sell"
                     l4_score = round(_clamp(62.0 + (E_core - 0.38) / 0.12 * 22.0, 62.0, 84.0), 1)
-                    l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，高于常态换手区间（散户否决底线 15%）。"
+                    l4_detail = f"核心池（{len(eff_rows)}只）申赎集中度 {E_core*100:.1f}%，高于常态换手水平。"
                 else:
                     l4_state = "neutral"
                     l4_score = round(_clamp((E_core / 0.38) * 38.0, 12.0, 42.0), 1)
                     if above_noise and E_core < 0.15:
-                        l4_detail = f"高证据核心池一级效率 E={E_core*100:.1f}% < 15%，触发 Layer 2 散户混战底线否决阀。"
+                        l4_detail = f"核心池申赎集中度仅 {E_core*100:.1f}%（低于 15%），散户零散换手偏多，触发杂波过滤。"
                     elif not above_noise and E_core >= 0.38:
-                        l4_detail = f"高证据核心池一级集中度 {E_core*100:.1f}%，但当日估算净额仅 {nt_mid:+.1f}亿（低于噪声门槛 0.45*T_m），保持中性防止缩量噪声误报。"
+                        l4_detail = f"核心池申赎集中度 {E_core*100:.1f}%，但当日估算净额仅 {nt_mid:+.1f}亿，规模偏小暂按中性观察。"
                     else:
-                        l4_detail = f"高证据核心池（{len(eff_rows)}只真实成交额）一级集中度参考 E={E_core*100:.1f}%，处于常态换手区间。"
+                        l4_detail = f"核心池（{len(eff_rows)}只）申赎集中度 {E_core*100:.1f}%，处于常态换手区间。"
                 lamp4 = {
                     "id": "primary_efficiency",
-                    "name": "一级集中度参考（散户否决参考）",
+                    "name": "申赎集中度（散户过滤）",
                     "state": l4_state,
                     "score": l4_score,
-                    "value_text": f"集中度 {E_core*100:.1f}% ({len(eff_rows)}核)",
-                    "threshold_text": "散户否决底线 <15% / 集中参考 ≥38%",
+                    "value_text": f"集中度 {E_core*100:.1f}% ({len(eff_rows)}只)",
+                    "threshold_text": "散户杂波警戒 <15% / 大单集中 ≥38%",
                     "detail": l4_detail,
                 }
 
@@ -2522,18 +2810,18 @@ class NationalTeamAnalyzer:
         if data_stage != "VERIFIED":
             if data_stage == "SHARES_PARTIAL":
                 verdict_code = "SHARES_PARTIAL"
-                verdict_label = f"部分份额待补全 ({completeness_pct:.0f}%)"
+                verdict_label = f"部分份额待补全（{completeness_pct:.0f}%）"
             else:
                 buy_lamps_p = sum(1 for l in lamps if l["state"] == "buy")
                 sell_lamps_p = sum(1 for l in lamps if l["state"] == "sell")
                 if buy_lamps_p >= 2 and effective_vol_ratio >= vol_med:
-                    verdict_code, verdict_label = "PRELIM_RESCUE", "盘面疑似护盘放量"
+                    verdict_code, verdict_label = "PRELIM_RESCUE", "盘面放量疑似买入（待份额核实）"
                 elif sell_lamps_p >= 2 and effective_vol_ratio >= vol_strong and hs300_pos60_prev >= 75.0:
-                    verdict_code, verdict_label = "PRELIM_SELL", "盘面疑似放量派发"
+                    verdict_code, verdict_label = "PRELIM_SELL", "盘面放量疑似卖出（待份额核实）"
                 elif effective_vol_ratio >= vol_med:
-                    verdict_code, verdict_label = "PRELIM_WATCH", "盘面显著放量 · 待份额核实"
+                    verdict_code, verdict_label = "PRELIM_WATCH", "盘面显著放量（待份额核实）"
                 else:
-                    verdict_code, verdict_label = "QUIET", "盘面平稳 · 待份额"
+                    verdict_code, verdict_label = "QUIET", "盘面平稳（待份额核实）"
 
         # 方向感知综合强度分（永不重归一化，反向亮灯扣分）
         rot_score_val: float | None = None
@@ -2586,11 +2874,11 @@ class NationalTeamAnalyzer:
                 "tail_share_pct": round(avg_tail_share * 100.0, 1),
                 "tail_ratio": round(avg_tail_ratio, 2) if avg_tail_ratio is not None else None,
                 "core_count": len(core_tail_rows),
-                "label": f"12核尾盘脉冲 {avg_tail_share*100:.1f}%{ratio_str}" if tail_active else f"12核尾盘 {avg_tail_share*100:.1f}%{ratio_str}",
+                "label": f"主力尾盘活跃 {avg_tail_share*100:.1f}%{ratio_str}" if tail_active else f"主力尾盘 {avg_tail_share*100:.1f}%{ratio_str}",
                 "detail": (
-                    f"12只汇金核心池 14:30~15:00 尾盘成交额占比 {avg_tail_share*100:.1f}%"
-                    + (f"（为近5日尾盘基线 {avg_tail_ratio:.2f} 倍）" if avg_tail_ratio is not None else "")
-                    + ("，触发尾盘突击扩展角标（不改主分）。" if tail_active else "，尾盘节奏平稳（不改主分）。")
+                    f"12只主力核心 ETF 在 14:30~15:00 尾盘成交占比 {avg_tail_share*100:.1f}%"
+                    + (f"（为近5日均值 {avg_tail_ratio:.2f} 倍）" if avg_tail_ratio is not None else "")
+                    + ("，尾盘资金明显脉冲（仅作辅助参考）。" if tail_active else "，尾盘节奏平稳（仅作辅助参考）。")
                 ),
             }
         else:
@@ -2715,8 +3003,8 @@ class NationalTeamAnalyzer:
         )
 
         meta = {
-            "estimator_version": "v4.4.0",
-            "engine_revision": "v4.4.0",
+            "estimator_version": "v4.5.0",
+            "engine_revision": "v4.5.0",
             "core_pool_size": len(self.huijin_core_codes),
             "hi_channel_codes": sorted(e_hi_codes),
             "core_net_flow_yi": core_net_flow_yi,
@@ -2876,7 +3164,7 @@ class NationalTeamAnalyzer:
                 if missing_core_codes and data_stage == "SHARES_PARTIAL"
                 else ""
             )
-            return f"{warn_txt}今日成交{vol_desc}，沪深300前日位于60日区间 {hs300_pos60:.0f}%；待沪深交易所盘后披露完整份额后核实。"
+            return f"{warn_txt}今日市场{vol_desc}，沪深300处于近60日 {hs300_pos60:.0f}% 分位；待沪深交易所盘后公布完整份额后正式核实。"
 
         tail_txt = f"；{tail_badge['label']}" if tail_badge.get("active") else ""
         rev_txt = f"（当日含定期报告底牌库存校准修订 {rev_total_yi:+.1f}亿份，不计入当日交易）" if abs(rev_total_yi) >= 0.5 else ""
@@ -2885,87 +3173,96 @@ class NationalTeamAnalyzer:
         off_status = dl.get("official_scope_status") or "none"
         if dl.get("official_events_matched"):
             ents = "、".join(sorted({str(e.get("entity") or "官方") for e in dl["official_events_matched"]}))
-            l2_notes.append(f"近5日存在匹配已执行官方ETF事件({ents})")
+            l2_notes.append(f"近5日有{ents}官方增持公告印证")
         elif dl.get("official_events_active") and off_status in ("background", "unrelated"):
             ents = "、".join(sorted({str(e.get("entity") or "官方") for e in dl["official_events_active"]}))
-            l2_notes.append(f"近5日官方背景事件({ents}，与当日宽基方向/范围未完全匹配)")
+            l2_notes.append(f"近5日有{ents}官方背景公告（范围与当日宽基未完全匹配）")
         if dl.get("has_new_channel_anomaly"):
             nc_est = dl.get("new_channel_est_yi", 0.0)
-            l2_notes.append(f"低基数新通道异动候选(并列估算 +{nc_est:.1f}亿)")
+            l2_notes.append(f"关注低持仓宽基新通道异动（估算 +{nc_est:.1f}亿）")
         if dl.get("conflict_reasons"):
-            l2_notes.append("证据冲突：" + "；".join(dl["conflict_reasons"]))
+            l2_notes.append("冲突原因：" + "；".join(dl["conflict_reasons"]))
         l2_txt = f"；{'；'.join(l2_notes)}" if l2_notes else ""
 
         if verdict_code == "CONFLICT":
             return (
-                f"【证据冲突降级】账面模型估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池净申赎 {total_net:+.1f}亿，"
-                f"但触发方向证据冲突，暂不采信单边方向（原账面口径 {accounting_verdict or '--'}）{l2_txt}{tail_txt}。{rev_txt}"
+                f"当日估算 {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿），全池净申赎 {total_net:+.1f}亿，"
+                f"但各项信号存在冲突，暂不作单边方向判断{l2_txt}{tail_txt}。{rev_txt}"
             )
         if verdict_code == "ANOMALY_NEW_CHANNEL":
             nc_est = dl.get("new_channel_est_yi", 0.0)
             return (
-                f"【低基数新通道候选】保守旧锚估算 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
-                f"但低实名锚精确指数出现多发行人同步放量（候选并列估算 +{nc_est:.1f}亿，主体待季/半年报核实）{l2_txt}{tail_txt}。{rev_txt}"
+                f"传统重仓 ETF 估算仅 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
+                f"但其他低持仓宽基出现多家基金公司同步放量（候选估算 +{nc_est:.1f}亿），疑似新动向通道，待定期报告核实{l2_txt}{tail_txt}。{rev_txt}"
             )
         if verdict_code == "WAVE_PULLBACK":
             wr = dl.get("wave_regime") or {}
-            reg_lbl = wr.get("regime_label") or "波段背景"
-            why = wr.get("anti_whipsaw_reason") or "单日反向资金脉冲，窗口主方向尚待延续确认"
+            reg_lbl = wr.get("regime_label") or "波段期间"
+            why = wr.get("anti_whipsaw_reason") or "单日出现反向资金波动，主方向暂未改变"
+            if reg_lbl == "走势平稳":
+                lead_txt = "近期走势平稳，今日出现单日反向资金波动"
+            elif "放缓" in reg_lbl:
+                lead_txt = f"{reg_lbl}，今日出现单日反向资金波动"
+            elif reg_lbl == "波段期间":
+                lead_txt = "波段期间出现单日反向资金波动"
+            else:
+                lead_txt = f"{reg_lbl}期间出现单日反向资金波动"
             return (
-                f"【{reg_lbl} · 反向脉冲待确认】当日估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，"
-                f"全池 {total_net:+.1f}亿；{why}{l2_txt}{tail_txt}。{rev_txt}"
+                f"{lead_txt}：今日估算 {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿，全池 {total_net:+.1f}亿）；"
+                f"{why}{l2_txt}{tail_txt}。{rev_txt}"
             )
         if verdict_code == "ISOLATED_FLOW":
             wr = dl.get("wave_regime") or {}
             if wr.get("anti_whipsaw_applied") and wr.get("anti_whipsaw_reason"):
                 return (
-                    f"【孤立单日脉冲】账面估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池 {total_net:+.1f}亿；"
+                    f"今日估算 {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿，全池 {total_net:+.1f}亿）；"
                     f"{wr['anti_whipsaw_reason']}{l2_txt}{tail_txt}。{rev_txt}"
                 )
             return (
-                f"【局部标的申赎】账面估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全池 {total_net:+.1f}亿，"
-                f"但 12 核同步脉冲不足，暂按局部/套利申赎观察处理{l2_txt}{tail_txt}。{rev_txt}"
+                f"今日估算 {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿，全池 {total_net:+.1f}亿），"
+                f"但核心主力未形成同步共振，暂按局部零散申赎处理{l2_txt}{tail_txt}。{rev_txt}"
             )
         if verdict_code in ("STEALTH_BUY_CLUE", "STEALTH_SELL_CLUE"):
             r_ff_d = dl.get("r_ff") or {}
             dir_w = "偏买" if verdict_code == "STEALTH_BUY_CLUE" else "偏卖"
             return (
-                f"【对照超额{dir_w}线索】账面静默 {nt_mid:+.1f}亿（全池 {total_net:+.1f}亿），"
-                f"但跨指数自由流通对照残差 R_ff={r_ff_d.get('r_ff_pct', 0):+.2f}% ({r_ff_d.get('r_ff_yi', 0):+.1f}亿)，"
-                f"仅作温和观察线索（不构成确认买卖）{tail_txt}。{rev_txt}"
+                f"全池净申赎 {total_net:+.1f}亿，核心持仓变化不大（{nt_mid:+.1f}亿），"
+                f"但相对普通宽基存在明显{dir_w}超额资金（差值 {r_ff_d.get('r_ff_pct', 0):+.2f}%，约 {r_ff_d.get('r_ff_yi', 0):+.1f}亿），"
+                f"先作温和观察线索{tail_txt}。{rev_txt}"
             )
         if verdict_code == "ROTATION":
-            return f"宽基间显著分化/疑似调仓（{rotation_desc}），净估算 {nt_mid:+.1f}亿 [情景 {nt_low:+.1f}~{nt_high:+.1f}]，全宽基池 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
+            return f"宽基之间明显分化调仓（{rotation_desc}），国家队口径净估算 {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿，全池 {total_net:+.1f}亿）{l2_txt}{tail_txt}。{rev_txt}"
         if verdict_code == "UNCERTAIN":
-            return f"国家队中心估算 {nt_mid:+.1f}亿，但 9 情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 跨零分歧，暂不作单边定性；全池净申赎 {total_net:+.1f}亿{l2_txt}{tail_txt}。{rev_txt}"
+            return f"国家队中心估算 {nt_mid:+.1f}亿，但各情景区间 [{nt_low:+.1f}, {nt_high:+.1f}]亿 一正一负分歧较大，暂不判定单边方向（全池 {total_net:+.1f}亿）{l2_txt}{tail_txt}。{rev_txt}"
 
         wr_d = dl.get("wave_regime") or {}
         w5_d = wr_d.get("window_5") or {}
         w10_d = wr_d.get("window_10") or {}
         tm_code = str(wr_d.get("trigger_mode") or "")
         tm_map = {
-            "WEEKLY_WAVE": f"【近5日主波段 · 累计 {wr_d.get('cum5_yi', 0):+.1f}亿 ({w5_d.get('valid_days', 5)}/5)】",
-            "TREND_CONFIRMED_10D": f"【10日中期确认 · 5日 {wr_d.get('cum5_yi', 0):+.1f}亿 / 10日 {wr_d.get('cum10_yi', 0):+.1f}亿】",
-            "FLASH_EXTREME": "【1日极端突击急报】",
-            "WEEKLY_WAVE_AND_FLASH": f"【5日主波段+1日突击共振 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
-            "FLASH_OFFICIAL": "【官宣匹配急报】",
-            "WAVE_REVERSAL": f"【5日波段反转确认 · 5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿】",
+            "WEEKLY_WAVE": f"近5日偏{'买' if (wr_d.get('cum5_yi') or 0) >= 0 else '卖'}波段中（5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿），",
+            "TREND_CONFIRMED_10D": f"近5日与近10日趋势共振（5日 {wr_d.get('cum5_yi', 0):+.1f}亿 / 10日 {wr_d.get('cum10_yi', 0):+.1f}亿），",
+            "FLASH_EXTREME": "今日出现单日大额异动，",
+            "WEEKLY_WAVE_AND_FLASH": f"波段期间叠加单日大额脉冲（5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿），",
+            "FLASH_OFFICIAL": "获官方公告印证，",
+            "WAVE_REVERSAL": f"近5日波段出现方向切换（5日累计 {wr_d.get('cum5_yi', 0):+.1f}亿），",
         }
-        tm_prefix = tm_map.get(tm_code, "")
+        tm_lead = tm_map.get(tm_code, "")
         tp_lbl = wr_d.get("trend_phase_label") or ""
         w10_note = (
-            f"；10日累计 {wr_d.get('cum10_yi', 0):+.1f}亿({w10_d.get('valid_days', 0)}/10，{tp_lbl})"
+            f"；10日累计 {wr_d.get('cum10_yi', 0):+.1f}亿（{tp_lbl}）"
             if w10_d.get("valid_days") and tp_lbl
             else ""
         )
 
         streak_txt = ""
         if streak_info.get("buy_streak", 0) >= 3:
-            streak_txt = f"；已连买 {streak_info['buy_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
+            streak_txt = f"；已连续买入 {streak_info['buy_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
         elif streak_info.get("sell_streak", 0) >= 3:
-            streak_txt = f"；已连卖 {streak_info['sell_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
+            streak_txt = f"；已连续卖出 {streak_info['sell_streak']} 天（5日累计 {streak_info['nt_5d_yi']:+.1f}亿）"
 
+        act_word = "买入" if nt_mid >= 0 else "卖出"
         return (
-            f"{tm_prefix}当日国家队估算 {nt_mid:+.1f}亿 [9情景 {nt_low:+.1f}~{nt_high:+.1f}亿]，全宽基池净申赎 {total_net:+.1f}亿；"
-            f"市场{vol_desc}，沪深300前日处于60日区间 {hs300_pos60:.0f}%{w10_note}{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
+            f"{tm_lead}今日国家队估算净{act_word} {nt_mid:+.1f}亿（区间 {nt_low:+.1f}~{nt_high:+.1f}亿，全池 {total_net:+.1f}亿）；"
+            f"市场{vol_desc}，沪深300处于近60日 {hs300_pos60:.0f}% 分位{w10_note}{streak_txt}{l2_txt}{tail_txt}。{rev_txt}"
         )
