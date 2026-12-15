@@ -154,14 +154,20 @@ rl.on("line", async (line) => {
 
 
 def find_edge_executable() -> Path:
+    configured = os.environ.get("EDGE_PATH")
+    if configured:
+        browser = Path(configured)
+        if browser.is_file():
+            return browser
+        raise FileNotFoundError(f"Invalid EDGE_PATH: {configured}")
     for p in EDGE_CANDIDATES:
         if p.exists():
             return p
-    for name in ("msedge", "msedge.exe", "chrome", "chrome.exe"):
+    for name in ("msedge", "msedge.exe", "chrome", "chrome.exe", "chromium", "chromium-browser"):
         found = shutil.which(name)
         if found:
             return Path(found)
-    raise FileNotFoundError("Microsoft Edge (msedge.exe) not found on host")
+    raise FileNotFoundError("Edge / Chrome / Chromium not found. Set EDGE_PATH.")
 
 
 def find_node_executable() -> str:

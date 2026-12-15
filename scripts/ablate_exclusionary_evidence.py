@@ -1,5 +1,5 @@
 """阶段 4（P2）· 5 年全历史排除性证据离线采集与消融脚本：
-采集两类免费官方排除性证据（仅写 data/backtest_5y.db 独立辅表 offline_exclusionary_daily，不改动原有 7 表，未经实证绝不接入生产）：
+采集两类免费官方排除性证据（仅写 data/backtest_work.db 独立辅表 offline_exclusionary_daily，不改动原有 7 表，未经实证绝不接入生产）：
   1. 中金所股指期货日频 XML（http://www.cffex.com.cn/sj/hqsj/rtj/YYYYMM/DD/index.xml）：
      提取 IF(沪深300) / IH(上证50) / IC(中证500) / IM(中证1000) 主力合约基差（basis_pct = (fut - spot)/spot * 100）与总持仓 OI 变化，
      检验贴水期现套利（买入 ETF + 卖空股指期货）能否区分 2022H2 510300(+218.5亿) 等非国家队申购；
@@ -29,9 +29,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR
 
-BT_DB = DATA_DIR / "backtest_5y.db"
+BT_DB = DATA_DIR / "backtest_work.db"
 OUT_DIR = DATA_DIR / "v4_backtest_out"
 
 PROD_TO_SPOT = {"IF": "000300", "IH": "000016", "IC": "000905", "IM": "000852"}
@@ -210,6 +211,7 @@ def select_target_dates(conn: sqlite3.Connection, mode: str = "focused") -> list
 
 
 def run_ablation(db_path: Path, mode: str = "focused", max_workers: int = 8) -> dict[str, Any]:
+    db_path = require_work_db(db_path, existing=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     ensure_table(conn)

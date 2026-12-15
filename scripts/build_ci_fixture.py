@@ -1,7 +1,9 @@
-"""生成 <2MB 冻结真实数据夹具 tests/fixtures/backtest_fixture.db（供 CI 在无大库环境下强制实跑，禁止静默 skip）."""
+"""生成 <2MB 冻结真实数据夹具 （工作副本）（供 CI 在无大库环境下强制实跑，禁止静默 skip）."""
 
 from __future__ import annotations
 
+import argparse
+from contextlib import closing
 import sqlite3
 import sys
 from pathlib import Path
@@ -10,13 +12,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR
 from src.db import Database
 
 PROD_DB = DATA_DIR / "gjdjk.db"
-FIXTURE_DB = ROOT / "tests" / "fixtures" / "backtest_fixture.db"
+FIXTURE_DB = ROOT / "build" / "backtest_fixture.db"
 
-# 覆盖全部关键历史机制窗口（约 120 个真实交易日：2023-10 护盘、2024-02 救市与新通道、2024-09/10 924反例、
+# 覆盖全部关键历史机制窗口（当前快照 45 个真实交易日：2023-10 护盘、2024-02 救市与新通道、2024-09/10 924反例、
 # 2025-04 关税护盘、2025-11/12 A500、2026H1/08-31 后实名结构锚重放、2026-11 近期）
 KEY_WINDOWS = [
     ("2023-10-18", "2023-10-26"),
@@ -37,16 +40,16 @@ def _in_windows(d: str) -> bool:
 def build_fixture(src_path: Path = PROD_DB, dst_path: Path = FIXTURE_DB) -> int:
     if not src_path.exists():
         raise FileNotFoundError(f"Source DB not found: {src_path}")
+    dst_path = require_work_db(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    if dst_path.exists():
-        dst_path.unlink()
+    # 排他创建。不能先删路径，尤其是命令行误把源文件作为目标时。
+    dst_path.touch(exist_ok=False)
 
     # 用 Database 初始化干净的目标表结构
     dst_db = Database(dst_path)
-    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
-    src.row_factory = sqlite3.Row
-
-    with dst_db.connect(immediate=True) as dst:
+    with closing(sqlite3.connect(src_path.resolve().as_uri() + "?mode=ro", uri=True)) as src, dst_db.connect(immediate=True) as dst:
+        src.row_factory = sqlite3.Row
+        src.execute("BEGIN")
         # 1. benchmark_daily（严格含 61 个交易日预热窗，保证每窗首日 60 日位置 pos60_prev 真实无截断）
         all_bm_dates = sorted({r[0] for r in src.execute("SELECT DISTINCT trade_date FROM benchmark_daily WHERE code='000300'")})
         win_indices = {i for i, d in enumerate(all_bm_dates) if _in_windows(d)}
@@ -118,12 +121,17 @@ def build_fixture(src_path: Path = PROD_DB, dst_path: Path = FIXTURE_DB) -> int:
                     rows,
                 )
 
-    src.close()
-    # VACUUM 压缩至最小体积（严格 <2MB）
-    conn_v = sqlite3.connect(str(dst_path))
-    conn_v.execute("PRAGMA journal_mode=DELETE;")
-    conn_v.execute("VACUUM;")
-    conn_v.close()
+    # 仅精简新建工作夹具的可再生查询索引。保留所有主键、唯一约束、触发器、输入行。
+    with closing(sqlite3.connect(str(dst_path))) as conn_v:
+        conn_v.execute("PRAGMA journal_mode=DELETE;")
+        for table in ("benchmark_daily", "etf_daily", "control_etf_daily", "etf_holdings_raw", "etf_aux_events"):
+            for _, name, unique, origin, _ in conn_v.execute(f"PRAGMA index_list({table})").fetchall():
+                if not unique and origin == "c" and name.startswith("idx_"):
+                    conn_v.execute('DROP INDEX "' + name.replace('"', '""') + '"')
+        conn_v.execute("PRAGMA page_size=2048")
+        conn_v.execute("VACUUM;")
+        if not keep_etf_dates or conn_v.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("Incomplete or damaged fixture")
 
     size_bytes = dst_path.stat().st_size
     print(f"Built CI frozen fixture: {dst_path} ({size_bytes / 1024:.1f} KB, {len(keep_etf_dates)} real trade dates)")
@@ -133,4 +141,6 @@ def build_fixture(src_path: Path = PROD_DB, dst_path: Path = FIXTURE_DB) -> int:
 
 
 if __name__ == "__main__":
-    build_fixture()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=FIXTURE_DB, help="New output file, never overwritten")
+    build_fixture(dst_path=parser.parse_args().out)

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR, DB_PATH, load_watchlist
 from src.db import Database, _statutory_published_at
 from src.fetchers.holdings_ann import (
@@ -54,6 +55,7 @@ def migrate_db_to_v4_5y(
       5) 可选执行全量 v4.0 重算并核验数据库完整性与 user_notes 零丢失。
     """
     target_db_path = Path(target_db_path)
+    target_db_path = require_work_db(target_db_path)
     db = Database(db_path=target_db_path)
     cfg = load_watchlist()
     entities_cfg = cfg.get("national_team_entities", [])

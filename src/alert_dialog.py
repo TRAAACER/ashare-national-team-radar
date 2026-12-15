@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -51,15 +52,16 @@ def show_large_alert_dialog(
         "confidence": confidence,
         "group_blocks": group_blocks or [],
     }
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix="alert_", suffix=".json", dir=str(DATA_DIR))
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-
+    tmp_path = None
     try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix="alert_", suffix=".json", dir=str(DATA_DIR))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
         creationflags = 0x08000000 if sys.platform == "win32" else 0
         env = os.environ.copy()
         if getattr(sys, "frozen", False):
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             cmd = [sys.executable, "--alert-payload", tmp_path]
         else:
             exe = Path(sys.executable)
@@ -75,12 +77,37 @@ def show_large_alert_dialog(
         )
         return True, "ok"
     except Exception as e:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                logging.exception("无法清理未送达的临时通知")
         return False, str(e)
+
+
+def _consume_payload(payload_path: str) -> dict[str, Any]:
+    """仅消费本程序生成的临时卡片。拒绝外部路径、链接和非通知文件。"""
+    path = Path(payload_path)
+    if (
+        not re.fullmatch(r"alert_[a-z0-9_]{8}\.json", path.name)
+        or path.parent.resolve() != DATA_DIR.resolve()
+        or path.is_symlink()
+        or not path.is_file()
+    ):
+        raise ValueError("无效的临时通知路径")
+    with path.open(encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or not {"title", "body", "verdict_code"}.issubset(payload):
+        raise ValueError("无效的通知内容")
+    path.unlink(missing_ok=True)
+    return payload
 
 
 def _theme_for_verdict(code: str) -> tuple[str, str, str]:
     if code == "HEALTH_ALERT":
         return "#EA580C", "#FFF7ED", "#FDBA74"
+    if code == "MAINTENANCE_REMINDER":
+        return "#4F46E5", "#EEF2FF", "#C7D2FE"
     if code in ("STRONG_BUY", "MODERATE_BUY", "PRELIM_RESCUE"):
         return "#DC2626", "#FEF2F2", "#FECACA"
     if code in ("STRONG_SELL", "MODERATE_SELL", "PRELIM_SELL"):
@@ -348,16 +375,7 @@ def _run_alert_main(payload_path: str) -> None:
         if sys.stderr is None:
             sys.stderr = fp
 
-    p: dict[str, Any] = {}
-    try:
-        with open(payload_path, "r", encoding="utf-8") as f:
-            p = json.load(f)
-    finally:
-        try:
-            os.remove(payload_path)
-        except Exception:
-            pass
-
+    p = _consume_payload(payload_path)
     try:
         import webview
 
@@ -381,14 +399,18 @@ def _run_alert_main(payload_path: str) -> None:
                     cmd,
                     cwd=str(ROOT_DIR),
                     creationflags=creationflags,
+                    env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
                 )
                 if win_ref["win"]:
                     win_ref["win"].destroy()
 
         is_health = p.get("verdict_code") == "HEALTH_ALERT"
         win_title = "数据源异常预警 · GJDJK" if is_health else "国家队动向异动提醒 · GJDJK"
+        maintenance = p.get("verdict_code") == "MAINTENANCE_REMINDER"
+        if maintenance:
+            win_title = "定期维护提醒 · GJDJK"
         has_blocks = bool([b for b in (p.get("group_blocks") or []) if b.get("net_flow_yi") is not None and abs(b["net_flow_yi"]) >= 3.0])
-        height = 490 if has_blocks else (400 if is_health else 360)
+        height = 490 if has_blocks or maintenance else (400 if is_health else 360)
 
         win = webview.create_window(
             title=win_title,
@@ -396,7 +418,8 @@ def _run_alert_main(payload_path: str) -> None:
             js_api=AlertApi(),
             width=600,
             height=height,
-            resizable=False,
+            resizable=maintenance,
+            text_select=maintenance,
             on_top=True,
             background_color="#F6F8FB",
         )

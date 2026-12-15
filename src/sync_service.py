@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import threading
 import uuid
+from concurrent.futures import CancelledError
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -18,8 +20,11 @@ except Exception:  # pragma: no cover
     BEIJING_TZ = timezone(timedelta(hours=8))
 
 from src.analyzer import NationalTeamAnalyzer
+from src.revision_evidence import build_revision_diff as _build_revision_diff
 from src.config import get_control_etf_map, load_watchlist
 from src.db import Database
+from src.sync_runtime import SyncInterrupted, SyncLease, benchmark_windows
+from src.fetchers.http_client import cancel_pending_on
 from src.fetchers.holdings_ann import (
     extract_pub_dates_by_kind,
     fetch_all_etf_gross_flows,
@@ -30,7 +35,6 @@ from src.fetchers.holdings_ann import (
     fetch_cninfo_announcements,
     fetch_crhc_events,
     fetch_csrc_events,
-    is_valid_periodic_pub_date,
     load_policy_events_seed,
 )
 from src.fetchers.market import (
@@ -46,6 +50,23 @@ from src.fetchers.shares import (
     fetch_szse_shares_range,
 )
 from src.notifier import dispatch_notification, get_enabled_channels
+from src.maintenance import (
+    RUNBOOK_REL_PATH,
+    build_upcoming_maintenance_schedule,
+    evaluate_maintenance_tasks,
+    format_maintenance_popup_message,
+)
+from src.trading_calendar import load_holiday_calendar, on_or_before_trading_day, prev_trading_day
+from src.sidecar_evidence import (
+    build_frozen_shadow_ledger_entries,
+    build_main_verdict_series,
+    compute_hs300_floorrob_sidecar_series,
+    compute_hs300_rob_sidecar_series,
+    compute_hs300_sidecar_series,
+    compute_reduction_lower_bound_series,
+    get_sidecar_code_hash,
+    get_sidecar_param_hash,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +115,8 @@ class SyncService:
         self.analyzer = NationalTeamAnalyzer(db)
         self._lock = threading.Lock()
         self._bg_lock = threading.Lock()
-        self._bg_starting = False
+        self._bg_thread: threading.Thread | None = None
+        self._lease: SyncLease | None = None
         self._idle_event = threading.Event()
         self._idle_event.set()
         self._stop_requested = threading.Event()
@@ -111,15 +133,31 @@ class SyncService:
 
     def is_busy(self) -> bool:
         """检查本进程或跨进程同步/重算任务是否正在占用锁（供 PUT /api/settings B4 并发防护）."""
-        if self.state.get("is_running") or self._bg_starting or self._lock.locked():
+        if self.state.get("is_running") or self._bg_thread is not None or self._lock.locked():
             return True
         try:
             return self.db.is_sync_lease_held_by_other(self._owner_id)
         except Exception:
-            return False
+            logger.exception("无法核对跨进程同步租约")
+            return True
 
     def request_stop(self) -> None:
         self._stop_requested.set()
+        with self._bg_lock:
+            lease = self._lease
+        if lease is not None:
+            lease.stop_heartbeat()
+
+    def release_lease_on_shutdown_timeout(self) -> None:
+        """关停等待超时兜底：停掉续约心跳并主动释放跨进程租约，防止卡死网络调用阻塞下次启动。"""
+        with self._bg_lock:
+            lease = self._lease
+        if lease is not None:
+            lease.stop_heartbeat(join_timeout=1.0)
+        try:
+            self.db.release_sync_lease(self._owner_id)
+        except Exception:
+            logger.exception("关停超时释放同步租约失败")
 
     def wait_idle(self, timeout: float = 3.0) -> bool:
         return self._idle_event.wait(timeout=timeout)
@@ -216,6 +254,7 @@ class SyncService:
             )
 
         # 3. 检查 12 核双锚点定期报告底牌（实名 Top-10 与 cyrjg）是否全部覆盖当前法定报告期
+        # A7: 2026H1 起公开定期报告未列示实名前十（仅披露机构持仓结构），当 12 核机构结构已全覆盖且实名为 0 时切为制度变更信息提示，不再误报抓取滞后
         exp_rd = expected_latest_report_date(dt)
         core_codes = {e["code"] for e in self.cfg.get("etfs", []) if e.get("huijin_core")}
         raw_sigs = self.db.get_holdings_raw_signatures()
@@ -225,7 +264,26 @@ class SyncService:
         top10_max_rd = max((rd for (_, rd) in raw_sigs), default="")
         struct_max_rd = max((rd for (_, rd) in struct_sigs), default="")
         db_max_rd = max(top10_max_rd, struct_max_rd)
-        if db_max_rd and (core_raw_ok < len(core_codes) or core_struct_ok < len(core_codes)):
+        disclosure_regime_changed = bool(
+            exp_rd >= "2026-06-30"
+            and core_codes
+            and core_struct_ok == len(core_codes)
+            and core_raw_ok == 0
+        )
+        if disclosure_regime_changed:
+            issues.append(
+                {
+                    "code": "NAMED_TOP10_DISCLOSURE_REGIME",
+                    "severity": "info",
+                    "title": f"{exp_rd} 期公开定期报告未披露实名前十大（已自动衔接双锚守恒口径）",
+                    "detail": (
+                        f"核心宽基 {core_struct_ok}/{len(core_codes)} 只已完整同步 {exp_rd} 机构持仓结构，"
+                        f"实名持仓沿用 {top10_max_rd or '2025-12-31'} 实名锚，并叠加 {exp_rd} 机构结构上界与跨期减持下界共同约束，不将未披露前十解释为零持仓。"
+                    ),
+                    "action_hint": "属 2026 年中报起公开披露制度变化，非本机抓取滞后，无需重复强刷。",
+                }
+            )
+        elif db_max_rd and (core_raw_ok < len(core_codes) or core_struct_ok < len(core_codes)):
             issues.append(
                 {
                     "code": "HOLDINGS_SOURCE_LAG",
@@ -261,36 +319,69 @@ class SyncService:
 
         err_titles = [i["title"] for i in issues if i["severity"] in ("error", "warning")]
         summary = "；".join(err_titles) if err_titles else "数据源与份额核实健康"
-        return {"status": status, "summary": summary, "issues": issues, "expected_report_date": exp_rd}
+        maint = self.get_maintenance_status(now=dt)
+        return {
+            "status": status,
+            "summary": summary,
+            "issues": issues,
+            "expected_report_date": exp_rd,
+            "maintenance_due": maint["due_tasks"],
+        }
+
+    def get_maintenance_status(self, now: datetime | None = None) -> dict[str, Any]:
+        """评估当前到期维护任务与未来 12 个月例行维护节点（离线确定性，不发外部请求）."""
+        dt = _beijing_now(now)
+        settings = self.db.get_settings()
+        completed_raw = settings.get("maintenance_completed_cycles")
+        completed_cycles = completed_raw if isinstance(completed_raw, dict) else {}
+        _, holidays_meta = load_holiday_calendar()
+        try:
+            wl_cfg = load_watchlist()
+        except Exception:
+            wl_cfg = self.cfg
+        since_30d = (dt.date() - timedelta(days=29)).isoformat()
+        try:
+            recent_splits = self.db.get_recent_split_events(since_30d)
+        except Exception:
+            logger.exception("无法读取拆合份维护事件")
+            recent_splits = []
+        due_tasks = evaluate_maintenance_tasks(
+            now_bj=dt,
+            holidays_meta=holidays_meta,
+            completed_cycles=completed_cycles,
+            watchlist_cfg=wl_cfg,
+            recent_split_rows=recent_splits,
+        )
+        upcoming = build_upcoming_maintenance_schedule(
+            now_bj=dt,
+            holidays_meta=holidays_meta,
+            completed_cycles=completed_cycles,
+        )
+        return {
+            "as_of": dt.isoformat(timespec="seconds"),
+            "runbook_path": RUNBOOK_REL_PATH,
+            "notify_enabled": bool(settings.get("notify_maintenance_reminders", True)),
+            "due_count": len(due_tasks),
+            "due_tasks": due_tasks,
+            "upcoming_schedule": upcoming,
+            "completed_cycles": completed_cycles,
+        }
+
+    def mark_maintenance_completed(self, cycle_id: str, note: str = "", now: datetime | None = None) -> dict[str, Any]:
+        """将指定维护周期标记为已完成（写入 app_settings.maintenance_completed_cycles，防止同周期重复提醒）."""
+        cid = str(cycle_id or "").strip()
+        if not cid:
+            raise ValueError("cycle_id 不能为空")
+        dt = _beijing_now(now)
+        self.db.complete_maintenance_cycle(cid, {
+            "completed_at": dt.isoformat(timespec="seconds"),
+            "note": str(note or "").strip(),
+        })
+        return self.get_maintenance_status(now=dt)
 
     def _apply_jjgg_exact_pub_dates(self, exact_pub_by_code: dict[str, dict[str, str]]) -> int:
         """用 JJGG 年报/中期报告精确公告日替换 etf_holdings_raw / etf_holder_structure 的法定截止代理日（严格拒绝季报提前泄露）."""
-        if not exact_pub_by_code:
-            return 0
-        updated = 0
-        with self.db.connect(immediate=True) as conn:
-            for code, rd_map in exact_pub_by_code.items():
-                for rd, pub_d in (rd_map or {}).items():
-                    if not is_valid_periodic_pub_date(rd, pub_d):
-                        continue
-                    cur1 = conn.execute(
-                        """
-                        UPDATE etf_holdings_raw
-                        SET published_at = ?, pub_date_source = 'jjgg_exact'
-                        WHERE code = ? AND report_date = ? AND (published_at != ? OR pub_date_source != 'jjgg_exact')
-                        """,
-                        (pub_d, code, rd, pub_d),
-                    )
-                    cur2 = conn.execute(
-                        """
-                        UPDATE etf_holder_structure
-                        SET published_at = ?, pub_date_source = 'jjgg_exact'
-                        WHERE code = ? AND report_date = ? AND (published_at != ? OR pub_date_source != 'jjgg_exact')
-                        """,
-                        (pub_d, code, rd, pub_d),
-                    )
-                    updated += (cur1.rowcount or 0) + (cur2.rowcount or 0)
-        return updated
+        return self.db.apply_exact_pub_dates(exact_pub_by_code)
 
     def _sync_holdings_if_needed(
         self,
@@ -318,13 +409,20 @@ class SyncService:
         exp_rd = expected_latest_report_date(dt_bj)
 
         core_codes = {e["code"] for e in etfs if e.get("huijin_core")}
-        core_raw_covered = bool(core_codes) and all(
-            any(rd >= exp_rd for (c, rd) in old_raw_sigs if c == cc) for cc in core_codes
+        core_raw_ok_cnt = sum(
+            1 for cc in core_codes if any(rd >= exp_rd for (c, rd) in old_raw_sigs if c == cc)
         )
-        core_struct_covered = bool(core_codes) and all(
-            any(rd >= exp_rd for (c, rd) in old_struct_sigs if c == cc) for cc in core_codes
+        core_struct_ok_cnt = sum(
+            1 for cc in core_codes if any(rd >= exp_rd for (c, rd) in old_struct_sigs if c == cc)
         )
-        need_new_report = not (core_raw_covered and core_struct_covered)
+        core_raw_covered = bool(core_codes) and core_raw_ok_cnt == len(core_codes)
+        core_struct_covered = bool(core_codes) and core_struct_ok_cnt == len(core_codes)
+        disclosure_regime_changed = bool(
+            exp_rd >= "2026-06-30"
+            and core_struct_covered
+            and core_raw_ok_cnt == 0
+        )
+        need_new_report = not (core_struct_covered and (core_raw_covered or disclosure_regime_changed))
 
         last_check_str = str(settings.get("holdings_last_check_at") or "").strip()
         if not last_check_str and old_raw_sigs:
@@ -373,6 +471,7 @@ class SyncService:
             max_periods=12,
             first_trade_map=first_trade_map,
         )
+        self._checkpoint()
         if holders:
             self.db.replace_holdings_raw_snapshots(holders)
 
@@ -381,6 +480,7 @@ class SyncService:
             min_rd="2020-12-31",
             exchange_shares_map=ex_shares_map,
         )
+        self._checkpoint()
         if struct_rows:
             self.db.upsert_holder_structure(struct_rows)
 
@@ -390,11 +490,14 @@ class SyncService:
             quarterly_pub_by_code: dict[str, dict[str, str]] = {}
             try:
                 exact_pub_by_code, jjgg_events = fetch_all_etf_jjgg_metadata(etfs)
+                self._checkpoint()
                 if jjgg_events:
                     self.db.upsert_aux_events(jjgg_events)
                     _, quarterly_pub_by_code = extract_pub_dates_by_kind(jjgg_events)
                 if exact_pub_by_code:
                     self._apply_jjgg_exact_pub_dates(exact_pub_by_code)
+            except SyncInterrupted:
+                raise
             except Exception as e:
                 logger.warning("JJGG metadata sync skipped: %s", e)
             try:
@@ -403,11 +506,15 @@ class SyncService:
                     exchange_shares_map=ex_shares_map,
                     exact_pub_dates_by_code=quarterly_pub_by_code or None,
                 )
+                self._checkpoint()
                 if gf_rows:
                     self.db.upsert_gross_flows(gf_rows)
+            except SyncInterrupted:
+                raise
             except Exception as e:
                 logger.warning("Gross flows sync skipped: %s", e)
 
+        self._checkpoint()
         self.db.update_settings({"holdings_last_check_at": dt_bj.strftime("%Y-%m-%d %H:%M:%S")})
         new_raw_sigs = self.db.get_holdings_raw_signatures()
         new_struct_sigs = self.db.get_holder_structure_signatures()
@@ -419,6 +526,179 @@ class SyncService:
             or (new_struct_sigs != old_struct_sigs)
         )
         return True, changed, new_max_rd
+
+    def _record_frozen_shadow_ledger(self, now: datetime | None = None) -> int:
+        """
+        A8 (v4.6.1): 使用提交后新鲜北京时间将主核终判（main_verdict）、B1 (V/rob/floorrob) 与 B2
+        并行只追加写入不可变 shadow_evidence_ledger，并检测输入修订追加 revision_audit；失败显式落错与入账。
+        """
+        asof_bj = _beijing_now(now)
+        try:
+            etf_rows = self.db.get_all_etf_daily()
+            cutover_date = self.db.get_provenance_cutover_date()
+            baseline = self.db.get_pre_cutover_baseline()
+            if baseline is None and asof_bj.strftime("%Y-%m-%d") >= cutover_date:
+                if any(str(r.get("trade_date") or "")[:10] < cutover_date for r in etf_rows):
+                    baseline = self.db.register_pre_cutover_baseline(cutover_date)
+            has_baseline = baseline is not None
+
+            bm_300 = self.db.get_all_benchmarks("000300", limit=None)
+            hr_rows = self.db.get_all_holdings_raw()
+            daily_logs = self.db.get_daily_logs(limit=1500)
+            active_settings = self.db.get_settings()
+            etf_meta = self.analyzer.etf_map
+
+            hs300_series = compute_hs300_sidecar_series(
+                etf_daily_rows=etf_rows,
+                benchmark_000300_rows=bm_300,
+                etf_meta=etf_meta,
+                asof=asof_bj,
+                provenance_cutover_date=cutover_date,
+                pre_cutover_baseline_registered=has_baseline,
+            )
+            hs300_rob_series = compute_hs300_rob_sidecar_series(
+                etf_daily_rows=etf_rows,
+                benchmark_000300_rows=bm_300,
+                etf_meta=etf_meta,
+                asof=asof_bj,
+                provenance_cutover_date=cutover_date,
+                pre_cutover_baseline_registered=has_baseline,
+            )
+            hs300_floorrob_series = compute_hs300_floorrob_sidecar_series(
+                etf_daily_rows=etf_rows,
+                benchmark_000300_rows=bm_300,
+                etf_meta=etf_meta,
+                asof=asof_bj,
+                provenance_cutover_date=cutover_date,
+                pre_cutover_baseline_registered=has_baseline,
+            )
+            rb_series = compute_reduction_lower_bound_series(
+                etf_daily_rows=etf_rows,
+                holdings_raw_rows=hr_rows,
+                etf_meta=etf_meta,
+                asof=asof_bj,
+                provenance_cutover_date=cutover_date,
+                pre_cutover_baseline_registered=has_baseline,
+            )
+            main_verdict_series = build_main_verdict_series(
+                daily_logs=daily_logs,
+                etf_daily_rows=etf_rows,
+                active_settings=active_settings,
+                etf_meta=etf_meta,
+                asof=asof_bj,
+                provenance_cutover_date=cutover_date,
+                pre_cutover_baseline_registered=has_baseline,
+            )
+            entries = build_frozen_shadow_ledger_entries(
+                hs300_series=hs300_series,
+                hs300_rob_series=hs300_rob_series,
+                hs300_floorrob_series=hs300_floorrob_series,
+                reduction_series=rb_series,
+                main_verdict_series=main_verdict_series,
+                asof=asof_bj,
+                recent_days=30,
+                provenance_cutover_date=cutover_date,
+            )
+
+            # 检测已定格观察日：绝不对已存在权威定格记录（prospective_frozen / late_arrival / historical_replay）
+            # 的 (trade_date, module_name) 追加伪造 late_arrival 或重复定格；仅在修订/升级导致结论分歧时追加 revision_audit
+            existing_frozen = self.db.get_shadow_ledger_entries(limit=None)
+            kind_prio = {"prospective_frozen": 3, "late_arrival": 2, "historical_replay": 1}
+            frozen_by_dm: dict[tuple[str, str], dict[str, Any]] = {}
+            for fe in existing_frozen:
+                prio = kind_prio.get(str(fe.get("record_kind") or ""), 0)
+                if prio <= 0:
+                    continue
+                k = (str(fe["trade_date"]), str(fe["module_name"]))
+                prev_best = frozen_by_dm.get(k)
+                if prev_best is None or prio > kind_prio.get(str(prev_best.get("record_kind") or ""), 0):
+                    frozen_by_dm[k] = fe
+
+            entries_to_insert: list[dict[str, Any]] = []
+            revision_audits: list[dict[str, Any]] = []
+            for ent in entries:
+                payload = ent.get("payload") if isinstance(ent.get("payload"), dict) else {}
+                k = (str(ent["trade_date"]), str(ent["module_name"]))
+                prev_fe = frozen_by_dm.get(k)
+                if prev_fe is not None:
+                    # 已有权威定格记录：绝不重复写入 prospective_frozen / late_arrival / prospective_audit / historical_replay
+                    diff = _build_revision_diff(prev_fe, {
+                        **payload, "strict_replay_state": ent.get("state"), "side": ent.get("side"),
+                    })
+                    if diff and (
+                        payload.get("has_input_revision") or prev_fe.get("code_hash") != ent.get("code_hash")
+                        or prev_fe.get("param_hash") != ent.get("param_hash")
+                    ):
+                        # 仅审计记录使用带差异的参数指纹。重算时钟不进入去重键，
+                        # 同一版本的不同修订可连续留证，重复巡检不会重复追加。
+                        audit_key = json.dumps(
+                            {"model_param_hash": ent.get("param_hash"), "diff": diff},
+                            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                        ).encode("utf-8")
+                        revision_audits.append(
+                            {
+                                **ent,
+                                "record_kind": "revision_audit",
+                                "param_hash": hashlib.sha256(audit_key).hexdigest()[:16],
+                                "payload": {
+                                    **payload,
+                                    "model_param_hash": ent.get("param_hash"),
+                                    "revision_diff": diff,
+                                    "revision_audit_of": {
+                                        "original_record_kind": prev_fe.get("record_kind"),
+                                        "original_recorded_at": prev_fe.get("recorded_at"),
+                                        "original_state": prev_fe.get("state"),
+                                        "original_side": prev_fe.get("side"),
+                                    },
+                                },
+                            }
+                        )
+                    continue
+                entries_to_insert.append(ent)
+
+            self._checkpoint()
+            inserted = self.db.append_shadow_ledger_entries(
+                entries_to_insert + revision_audits,
+                lease_owner_id=self._owner_id if self._lease else None,
+            )
+            self.state["last_ledger_error"] = None
+            return inserted
+        except SyncInterrupted:
+            raise
+        except Exception as e:
+            logger.exception("Shadow evidence ledger append failed: %s", e)
+            self.state["last_ledger_error"] = str(e)
+            self._audit_sync_error(asof_bj, e)
+            return 0
+
+    def _audit_sync_error(self, asof_bj: datetime, error: Exception) -> None:
+        """异常按最近已到 T+1 截止时点的 T 登记，绝不在周末或未收盘日伪造观察日。"""
+        try:
+            close_date = on_or_before_trading_day(asof_bj.date())
+            if close_date == asof_bj.date().isoformat() and asof_bj.hour < 15:
+                close_date = prev_trading_day(close_date)
+            trade_date = prev_trading_day(close_date)
+            if trade_date < self.db.get_provenance_cutover_date():
+                return
+            recorded = asof_bj.isoformat(timespec="seconds")
+            self.db.append_shadow_ledger_entries([{
+                "trade_date": trade_date,
+                "module_name": "ledger_sync",
+                "code_hash": get_sidecar_code_hash(),
+                "param_hash": get_sidecar_param_hash("ledger_sync"),
+                "record_kind": "prospective_audit",
+                "data_ready_at": None,
+                "earliest_next_close": f"{close_date}T15:00:00+08:00",
+                "computed_at": recorded,
+                "recorded_at": recorded,
+                "published_at": recorded,
+                "timestamps_proven": False,
+                "state": "ERROR",
+                "side": None,
+                "payload": {"error": str(error), "recorded_at": recorded},
+            }], lease_owner_id=self._owner_id if self._lease else None)
+        except Exception:
+            logger.exception("Failed to persist ERROR audit record to shadow_evidence_ledger")
 
     def _dispatch_health_alert(self, settings: dict[str, Any], now: datetime) -> bool:
         """当自检发现连续同步报错或连续多日份额未核实时，通过 Outbox（每日最多 1 次）弹出醒目故障预警卡片."""
@@ -453,48 +733,132 @@ class SyncService:
         )
         return bool(ok_ch)
 
+    def _dispatch_maintenance_reminders(self, settings: dict[str, Any], now: datetime) -> list[str]:
+        """
+        检查是否进入年度/半年度/按需维护窗口：
+        - 仅在 notify_maintenance_reminders=True 且存在到期未完成维护项时触发；
+        - 按 maint:{cycle_id} 走 SQLite Outbox 去重，每个周期最多弹窗 1 次，绝不刷屏；
+        - 弹窗正文内置可直接复制发给后续 Agent 的标准执行指令与手册路径。
+        """
+        if not settings.get("notify_maintenance_reminders", True):
+            return []
+        enabled_channels = get_enabled_channels(settings)
+        if not enabled_channels:
+            return []
+        dt_bj = _beijing_now(now)
+        maint = self.get_maintenance_status(now=dt_bj)
+        due_tasks = maint.get("due_tasks") or []
+        if not due_tasks:
+            return []
+
+        today_str = dt_bj.strftime("%Y-%m-%d")
+        port = int(settings.get("server_port", 18688))
+        sent: set[str] = set()
+        # 各通道可能有不同的已送达周期。复用全通道并集会在某一通道重复展示已发任务。
+        for channel in enabled_channels:
+            pending = [t for t in due_tasks if not self.db.is_channel_sent(f"maint:{t['cycle_id']}", channel)]
+            if not pending:
+                continue
+            title, body = format_maintenance_popup_message(pending)
+            ids = [t["cycle_id"] for t in pending]
+            ok = self._deliver_via_outbox(
+                dedup_keys=[(f"maint:{cid}", today_str, "MAINTENANCE_REMINDER") for cid in ids],
+                title=title,
+                body=body,
+                settings=settings,
+                launch_url=f"http://127.0.0.1:{port}",
+                channels=[channel],
+                extra={
+                    "verdict_code": "MAINTENANCE_REMINDER",
+                    "verdict_label": "定期维护提醒",
+                    "trade_date": today_str,
+                    "maintenance_cycle_ids": ids,
+                    "runbook_path": RUNBOOK_REL_PATH,
+                },
+            )
+            if ok:
+                sent.update(ids)
+        return [t["cycle_id"] for t in due_tasks if t["cycle_id"] in sent]
+
+    def _checkpoint(self) -> None:
+        if self._stop_requested.is_set():
+            raise SyncInterrupted("用户关闭窗口，已中止同步")
+        if self._lease is not None:
+            self._lease.check()
+
+    def _reserve_job(self, trigger: str, worker: threading.Thread | None = None) -> bool:
+        # 先预留本地名额。SQLite 获取租约可能等锁，不能占着 _bg_lock 等待。
+        with self._bg_lock:
+            if self._stop_requested.is_set():
+                return False
+            if self._bg_thread is threading.current_thread():
+                return self._lock.acquire(blocking=False)
+            if self._bg_thread is not None or self._lock.locked():
+                return False
+            if worker is None:
+                if not self._lock.acquire(blocking=False):
+                    return False
+            self._bg_thread = worker
+            self._idle_event.clear()
+        try:
+            lease = SyncLease(
+                self.db,
+                self._owner_id,
+                ttl=600 if trigger == "recompute" else 900,
+                stop_event=self._stop_requested,
+            )
+            if not lease.acquire():
+                self._finish_job()
+                return False
+            with self._bg_lock:
+                self._lease = lease
+                stopped = self._stop_requested.is_set()
+            if stopped:
+                lease.stop_heartbeat()
+                self._finish_job()
+                return False
+            self.state.update(is_running=True, trigger=trigger, last_error=None)
+            return True
+        except BaseException:
+            self._finish_job()
+            raise
+
+    def _finish_job(self) -> None:
+        # wait_idle 为真时，租约、心跳线程与本地名额必须都已释放。
+        try:
+            if self._lease is not None:
+                self._lease.close()
+        finally:
+            with self._bg_lock:
+                self._lease = None
+                if self._bg_thread is None:
+                    self._lock.release()
+                self._bg_thread = None
+                self.state["is_running"] = False
+                self._idle_event.set()
+
     def _run_background_target(self, trigger: str = "manual", force: bool = False) -> None:
         try:
             self.run_smart_sync(trigger=trigger, force=force)
         finally:
-            with self._bg_lock:
-                self._bg_starting = False
-                if not self._lock.locked():
-                    self.state["is_running"] = False
-                    self._idle_event.set()
+            self._finish_job()
 
     def run_in_background(self, trigger: str = "manual", force: bool = False) -> bool:
-        with self._bg_lock:
-            if (
-                self._stop_requested.is_set()
-                or self._bg_starting
-                or self.state.get("is_running")
-                or self._lock.locked()
-            ):
-                return False
-            try:
-                if self.db.is_sync_lease_held_by_other(self._owner_id):
-                    return False
-            except Exception:
-                pass
-            self._bg_starting = True
-            self.state["is_running"] = True
-            self.state["trigger"] = trigger
-            self._idle_event.clear()
+        worker = threading.Thread(
+            target=self._run_background_target,
+            kwargs={"trigger": trigger, "force": force},
+            name="gjdjk-sync",
+            daemon=True,
+        )
+        # 在向 HTTP 调用方返回 started=True 之前真正取得租约，防两个进程都报告启动成功。
+        if not self._reserve_job(trigger, worker):
+            return False
         try:
-            t = threading.Thread(
-                target=self._run_background_target,
-                kwargs={"trigger": trigger, "force": force},
-                daemon=True,
-            )
-            t.start()
-            return True
-        except Exception:
-            with self._bg_lock:
-                self._bg_starting = False
-                self.state["is_running"] = False
-                self._idle_event.set()
+            worker.start()
+        except BaseException:
+            self._finish_job()
             raise
+        return True
 
     def recompute_with_lock(
         self,
@@ -503,18 +867,11 @@ class SyncService:
         settings_patch: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """在统一作业互斥锁（进程内 + SQLite 跨进程租约）保护下执行原地历史重算（可选原子保存标尺设置，失败自动回滚）."""
-        if not self._lock.acquire(blocking=False):
-            return {"status": "busy", "message": "已有同步或重算任务正在运行"}
-        lease_ok = False
+        if not self._reserve_job("recompute"):
+            return {"status": "busy", "message": "正在退出或已有同步/重算任务占用租约"}
         prev_settings_snapshot: dict[str, Any] | None = None
         patched_applied = False
         try:
-            lease_ok = self.db.acquire_sync_lease(self._owner_id, ttl_seconds=600)
-            if not lease_ok:
-                return {"status": "busy", "message": "另一个进程正在执行同步任务"}
-            self._idle_event.clear()
-            self.state["is_running"] = True
-            self.state["trigger"] = "recompute"
             saved_settings: dict[str, Any] | None = None
             changed_keys: list[str] = []
             if settings_patch:
@@ -556,37 +913,30 @@ class SyncService:
             self._set_progress("error", 100, f"重算失败：{e}")
             return {"status": "error", "message": str(e)}
         finally:
-            self.state["is_running"] = False
-            self._idle_event.set()
-            if lease_ok:
-                try:
-                    self.db.release_sync_lease(self._owner_id)
-                except Exception:
-                    pass
-            self._lock.release()
+            self._finish_job()
 
     def run_smart_sync(self, trigger: str = "boot", force: bool = False) -> dict[str, Any]:
         """
         核心智能同步状态机：
         - 拿锁后全部逻辑严格位于 try/finally 之内，任何异常都确保释放进程锁与跨进程租约；
-        - 基准指数每次拉取完整目标窗口（8 条指数 <1 秒），彻底消除长期关机后的交易日历缺口；
+        - 基准指数按离线交易日历检查覆盖，缺失时扩窗，首装/强制时拉取全窗；
         - ETF 行情回补跨度依据最早缺失交易日自动延伸，避免只拉 45 天漏掉中段行情；
         - 按通道粒度的 SQLite Outbox 认领与失败重试，杜绝失败永久静默或跨进程双发。
         """
-        if not self._lock.acquire(blocking=False):
-            return {"status": "busy", "message": "已有同步任务正在运行"}
+        if not self._reserve_job(trigger):
+            return {"status": "busy", "message": "正在退出或已有同步/重算任务占用租约"}
+        try:
+            with cancel_pending_on(self._stop_requested):
+                return self._sync_under_lease(trigger, force)
+        finally:
+            if self._bg_thread is threading.current_thread():
+                self._lock.release()  # 外层 _run_background_target 负责释放预留的租约
+            else:
+                self._finish_job()
 
-        lease_ok = False
+    def _sync_under_lease(self, trigger: str, force: bool) -> dict[str, Any]:
         run_id: int | None = None
         try:
-            lease_ok = self.db.acquire_sync_lease(self._owner_id, ttl_seconds=900)
-            if not lease_ok:
-                return {"status": "busy", "message": "另一个进程正在执行同步任务"}
-
-            self._idle_event.clear()
-            self.state["is_running"] = True
-            self.state["trigger"] = trigger
-            self.state["last_error"] = None
             run_id = self.db.start_sync_run(trigger, f"trigger={trigger}, force={force}")
 
             settings = self.db.get_settings()
@@ -607,48 +957,65 @@ class SyncService:
             now = _beijing_now()
             today_str = now.strftime("%Y-%m-%d")
 
-            # Step 1: 始终拉取完整目标窗口的全部基准指数（含 000010 上证180，60日预热缓冲）
+            # 同一轮使用开始时的已收盘上界，不能让跨越 15:15 的网络请求把盘中快照当收盘值。
+            # 这是行情落库门槛；前瞻 T+1 15:00 定格门槛保持独立，T+1 上午照常处理 T 日。
+            market_day = now.date() if (now.hour, now.minute) >= (15, 15) else now.date() - timedelta(days=1)
+            market_cutoff = on_or_before_trading_day(market_day)
+
+            def closed_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return [r for r in (rows or []) if "" < str(r.get("trade_date") or "") <= market_cutoff]
+
+            # Step 1: 按覆盖情况拉取基准指数，含沪深 300 预热窗口。
             # 修复 B1：追踪成功条数，若全部基准失败则显式抛错入 sync_runs(error)，绝不沿用陈旧日历误报“已是最新”
             full_window_days = max(backfill_days + 70, 320)
             self._set_progress("benchmarks", 5, f"正在获取 {len(benchmarks)} 条宽基基准指数与完整交易日历...")
+            windows = benchmark_windows(
+                self.db, date.fromisoformat(market_cutoff), backfill_days=backfill_days, full_days=full_window_days,
+                force=force or is_initial_backfill,
+            )
             bm_succeeded = 0
+            saw_open_session = False
             bm_errors: list[str] = []
             for bm in benchmarks:
-                if self._stop_requested.is_set():
-                    raise RuntimeError("用户关闭窗口，已中止同步")
+                self._checkpoint()
                 try:
-                    bm_rows = fetch_benchmark_daily(bm["code"], bm["name"], bm["market"], days=full_window_days)
+                    bm_rows = fetch_benchmark_daily(bm["code"], bm["name"], bm["market"], days=windows.get(bm["code"], full_window_days))
+                    self._checkpoint()
+                    if bm["code"] == "000300" and market_cutoff < today_str:
+                        saw_open_session = any(r.get("trade_date") == today_str for r in (bm_rows or []))
+                    bm_rows = closed_rows(bm_rows)
                     if bm_rows:
                         self.db.upsert_benchmark_rows(bm_rows)
                         bm_succeeded += 1
                     else:
                         bm_errors.append(f"{bm['code']}:空数据")
+                except SyncInterrupted:
+                    raise
                 except Exception as e:
                     logger.warning("Benchmark %s failed: %s", bm["code"], e)
                     bm_errors.append(f"{bm['code']}:{e}")
 
-            if benchmarks and bm_succeeded == 0:
+            self._checkpoint()
+            if benchmarks and bm_succeeded == 0 and not saw_open_session:
                 err_sample = "；".join(bm_errors[:3])
                 raise RuntimeError(f"全部基准指数拉取失败（{err_sample}），请检查网络连接或行情源")
 
-            hs300_dates = [r["trade_date"] for r in self.db.get_all_benchmarks("000300", limit=None)]
-            if not hs300_dates:
+            hs300_dates = [
+                r["trade_date"] for r in self.db.get_all_benchmarks("000300", limit=None)
+                if r["trade_date"] <= market_cutoff
+            ]
+            if not hs300_dates and not saw_open_session:
                 raise RuntimeError("未能获取沪深300基准交易日历，请检查网络连接")
 
-            window_dates = hs300_dates[-backfill_days:] if len(hs300_dates) > backfill_days else hs300_dates
-            latest_market_date = window_dates[-1]
-
-            if latest_market_date == today_str and (now.hour < 15 or (now.hour == 15 and now.minute < 15)):
-                completed_dates = window_dates[:-1]
-            else:
-                completed_dates = window_dates
-
+            completed_dates = hs300_dates[-backfill_days:]
             if not completed_dates:
+                self._record_frozen_shadow_ledger(now=_beijing_now())
                 msg = "尚无已完成收盘的交易日"
                 self._set_progress("done", 100, msg)
                 self.db.finish_sync_run(run_id, "ok", msg)
                 return {"status": "skipped", "message": msg, "updated_dates": []}
 
+            latest_market_date = completed_dates[-1]
             check_dates = completed_dates[1:] if len(completed_dates) > 1 else completed_dates
             missing_or_incomplete = [
                 d for d in check_dates if existing_stages.get(d) != "VERIFIED"
@@ -661,7 +1028,7 @@ class SyncService:
                 if today_str in completed_dates:
                     if now.hour >= 20:
                         today_needed = today_stage != "VERIFIED"
-                    elif now.hour > 15 or (now.hour == 15 and now.minute >= 15):
+                    else:
                         today_needed = today_stage is None
 
                 # v4.x -> v4.4.0 升级自动迁移检测：同时校验全库对照覆盖与近 10 个交易日对照完整性，以及引擎版本号
@@ -674,7 +1041,7 @@ class SyncService:
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.5.0"
+                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.6.1"
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -694,15 +1061,19 @@ class SyncService:
                             min_log_date=existing_dates[0] if existing_dates else None,
                             lease_owner_id=self._owner_id,
                         )
+                    # v4.6.1: 必须在所有写入提交完成后取新鲜北京时间，彻底消除同步起始 now < 刚落库 first_seen_at 的自锁
+                    self._checkpoint()
+                    self._record_frozen_shadow_ledger(now=_beijing_now())
                     # 同时检查近 10 日是否有之前失败待重试的通知通道
                     recent_cutoff = (now - timedelta(days=10)).strftime("%Y-%m-%d")
                     retried = self._dispatch_daily_alerts(
                         [d for d in check_dates[-7:] if d >= recent_cutoff], settings
                     )
                     health_alerted = self._dispatch_health_alert(settings, now)
+                    maint_reminded = self._dispatch_maintenance_reminders(settings, now)
                     msg = f"数据已是最新（核实至 {latest_market_date}），跳过重复抓取" + (
                         f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else (
-                            "（已自动升级至 v4.5.0 重算）" if needs_engine_recompute else (
+                            "（已自动升级至 v4.6.1 重算）" if needs_engine_recompute else (
                                 "（已例行检查底牌）" if did_h else ""
                             )
                         )
@@ -710,6 +1081,8 @@ class SyncService:
                         f"（重试补发 {len(retried)} 日提醒）" if retried else ""
                     ) + (
                         f"（补发 {retried_anns} 条公告提醒）" if retried_anns else ""
+                    ) + (
+                        f"（触发 {len(maint_reminded)} 项定期维护提醒）" if maint_reminded else ""
                     )
                     self._set_progress("done", 100, msg)
                     self.state["last_run_at"] = _beijing_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -721,6 +1094,7 @@ class SyncService:
                         "notified_days": retried,
                         "retried_announcements": retried_anns,
                         "health_alerted": health_alerted,
+                        "maintenance_reminded": maint_reminded,
                     }
                 if needs_ctl_upgrade_backfill and not missing_or_incomplete:
                     logger.info(
@@ -750,10 +1124,8 @@ class SyncService:
                 self._set_progress("market", pct, text)
 
             etf_daily_rows = fetch_all_etf_daily(etfs, days=market_days, progress_cb=_mk_prog)
-            self.db.upsert_etf_daily_rows(etf_daily_rows)
-
-            if self._stop_requested.is_set():
-                raise RuntimeError("用户关闭窗口，已中止同步")
+            self._checkpoint()
+            self.db.upsert_etf_daily_rows(closed_rows(etf_daily_rows))
 
             # Step 2.5: 同步官方日频净值 NAV 与复权日增长率（用于精确 NAV 估值与精确拆合份判定）
             self._set_progress("nav", 38, "正在同步 31 只宽基 ETF 官方每日单位净值...")
@@ -766,12 +1138,10 @@ class SyncService:
                 self._set_progress("nav", pct, text)
 
             nav_rows = fetch_all_etf_nav(etfs, start_date=nav_start, progress_cb=_nav_prog)
+            self._checkpoint()
             if nav_rows:
                 # 仅 UPDATE 已存在的有效交易日 OHLCV 行，绝不为非交易周末（如 12-31/06-30）、上市前募集期或全天停牌日插入 close=NULL 幽灵行
-                self.db.patch_etf_daily_rows(nav_rows)
-
-            if self._stop_requested.is_set():
-                raise RuntimeError("用户关闭窗口，已中止同步")
+                self.db.patch_etf_daily_rows(closed_rows(nav_rows))
 
             # Step 3: 拉取近期 5 分钟 K 线（严格完整日门槛 bars>=47 & 09:35~14:55）
             self._set_progress("tail", 42, "正在计算近期完整交易日尾盘 30 分钟脉冲特征...")
@@ -781,7 +1151,8 @@ class SyncService:
                 self._set_progress("tail", pct, text)
 
             tail_rows = fetch_all_tail_metrics(etfs, progress_cb=_tail_prog)
-            self.db.patch_etf_daily_rows(tail_rows)
+            self._checkpoint()
+            self.db.patch_etf_daily_rows(closed_rows(tail_rows))
 
             # Step 4: 精准补齐上交所 + 深交所官方日频份额
             if is_initial_backfill or force:
@@ -811,6 +1182,7 @@ class SyncService:
                     radar_sink=radar_sink,
                     radar_exclude_codes=all_tracked,
                 )
+                self._checkpoint()
                 main_sse = [r for r in sse_rows if r["code"] in sh_codes]
                 self.db.patch_etf_daily_rows(main_sse)
 
@@ -828,6 +1200,7 @@ class SyncService:
                     radar_sink=radar_sink,
                     radar_exclude_codes=all_tracked,
                 )
+                self._checkpoint()
                 main_szse = [r for r in szse_rows if r["code"] in sz_codes]
                 self.db.patch_etf_daily_rows(main_szse)
 
@@ -837,6 +1210,7 @@ class SyncService:
                     latest_market_date < today_str or now.hour >= 20
                 ):
                     snap = fetch_szse_latest_snapshot(sz_codes, latest_market_date)
+                    self._checkpoint()
                     if snap:
                         self.db.patch_etf_daily_rows(snap)
 
@@ -872,6 +1246,7 @@ class SyncService:
                                 "share_source": r.get("share_source", ""),
                             }
                         )
+                    self._checkpoint()
                     self.db.upsert_control_etf_daily(ctl_upserts)
 
                 # 零成本池外宽基异动雷达（绝不并入国家队估算金额，仅落轻观察表 etf_aux_events）
@@ -901,12 +1276,16 @@ class SyncService:
             retried_anns = self._retry_failed_announcement_outbox(settings, now)
 
             # Step 7: 原子发布派生资金流与每日复盘日志（带 B5 跨进程租约归属校验）
+            self._checkpoint()
             self._set_progress("analyze", 95, "正在执行分析引擎并原子发布每日日志...")
             min_log_date = completed_dates[1] if len(completed_dates) > 1 else completed_dates[0]
             recomputed = self.analyzer.recompute_all(
                 min_log_date=min_log_date,
                 lease_owner_id=self._owner_id,
             )
+            # v4.6.1: 所有数据与日志提交完毕后取新鲜北京时间入账，杜绝 self-lock
+            self._checkpoint()
+            self._record_frozen_shadow_ledger(now=_beijing_now())
 
             # 统计真实核实 vs 待补全天数（绝不把未核实天数误报为“已核实”）
             post_stages = self.db.get_log_stages()
@@ -918,6 +1297,7 @@ class SyncService:
             # Step 8: 分通道 Outbox 去重提醒（仅对 VERIFIED 核实结论弹窗，首次全量初始化不刷屏）
             notified_days: list[str] = []
             health_alerted = False
+            maint_reminded: list[str] = []
             if not is_initial_backfill:
                 recent_cutoff = (now - timedelta(days=10)).strftime("%Y-%m-%d")
                 candidate_dates = sorted(
@@ -925,6 +1305,7 @@ class SyncService:
                 )
                 notified_days = self._dispatch_daily_alerts(candidate_dates, settings)
                 health_alerted = self._dispatch_health_alert(settings, now)
+                maint_reminded = self._dispatch_maintenance_reminders(settings, now)
 
             msg = (
                 f"同步完成：重算 {recomputed} 日，已核实 {verified_count} 日"
@@ -933,6 +1314,7 @@ class SyncService:
                 + (f"，送达 {len(notified_days)} 日异动提醒" if notified_days else "")
                 + (f"，补发 {retried_anns} 条公告提醒" if retried_anns else "")
                 + ("，触发数据源异常预警" if health_alerted else "")
+                + (f"，触发 {len(maint_reminded)} 项定期维护提醒" if maint_reminded else "")
             )
             self._set_progress("done", 100, msg)
             self.state["last_run_at"] = _beijing_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -948,9 +1330,17 @@ class SyncService:
                 "notified_days": notified_days,
                 "retried_announcements": retried_anns,
                 "health_alerted": health_alerted,
+                "maintenance_reminded": maint_reminded,
             }
+        except (SyncInterrupted, CancelledError) as exc:
+            logger.info("同步中止：%s", exc)
+            self._set_progress("interrupted", 100, str(exc))
+            if run_id is not None:
+                self.db.finish_sync_run(run_id, "interrupted", str(exc))
+            return {"status": "interrupted", "message": str(exc)}
         except Exception as e:
             logger.exception("Sync failed: %s", e)
+            self._audit_sync_error(_beijing_now(), e)
             self.state["last_error"] = str(e)
             self._set_progress("error", 100, f"同步失败：{e}")
             if run_id is not None:
@@ -964,15 +1354,6 @@ class SyncService:
             except Exception:
                 pass
             return {"status": "error", "message": str(e)}
-        finally:
-            self.state["is_running"] = False
-            self._idle_event.set()
-            if lease_ok:
-                try:
-                    self.db.release_sync_lease(self._owner_id)
-                except Exception:
-                    pass
-            self._lock.release()
 
     def _deliver_via_outbox(
         self,
@@ -983,6 +1364,7 @@ class SyncService:
         settings: dict[str, Any],
         launch_url: str,
         extra: dict[str, Any] | None,
+        channels: list[str] | None = None,
     ) -> list[str]:
         """
         基于 SQLite Outbox 的分通道原子认领、发送与状态落库：
@@ -990,16 +1372,18 @@ class SyncService:
         - 仅将成功送达的通道标记为 sent；失败通道保留 failed，下次巡检自动重试！
         返回本次至少成功送达的通道列表。
         """
-        enabled = get_enabled_channels(settings)
+        enabled = channels if channels is not None else get_enabled_channels(settings)
         if not enabled or not dedup_keys:
             return []
 
-        claimed_by_channel: dict[str, list[tuple[str, str, str]]] = {}
+        self._checkpoint()
+        claimed_by_channel: dict[str, list[tuple[str, str, str, int]]] = {}
         for ch in enabled:
-            claimed_keys: list[tuple[str, str, str]] = []
+            claimed_keys: list[tuple[str, str, str, int]] = []
             for dk, td, stg in dedup_keys:
-                if self.db.claim_notification_channel(dk, ch, td, stg, title, body):
-                    claimed_keys.append((dk, td, stg))
+                attempt = self.db.claim_notification_attempt(dk, ch, td, stg, title, body)
+                if attempt is not None:
+                    claimed_keys.append((dk, td, stg, attempt))
             if claimed_keys:
                 claimed_by_channel[ch] = claimed_keys
 
@@ -1007,23 +1391,27 @@ class SyncService:
             return []
 
         channels_to_send = list(claimed_by_channel.keys())
-        res = dispatch_notification(
-            settings,
-            title,
-            body,
-            launch_url=launch_url,
-            extra=extra,
-            channels=channels_to_send,
-        )
+        try:
+            res = dispatch_notification(
+                settings,
+                title,
+                body,
+                launch_url=launch_url,
+                extra=extra,
+                channels=channels_to_send,
+            )
+        except Exception as exc:
+            logger.exception("通知通道调用异常，将在下一次巡检重试")
+            res = {ch: (False, str(exc)) for ch in channels_to_send}
 
         ok_channels: list[str] = []
         for ch in channels_to_send:
             ok, msg = res.get(ch, (False, "未返回通道发送结果"))
             if ok:
                 ok_channels.append(ch)
-            for dk, td, stg in claimed_by_channel[ch]:
+            for dk, td, stg, attempt in claimed_by_channel[ch]:
                 self.db.complete_notification_channel(
-                    dk, ch, ok, "" if ok else msg, trade_date=td, stage=stg, title=title, body=body
+                    dk, ch, ok, "" if ok else msg, trade_date=td, stage=stg, title=title, body=body, attempt=attempt
                 )
         return ok_channels
 
@@ -1049,6 +1437,7 @@ class SyncService:
                 merged[ev["ann_id"]] = ev
 
             items = sorted(merged.values(), key=lambda x: x["publish_date"], reverse=True)
+            self._checkpoint()
             newly_inserted = self.db.upsert_announcements(items)
             if newly_inserted:
                 if is_initial:
@@ -1088,6 +1477,8 @@ class SyncService:
                         if ok_ch:
                             self.db.mark_announcements_notified([a["ann_id"] for a in fresh])
             return newly_inserted
+        except SyncInterrupted:
+            raise
         except Exception as e:
             logger.warning("Announcement sync error: %s", e)
             return []

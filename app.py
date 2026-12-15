@@ -15,6 +15,71 @@ import os
 import sys
 import threading
 import time
+import traceback
+from pathlib import Path
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="A股国家队动向监控 Win11 零后台桌面版")
+    parser.add_argument(
+        "--scheduled-check",
+        action="store_true",
+        help="每日盘后定时巡检（默认每晚22:30，错过关机则下次开机补跑）：自动联网探活→核实份额与底牌→仅在核实异动或接口异常时弹窗→立刻退出",
+    )
+    parser.add_argument("--boot-check", action="store_true", help="兼容旧参数，同 --scheduled-check")
+    parser.add_argument("--delay", type=int, default=0, help="启动前额外等待秒数（默认 0，改用智能联网探活）")
+    parser.add_argument("--sync-only", action="store_true", help="命令行执行一次智能同步并退出")
+    parser.add_argument("--force", action="store_true", help="配合 --sync-only 强制全量重刷")
+    parser.add_argument("--server-only", action="store_true", help="仅启动本地 Web 服务（调试用）")
+    parser.add_argument("--alert-payload", type=str, default="", help="内部参数：以独立进程展示大号置顶提醒卡片")
+    parser.add_argument("--enable-schedule", action="store_true", help="注册每晚 22:30 自动定时巡检任务并退出")
+    parser.add_argument("--disable-schedule", action="store_true", help="取消每日自动定时巡检任务并退出")
+    parser.add_argument("--schedule-time", type=str, default="22:30", help="配合 --enable-schedule 指定巡检时间（默认 22:30）")
+    parser.add_argument("--self-test", action="store_true", help="快速自检打包资源、配置与核心模块并退出")
+    parser.add_argument("--self-test-out", type=str, default="", help="可选：将自检结果写入指定文件（供无控制台 EXE 验证）")
+    return parser
+
+
+def _run_self_test_cli(self_test_out: str = "") -> None:
+    """打包资源与模块自检（不污染正式库；异常含顶层导入错误写入输出文件与 stderr 后返回码 1，避免 windowed EXE 弹阻塞框）。"""
+    try:
+        import requests  # noqa: F401
+        import uvicorn  # noqa: F401
+        from src.config import DATA_DIR  # noqa: F401
+        from src.db import Database  # noqa: F401
+        from src.icon_gen import ensure_ico_file  # noqa: F401
+        from src.release_check import run_self_test
+        from src.server import create_app  # noqa: F401
+        from src.sync_service import SyncService  # noqa: F401
+        from src.window import launch_desktop_window  # noqa: F401
+
+        result = run_self_test()
+        if self_test_out:
+            out_path = Path(self_test_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(result + "\n", encoding="utf-8")
+        if sys.stdout is not None:
+            print(result)
+    except Exception as exc:
+        err_text = f"SELF_TEST_FAILED: {type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+        if self_test_out:
+            try:
+                out_path = Path(self_test_out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(err_text, encoding="utf-8")
+            except Exception:
+                pass
+        if sys.stderr is not None:
+            print(err_text, file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+# 必须在导入第三方/业务模块前拦截 --self-test，防止冻结 --windowed (runw.exe) 因顶层缺依赖弹阻塞式错误框。
+if __name__ == "__main__" and "--self-test" in sys.argv[1:] and not ({"-h", "--help"} & set(sys.argv[1:])):
+    _early_args = _build_parser().parse_args()
+    if _early_args.self_test and not _early_args.alert_payload:
+        _run_self_test_cli(_early_args.self_test_out)
+        raise SystemExit(0)
 
 import requests
 import uvicorn
@@ -24,7 +89,10 @@ from src.db import Database
 from src.icon_gen import ensure_ico_file
 from src.server import create_app
 from src.sync_service import SyncService
-from src.window import launch_desktop_window, launch_edge_fallback
+from src.window import launch_desktop_window
+
+SHUTDOWN_DRAIN_TIMEOUT_SEC = 18.0
+_SHUTDOWN_TIMED_OUT = False
 
 
 def setup_logging() -> None:
@@ -49,9 +117,9 @@ def setup_logging() -> None:
 
 def _is_already_running(port: int) -> bool:
     try:
-        s = requests.Session()
-        s.trust_env = False
-        r = s.get(f"http://127.0.0.1:{port}/api/status", timeout=1.5)
+        with requests.Session() as s:
+            s.trust_env = False
+            r = s.get(f"http://127.0.0.1:{port}/api/status", timeout=1.5, allow_redirects=False)
         if r.status_code != 200:
             return False
         data = r.json()
@@ -61,8 +129,8 @@ def _is_already_running(port: int) -> bool:
 
 
 def _wait_for_server(port: int, timeout_sec: float = 10.0) -> bool:
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
         if _is_already_running(port):
             return True
         time.sleep(0.2)
@@ -73,7 +141,7 @@ def _wait_for_network(max_wait_sec: float = 25.0) -> bool:
     """联网快速探活：晚上在线时 0.1 秒立即返回；错过任务刚开机补跑时最多平滑等待 25 秒待网卡就绪."""
     import socket
 
-    deadline = time.time() + max(0.0, max_wait_sec)
+    deadline = time.monotonic() + max(0.0, max_wait_sec)
     hosts = [("223.5.5.5", 53), ("114.114.114.114", 53), ("hq.sinajs.cn", 80)]
     while True:
         for host, port in hosts:
@@ -82,30 +150,15 @@ def _wait_for_network(max_wait_sec: float = 25.0) -> bool:
                     return True
             except OSError:
                 continue
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False
         time.sleep(1.5)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="A股国家队动向监控 Win11 零后台桌面版")
-    parser.add_argument(
-        "--scheduled-check",
-        action="store_true",
-        help="每日盘后定时巡检（默认每晚22:30，错过关机则下次开机补跑）：自动联网探活→核实份额与底牌→仅在核实异动或接口异常时弹窗→立刻退出",
-    )
-    parser.add_argument("--boot-check", action="store_true", help="兼容旧参数，同 --scheduled-check")
-    parser.add_argument("--delay", type=int, default=0, help="启动前额外等待秒数（默认 0，改用智能联网探活）")
-    parser.add_argument("--sync-only", action="store_true", help="命令行执行一次智能同步并退出")
-    parser.add_argument("--force", action="store_true", help="配合 --sync-only 强制全量重刷")
-    parser.add_argument("--server-only", action="store_true", help="仅启动本地 Web 服务（调试用）")
-    parser.add_argument("--alert-payload", type=str, default="", help="内部参数：以独立进程展示大号置顶提醒卡片")
-    parser.add_argument("--enable-schedule", action="store_true", help="注册每晚 22:30 自动定时巡检任务并退出")
-    parser.add_argument("--disable-schedule", action="store_true", help="取消每日自动定时巡检任务并退出")
-    parser.add_argument("--schedule-time", type=str, default="22:30", help="配合 --enable-schedule 指定巡检时间（默认 22:30）")
-    parser.add_argument("--self-test", action="store_true", help="快速自检打包资源、配置与核心模块并退出")
-    parser.add_argument("--self-test-out", type=str, default="", help="可选：将自检结果写入指定文件（供无控制台 EXE 验证）")
-    args = parser.parse_args()
+    global _SHUTDOWN_TIMED_OUT
+    _SHUTDOWN_TIMED_OUT = False
+    args = _build_parser().parse_args()
 
     # 独立提醒弹窗子进程模式（便携版 EXE 与源码版通用）
     if args.alert_payload:
@@ -114,35 +167,9 @@ def main() -> None:
         _run_alert_main(args.alert_payload)
         return
 
-    # 打包资源与模块自检模式（不污染正式库）
+    # 打包资源与模块自检模式（供测试或直接调用 main() 时复用同一自检逻辑）
     if args.self_test:
-        import tempfile
-        from pathlib import Path
-        import akshare  # noqa: F401
-        import webview  # noqa: F401
-        from src.config import WEB_DIR, load_watchlist
-        from src.analyzer import NationalTeamAnalyzer
-        from src.direction_engine import evaluate_direction_layer  # noqa: F401
-        from src.fetchers.holdings_ann import load_policy_events_seed
-        from src.fetchers.market import smoke_test_mini_racer_klc
-
-        cfg = load_watchlist()
-        assert len(cfg.get("etfs", [])) >= 30, "watchlist.yaml missing ETFs"
-        assert len(cfg.get("control_etfs", [])) >= 10, "watchlist.yaml missing control_etfs"
-        seeds = load_policy_events_seed()
-        assert len(seeds) >= 5, "policy_events_seed.yaml missing or empty"
-        echarts_file = WEB_DIR / "vendor" / "echarts.min.js"
-        assert echarts_file.exists() and echarts_file.stat().st_size > 500_000, f"Missing echarts: {echarts_file}"
-        mr_ok, mr_msg = smoke_test_mini_racer_klc(try_live=True)
-        assert mr_ok, f"py_mini_racer klc_kl.js smoke test failed: {mr_msg}"
-        with tempfile.TemporaryDirectory() as td:
-            tmp_db = Database(db_path=Path(td) / "selftest.db")
-            _ = NationalTeamAnalyzer(tmp_db)
-            _ = create_app(tmp_db, SyncService(tmp_db))
-        if args.self_test_out:
-            Path(args.self_test_out).write_text(f"SELF_TEST_OK ({mr_msg})\n", encoding="utf-8")
-        if sys.stdout is not None:
-            print(f"SELF_TEST_OK ({mr_msg})")
+        _run_self_test_cli(args.self_test_out)
         return
 
     # 快捷开关 Win11 每日定时巡检任务（供便携版 .bat 双击调用）
@@ -152,17 +179,23 @@ def main() -> None:
         enable_flag = bool(args.enable_schedule)
         t_str = normalize_schedule_time(args.schedule_time, "22:30")
         ok, msg = set_autostart(enable_flag, schedule_time=t_str)
-        try:
-            db_tmp = Database()
-            db_tmp.update_settings({"auto_start_enabled": ok if enable_flag else False, "auto_schedule_time": t_str})
-        except Exception:
-            pass
+        if ok:
+            try:
+                patch = {"auto_start_enabled": enable_flag}
+                if enable_flag:
+                    patch["auto_schedule_time"] = t_str
+                Database().update_settings(patch)
+            except Exception as exc:
+                ok = False
+                msg = f"计划任务已变更，但数据库配置保存失败，需人工核对：{exc}"
         if sys.stdout is not None:
             print(msg)
         if getattr(sys, "frozen", False) and sys.platform == "win32":
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(0, msg, "国家队动向监控 · 定时巡检设置", 0x00000040 if ok else 0x00000030)
+        if not ok:
+            raise SystemExit(1)
         return
 
     setup_logging()
@@ -184,6 +217,8 @@ def main() -> None:
         res = sync_service.run_smart_sync(trigger="manual", force=args.force)
         logger.info("Sync-only result: %s", res)
         print(res)
+        if res["status"] not in ("ok", "skipped"):
+            raise SystemExit(1)
         return
 
     # 模式 B：每日晚间定时巡检 / 错过开机补跑（零常驻！）
@@ -195,12 +230,15 @@ def main() -> None:
             logger.warning("Network not reachable after 25s; attempting sync anyway so health monitor can track.")
         trig = "scheduled" if args.scheduled_check else "boot"
         res = sync_service.run_smart_sync(trigger=trig, force=False)
-        logger.info("Scheduled check finished cleanly (exiting with 0 background RAM): %s", res)
+        logger.info("Scheduled check result: %s", res)
+        if res["status"] not in ("ok", "skipped", "busy"):
+            raise SystemExit(1)
         return
 
     # 模式 C：按需打开独立桌面主窗口（关窗即优雅落盘并彻底退出！）
     if _is_already_running(port):
-        launch_desktop_window(url)
+        if not args.server_only:
+            launch_desktop_window(url)
         return
 
     fastapi_app = create_app(db, sync_service)
@@ -216,63 +254,76 @@ def main() -> None:
     server_thread = threading.Thread(target=uv_server.run, daemon=True)
     server_thread.start()
 
-    if not _wait_for_server(port, timeout_sec=12.0):
-        logger.error("Local server failed to start on port %d", port)
-        return
-
-    threading.Thread(
-        target=sync_service.run_smart_sync,
-        kwargs={"trigger": "open", "force": False},
-        daemon=True,
-    ).start()
-
-    if args.server_only:
-        logger.info("Running in --server-only mode at %s", url)
-        try:
-            while server_thread.is_alive():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            sync_service.request_stop()
-            uv_server.should_exit = True
-            sync_service.wait_idle(timeout=2.5)
-        return
-
     try:
-        import webview
-
-        webview.create_window(
-            title="国家队动向监控 · GJDJK",
-            url=url,
-            width=1380,
-            height=880,
-            min_size=(980, 660),
-            background_color="#F4F6FA",
-            text_select=True,
-        )
-        webview.start(gui="edgechromium", debug=False)
-    except Exception as e:
-        logger.warning("pywebview main window failed (%s), falling back to Edge --app", e)
-        proc = launch_edge_fallback(url)
-        if proc:
-            proc.wait()
+        if not _wait_for_server(port, timeout_sec=12.0):
+            logger.error("Local server failed to start on port %d", port)
+            raise SystemExit(1)
+        if not uv_server.started:
+            # 另一实例可能在探活和端口绑定之间抢先启动，当前实例不再重复拉取数据。
+            if not args.server_only:
+                launch_desktop_window(url)
+            return
+        sync_service.run_in_background(trigger="open")
+        if args.server_only:
+            logger.info("Running in --server-only mode at %s", url)
+            while server_thread.is_alive():
+                server_thread.join(timeout=1)
+        else:
+            launch_desktop_window(url, owns_server=True)
+    except KeyboardInterrupt:
+        pass
     finally:
-        logger.info("Main window closed; waiting briefly for active DB commits before exit.")
         sync_service.request_stop()
         uv_server.should_exit = True
-        sync_service.wait_idle(timeout=2.5)
-        server_thread.join(timeout=1.0)
+        drain_timeout = max(0.0, float(SHUTDOWN_DRAIN_TIMEOUT_SEC))
+        drain_deadline = time.monotonic() + drain_timeout
+        drained = sync_service.wait_idle(timeout=min(3.0, drain_timeout))
+        if not drained:
+            logger.info("正在等待在途网络请求及数据库提交完成（最多 %.0f 秒）", drain_timeout)
+            while True:
+                remaining = drain_deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "关停等待在途同步超时（%.0f 秒），强制释放同步租约并关闭本地服务",
+                        drain_timeout,
+                    )
+                    break
+                if sync_service.wait_idle(timeout=min(1.0, remaining)):
+                    drained = True
+                    break
+        if not drained:
+            sync_service.release_lease_on_shutdown_timeout()
+            _SHUTDOWN_TIMED_OUT = True
+        server_thread.join(timeout=5.0)
+        if server_thread.is_alive():
+            logger.warning("本地服务关停超时，仍有客户端连接")
+            uv_server.force_exit = True
+            server_thread.join(timeout=1.0)
+
+
+def _run_entrypoint() -> None:
+    try:
+        main()
+    except SystemExit as exc:
+        if _SHUTDOWN_TIMED_OUT:
+            logging.shutdown()
+            code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+            os._exit(code)
+        raise
+    except Exception:
+        log_dir = DATA_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        if _SHUTDOWN_TIMED_OUT:
+            if sys.stderr is not None:
+                traceback.print_exc(file=sys.stderr)
+            logging.shutdown()
+            os._exit(1)
+        raise
+    if _SHUTDOWN_TIMED_OUT:
+        logging.shutdown()
         os._exit(0)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        import traceback
-
-        log_dir = DATA_DIR / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "crash.log").write_text(traceback.format_exc(), encoding="utf-8")
-        raise
+    _run_entrypoint()

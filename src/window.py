@@ -28,29 +28,6 @@ def _find_edge_exe() -> str | None:
     return None
 
 
-def launch_desktop_window(url: str) -> subprocess.Popen | None:
-    """
-    以独立进程方式打开 Win11 桌面窗口：
-    - 避免把 WebView2 / Chromium 内存常驻在托盘进程中；
-    - 关闭窗口即释放界面内存，后台托盘继续静默守护。
-    """
-    exe = Path(sys.executable)
-    pyw = exe.with_name("pythonw.exe")
-    runner = str(pyw if pyw.exists() else exe)
-    try:
-        creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(ROOT_DIR)
-        return subprocess.Popen(
-            [runner, "-m", "src.window", url],
-            cwd=str(ROOT_DIR),
-            env=env,
-            creationflags=creationflags,
-        )
-    except Exception:
-        return launch_edge_fallback(url)
-
-
 def launch_edge_fallback(url: str) -> subprocess.Popen | None:
     edge = _find_edge_exe()
     if edge:
@@ -62,13 +39,16 @@ def launch_edge_fallback(url: str) -> subprocess.Popen | None:
                 f"--app={url}",
                 f"--user-data-dir={profile_dir}",
                 "--window-size=1360,860",
+                "--disable-background-mode",
+                "--no-first-run",
             ]
         )
     webbrowser.open(url)
     return None
 
 
-def _run_webview_main(url: str) -> None:
+def launch_desktop_window(url: str, *, owns_server: bool = False) -> None:
+    """在当前进程主线程运行窗口。复用已有服务时也无须让冻结版 EXE 执行 -m。"""
     log_dir = DATA_DIR / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     if sys.stdout is None or sys.stderr is None:
@@ -93,9 +73,18 @@ def _run_webview_main(url: str) -> None:
     except Exception as e:
         logging.basicConfig(filename=str(log_dir / "window.log"), level=logging.INFO)
         logging.exception("pywebview failed, falling back to Edge --app: %s", e)
-        launch_edge_fallback(url)
+        proc = launch_edge_fallback(url)
+        if proc is not None:
+            proc.wait()
+        elif owns_server and sys.platform == "win32":
+            # 默认浏览器没有可等待的进程句柄，明确保留一个可关闭的服务窗口。
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                0, f"请在浏览器查看 {url}，点击确定关闭本地服务。", "国家队动向监控", 0x40,
+            )
 
 
 if __name__ == "__main__":
     target_url = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18688"
-    _run_webview_main(target_url)
+    launch_desktop_window(target_url)

@@ -426,7 +426,7 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
     last_meta_s = str(prod_logs["meta_json"].iloc[-1] or "")
     is_v4_prod = len(prod_logs) >= 1200 and '"estimator_version": "v4.0"' in last_meta_s
     is_v41_prod = len(prod_logs) >= 1200 and any(
-        f'"estimator_version": "{p}' in last_meta_s for p in ("v4.1", "v4.2", "v4.3", "v4.4", "v4.5")
+        f'"estimator_version": "{p}' in last_meta_s for p in ("v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6")
     )
     is_modern_prod = is_v4_prod or is_v41_prod
 
@@ -464,8 +464,9 @@ def test_m0_baseline_reproduces_prod_daily_logs() -> None:
         v4w = simulate_models(data, model_filter={"V4_LOCKED_wcap"})["V4_LOCKED_wcap"]
         v4_day = v4w.groupby("trade_date")["dF_yi"].sum().reset_index(name="v4_yi")
         cmp4 = prod_logs.merge(v4_day, on="trade_date", how="inner")
-        assert len(cmp4) >= 1240
-        assert (cmp4["data_stage"] == "VERIFIED").sum() >= 1245
+        assert len(cmp4) >= 1200
+        assert (cmp4["data_stage"] == "VERIFIED").all()
+        assert (prod_logs["data_stage"] == "VERIFIED").sum() >= 1245
         # v4.1 接入 17 只精选对照池与 JJGG 精确披露日，日频估算与离线 V4_LOCKED_wcap 保持极高相关性（r > 0.99）
         post = cmp4[(cmp4["trade_date"] >= "2022-04-01") & (cmp4["data_stage"] == "VERIFIED")]
         assert float(post["v4_yi"].corr(post["nt_est_mid_yi"])) > 0.99

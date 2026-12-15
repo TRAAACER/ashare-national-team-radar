@@ -1,6 +1,6 @@
 """独立 5 年离线回测库构建脚本（完全隔离于生产库 data/gjdjk.db）。
 
-默认输出：data/backtest_5y.db
+默认输出：data/backtest_work.db
 覆盖范围：
   - 行情与官方净值（warmup 含 60/120 日窗口）：2021-07-01 ~ 2026-11-27
   - 沪深交易所官方日频 ETF 份额：2021-10-01 ~ 2026-11-27（>5 个完整年度，覆盖 2021H2~2026H2 共 10 个半年度）
@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR, load_watchlist
 from src.db import _statutory_published_at
 from src.fetchers.holdings_ann import fetch_cninfo_announcements, match_national_team_entity
@@ -49,7 +50,7 @@ logging.basicConfig(
 logger = logging.getLogger("build_backtest_5y")
 
 TZ_CN = timezone(timedelta(hours=8))
-DEFAULT_DB = DATA_DIR / "backtest_5y.db"
+DEFAULT_DB = DATA_DIR / "backtest_work.db"
 
 
 def _now_str() -> str:
@@ -987,6 +988,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_watchlist()
+    args.db = require_work_db(args.db)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     logger.info("Building independent 5-year offline backtest DB at: %s", args.db)
     t_all = time.time()

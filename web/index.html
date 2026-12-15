@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.5.0 · 桌面版</div>
+          <div class="brand-sub">GJDJK v4.6.1 · 桌面版</div>
         </div>
       </div>
 
@@ -112,6 +112,7 @@
               <span class="stage-pill" id="hero-stage-pill">--</span>
               <span class="date-tag" id="hero-date-tag">--</span>
             </div>
+            <div class="broken-anchor-callout hidden" id="hero-main-verdict-callout" role="note"></div>
             <!-- v4.5.0 三速独立状态条 -->
             <div class="trispeed-strip hidden" id="hero-trispeed-bar">
               <div class="trispeed-cell" id="ts-cell-5d">
@@ -217,6 +218,20 @@
           </div>
         </div>
         <div class="lamps-grid" id="lamps-grid"></div>
+
+        <!-- v4.6.1 独立交叉验证（只读影子观察，不改主判断与推送） -->
+        <div class="card sidecar-card hidden" id="sidecar-evidence-card">
+          <div class="card-head sidecar-head">
+            <div>
+              <h3 class="card-title">独立交叉验证 <span class="sidecar-badge">影子观察 · 不改主判断与推送</span></h3>
+              <p class="card-desc" id="sidecar-card-desc">独立复核沪深300四管理人同向申赎与跨期减持可验证下界，与主引擎零回灌隔离</p>
+            </div>
+          </div>
+          <div class="sidecar-grid">
+            <div class="sidecar-panel" id="sidecar-hs300-box"></div>
+            <div class="sidecar-panel" id="sidecar-bounds-box"></div>
+          </div>
+        </div>
 
         <!-- 资金流趋势双轴图 -->
         <div class="charts-row">
@@ -390,6 +405,12 @@
           </div>
         </div>
 
+        <!-- 2026H1 起公开实名前十披露制度变更提示（非抓取故障） -->
+        <div class="regime-callout hidden" id="holdings-regime-note">
+          <span class="callout-tag regime">披露口径说明</span>
+          <span id="holdings-regime-text"></span>
+        </div>
+
         <div class="charts-row">
           <div class="card chart-card-sm" style="flex: 1;">
             <div class="card-head">
@@ -447,6 +468,37 @@
                   </tr>
                 </thead>
                 <tbody id="feeder-quarterly-body"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+
+        <!-- 跨期减持下界披露后季末复核 -->
+        <div class="card table-card hidden" id="holdings-reduction-review-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">跨期减持下界 · 披露后季末复核 <span class="sidecar-badge">独立核验 · 不回灌日频</span></h3>
+              <p class="text-red hidden" id="holdings-reduction-review-error" role="status"></p>
+              <p class="card-desc" id="holdings-reduction-review-desc">用季报基金总份额与中报非个人持仓上界对日频减持下界做期后核验</p>
+            </div>
+          </div>
+          <details class="feeder-details">
+            <summary class="collapse-toggle">展开季末总量与中报结构复核明细</summary>
+            <div class="table-wrap table-wrap-scroll" style="margin-top:10px;">
+              <table class="data-table data-table-compact">
+                <thead>
+                  <tr>
+                    <th>季末观察日</th>
+                    <th>共同实名锚</th>
+                    <th class="num">日频10%下界(亿)</th>
+                    <th class="num">季报总量复核(亿)</th>
+                    <th class="num">越界/报告证实(只)</th>
+                    <th class="num">中报非个人下界(亿)</th>
+                    <th class="num">中报直接机构下界(亿)</th>
+                    <th>复核可用日</th>
+                  </tr>
+                </thead>
+                <tbody id="holdings-reduction-review-body"></tbody>
               </table>
             </div>
           </details>
@@ -610,6 +662,7 @@
           <!-- 全套通知通道 -->
           <div class="card settings-card settings-card-full">
             <h3 class="card-title">通知与 Webhook 推送通道</h3>
+            <p class="setting-hint">已保存的地址和密钥用 8 个圆点显示。保留原值请勿改动，替换请全选后输入，清空后保存将删除原值。</p>
             <div class="channels-grid">
               <!-- Win11 大号置顶提醒卡片 -->
               <div class="channel-box">
@@ -638,8 +691,8 @@
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="text" id="set-feishu-webhook" class="text-input" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
-                  <input type="password" id="set-feishu-secret" class="text-input" placeholder="加签密钥 Secret（若未开启签名校验可留空）" />
+                  <input type="password" autocomplete="new-password" id="set-feishu-webhook" class="text-input" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                  <input type="password" autocomplete="new-password" id="set-feishu-secret" class="text-input" placeholder="加签密钥 Secret（若未开启签名校验可留空）" />
                 </div>
               </div>
 
@@ -656,7 +709,7 @@
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="text" id="set-wecom-webhook" class="text-input" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                  <input type="password" autocomplete="new-password" id="set-wecom-webhook" class="text-input" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
                 </div>
               </div>
 
@@ -677,7 +730,7 @@
                     <option value="serverchan">Server酱 Turbo</option>
                     <option value="pushplus">PushPlus</option>
                   </select>
-                  <input type="password" id="set-pwx-key" class="text-input" placeholder="填写 SendKey / Token" />
+                  <input type="password" autocomplete="new-password" id="set-pwx-key" class="text-input" placeholder="填写 SendKey / Token" />
                 </div>
               </div>
 
@@ -694,7 +747,7 @@
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="text" id="set-custom-url" class="text-input" placeholder="https://your-endpoint.example.com/hook" />
+                  <input type="password" autocomplete="new-password" id="set-custom-url" class="text-input" placeholder="https://your-endpoint.example.com/hook" />
                 </div>
               </div>
             </div>
@@ -734,6 +787,7 @@
       <button class="btn-icon" id="btn-close-drawer">✕</button>
     </div>
     <div class="drawer-body">
+      <div class="broken-anchor-callout hidden" id="drawer-main-verdict-callout" role="note"></div>
       <div class="drawer-metrics" id="drawer-metrics"></div>
 
       <div class="drawer-section">
@@ -793,21 +847,27 @@
   <div class="modal-backdrop hidden" id="method-modal">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.5.0 口径与使用说明</h3>
+        <h3>GJDJK v4.6.1 口径与使用说明</h3>
         <button class="btn-icon" id="btn-close-method">✕</button>
       </div>
       <div class="modal-body">
         <p><strong>1. 数据来源与核实</strong>：每日收盘后自动同步沪深交易所官方 ETF 份额与基金净值，核心宽基与全市场覆盖达标后标记为「份额已核实」。</p>
         <p><strong>2. 三速方向判断</strong>：同时跟踪「近5日主线」（累计达 2.5 倍强阈值且无方向冲突时确认波段）、「近10日趋势」与「今日单日」（单日大额突发或官方增持公告时即时提醒）；波段内小幅回吐或零星波动保持静默。</p>
         <p><strong>3. 国家队估算区间</strong>：结合定期报告实名持仓、机构持仓上限与每日申赎变化，给出多情景下的保守估算中值与波动区间，并通过「信号强度」综合评估证据一致性。</p>
-        <p><strong>4. 使用边界提示</strong>：本工具基于一级市场 ETF 份额申赎推算机构动向，无法直接观测二级市场买卖；「池外宽基异动」与「观察候选」仅作辅助参考，不计入国家队估算金额。</p>
+        <p><strong>4. 独立交叉验证（影子观察）</strong>：并行展示沪深300四管理人双条件协同与跨期减持可验证下界（10% 主规格 / 20% 压力档），严格在次日收盘且数据齐备后定格台账，不回灌修改主方向与推送。</p>
+        <p><strong>5. 使用边界提示</strong>：本工具基于一级市场 ETF 份额申赎推算机构动向，无法直接观测二级市场买卖；「池外宽基异动」、「观察候选」与「影子观察」均不改变主估算金额，未披露前十不解释为零持仓。</p>
       </div>
     </div>
   </div>
 
   <!-- 轻提示 Toast -->
-  <div class="toast hidden" id="app-toast"></div>
+  <div class="toast hidden" id="app-toast" role="status" aria-live="polite"></div>
 
+  <script src="/static/client.js"></script>
+  <script src="/static/sidecar.js"></script>
+  <script src="/static/journal.js"></script>
+  <script src="/static/holdings.js"></script>
+  <script src="/static/settings.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

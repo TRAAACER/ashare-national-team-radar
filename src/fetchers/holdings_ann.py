@@ -6,7 +6,6 @@ import hashlib
 import logging
 import math
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
@@ -16,7 +15,8 @@ from bs4 import BeautifulSoup
 
 from src.config import POLICY_EVENTS_SEED_PATH
 from src.db import _statutory_published_at
-from src.fetchers.http_client import request_with_fallback
+from src.fetchers._validation import source_date
+from src.fetchers.http_client import FetchPool, completed_fetches, request_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +81,16 @@ def _normalize_safe_http_url(href: str, base_url: str) -> str:
     raw = (href or "").strip()
     if not raw:
         return ""
-    parsed_raw = urlparse(raw)
-    if parsed_raw.scheme and parsed_raw.scheme.lower() not in ("http", "https"):
-        return ""
-    resolved = urljoin(base_url, raw)
-    parsed_res = urlparse(resolved)
-    if parsed_res.scheme.lower() not in ("http", "https") or not parsed_res.netloc:
+    try:
+        parsed_raw = urlparse(raw)
+        if parsed_raw.scheme and parsed_raw.scheme.lower() not in ("http", "https"):
+            return ""
+        resolved = urljoin(base_url, raw)
+        parsed_res = urlparse(resolved)
+        if (parsed_res.scheme.lower() not in ("http", "https") or not parsed_res.hostname
+                or parsed_res.username is not None or parsed_res.port == 0):
+            return ""
+    except ValueError:
         return ""
     return resolved
 
@@ -94,23 +98,16 @@ def _normalize_safe_http_url(href: str, base_url: str) -> str:
 def _parse_cninfo_pub_date(raw_ts: Any) -> str | None:
     if raw_ts is None or isinstance(raw_ts, bool):
         return None
-    if isinstance(raw_ts, (int, float)):
-        if not math.isfinite(raw_ts) or raw_ts <= 0:
-            return None
-        try:
-            sec = raw_ts / 1000.0 if raw_ts >= 1e11 else float(raw_ts)
-            return datetime.fromtimestamp(sec, tz=_CN_TZ).strftime("%Y-%m-%d")
-        except (OverflowError, OSError, ValueError):
-            return None
     s = str(raw_ts).strip()
-    if not s:
-        return None
-    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+    if re.fullmatch(r"20[0-9]{6}", s):
+        return source_date(f"{s[:4]}-{s[4:6]}-{s[6:]}")
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", s):
         try:
             num = float(s)
             if math.isfinite(num) and num > 0:
                 sec = num / 1000.0 if num >= 1e11 else num
-                return datetime.fromtimestamp(sec, tz=_CN_TZ).strftime("%Y-%m-%d")
+                value = datetime.fromtimestamp(sec, tz=_CN_TZ)
+                return value.date().isoformat() if 2000 <= value.year <= 2099 else None
         except (OverflowError, OSError, ValueError):
             return None
     m = re.match(r"^(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:\D|$)", s)
@@ -149,7 +146,7 @@ def is_valid_periodic_pub_date(report_date: str, pub_date: str) -> bool:
         return False
     rd = report_date[:10]
     pd_s = pub_date[:10]
-    if pd_s < rd:
+    if not source_date(rd) or not source_date(pd_s) or pd_s < rd:
         return False
     try:
         yr = int(rd[:4])
@@ -167,7 +164,7 @@ def _reconcile_report_shares(tot_yi: float | None, ex_sh: float | None) -> int:
     """
     对账报告期总份额与交易所挂牌份额：
       - ex_sh 缺失或 tot_yi 无效 -> -1 (UNKNOWN，严禁误标 1)
-      - 合理兼容发起式/场外在途份额正向差（如 510310 的 +0.56%~+0.95%）：
+      - 合理兼容场外未挂牌份额正向差（如 510310 2026Q3 场外 44,159,905 份约 +0.37%~+0.95%；原 10,002,600 份发起份额已全部赎回）：
         允许 [-max(0.05, 1.0%), +max(0.08, 2.0%)] 内判为 1 (OK)，超界判为 0 (MISMATCH)。
     """
     if ex_sh is None or tot_yi is None or tot_yi <= 0 or ex_sh <= 0:
@@ -395,6 +392,10 @@ def fetch_etf_top_holders_one(
     code = etf["code"]
     all_items: list[dict[str, Any]] = []
     seen_rds_in_pages: set[str] = set()
+    prior_keys: set[tuple[Any, ...]] = set()
+    expected_count: int | None = None
+    expected_pages: int | None = None
+    previous_rd = "9999-12-31"
 
     for page in range(1, 6):
         try:
@@ -413,7 +414,43 @@ def fetch_etf_top_holders_one(
                 timeout=12.0,
             )
             payload = resp.json()
-            data = (payload.get("result") or {}).get("data") or []
+            result = payload.get("result")
+            if not isinstance(result, dict) or payload.get("success") is False:
+                return []
+            data = result.get("data")
+            if not isinstance(data, list) or not data:
+                # 末页是否完整由前页元数据确认。若已请求下一页，空响应不证明上一页末期完整。
+                return []
+            if result.get("count") is not None:
+                count = int(result["count"])
+                if expected_count is not None and count != expected_count:
+                    return []
+                expected_count = count
+            if result.get("pages") is not None:
+                pages = int(result["pages"])
+                if pages < page or (expected_pages is not None and pages != expected_pages):
+                    return []
+                expected_pages = pages
+            if expected_count is not None and expected_count < len(all_items) + len(data):
+                return []
+            # 一期可能跨页。重复翻页、缺字段、错基金或缺名字/份额均不可提交残缺快照。
+            page_keys = set()
+            for it in data:
+                if not isinstance(it, dict):
+                    return []
+                rd = source_date(it.get("REPORT_DATE"))
+                if not rd or rd > previous_rd or (it.get("SECURITY_CODE") and str(it["SECURITY_CODE"]) != code):
+                    return []
+                previous_rd = rd
+                if rd < min_rd:
+                    continue
+                name = str(it.get("ORG_NAME") or "").strip()
+                held = _parse_float(it.get("HOLD_SHARE"))
+                key = (rd, str(it.get("HOLDER_RANK")), name, held)
+                if not name or held is None or held <= 0 or key in prior_keys or key in page_keys:
+                    return []
+                page_keys.add(key)
+            prior_keys.update(page_keys)
         except Exception as e:
             logger.warning(
                 "Top10 holders pagination failed for %s page %d (%s); discarding partial snapshot to protect DB.",
@@ -423,16 +460,23 @@ def fetch_etf_top_holders_one(
             )
             return []
 
-        if not data:
-            break
         all_items.extend(data)
         for it in data:
             rd_p = str(it.get("REPORT_DATE", ""))[:10]
             if len(rd_p) == 10 and rd_p >= min_rd:
                 seen_rds_in_pages.add(rd_p)
         oldest = min(str(x.get("REPORT_DATE", ""))[:10] for x in data)
-        if oldest < min_rd or len(data) < 100 or len(seen_rds_in_pages) > max_periods:
+        if oldest < min_rd or len(seen_rds_in_pages) > max_periods:
             break
+        if expected_pages == page or expected_count == len(all_items):
+            if expected_pages not in (None, page) or expected_count not in (None, len(all_items)):
+                return []
+            break
+        if len(data) < 100 and expected_pages is None and expected_count is None:
+            break
+    else:
+        # 达到页数上限但末期仍可能跨页，放弃本次刷新。
+        return []
 
     if not all_items:
         return []
@@ -532,7 +576,7 @@ def fetch_all_etf_top_holders(
     all_rows: list[dict[str, Any]] = []
     total = len(etfs)
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {
             pool.submit(
                 fetch_etf_top_holders_one,
@@ -546,7 +590,7 @@ def fetch_all_etf_top_holders(
             ): etf
             for etf in etfs
         }
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 all_rows.extend(fut.result())
@@ -569,27 +613,39 @@ def classify_cyrjg_structure(
       - wide_inst_shares   : 含联接/内部在内的机构总份额上界（份）
       - direct_inst_shares : 剔除联接/内部后的直接机构份额上界（份）
       - inst_includes_internal:
-          1 = |s2-100| <= 1.2 且严格小于 |s3-100| 且 internal > 0.2%，说明 inst 已含联接
-          0 = |s3-100| <= 1.2 或 (|s2-100| <= 1.2 且 internal <= 0.2%)，说明 inst 不含联接
-         -1 = 无法归类（保守将 wide 与 direct 均置为 inst_pct 对应份额）
+          1 = internal > 0 且 |s2-100| <= 1.2 且 |s2-100| + 0.02 < |s3-100|，说明 inst 已含联接
+          0 = (internal == 0 且 |s2-100| <= 1.2) 或 (internal > 0 且 |s3-100| <= 1.2 且 |s3-100| + 0.02 < |s2-100|)，说明 inst 不含联接
+         -1 = 无法可靠区分（含 0 < internal <= 0.2% 时 s2 与 s3 在舍入误差 0.02pp 内打平的边界情形：保守上界不低估、不误扣）
     """
     if tot_yi is None or tot_yi <= 0 or inst_pct is None:
         return -1, None, None
     indiv = indiv_pct or 0.0
-    intern = internal_pct or 0.0
+    intern = max(0.0, internal_pct or 0.0)
     s2 = inst_pct + indiv
     s3 = s2 + intern
     d2 = abs(s2 - 100.0)
     d3 = abs(s3 - 100.0)
 
-    if intern > 0.2 and d2 <= 1.2 and d2 < d3:
+    if intern == 0.0:
+        inst_sh = round(tot_yi * 1e8 * inst_pct / 100.0, 2)
+        return (0, inst_sh, inst_sh) if d2 <= 1.2 else (-1, inst_sh, inst_sh)
+
+    # 当 internal > 0（含 0 < internal <= 0.2% 情形）按 d2 与 d3 距离 100% 的严格优胜判定，避免误判为不含联接并重复累加
+    tie_tol = 0.02
+    if d2 <= 1.2 and (d2 + tie_tol < d3):
         wide_sh = round(tot_yi * 1e8 * inst_pct / 100.0, 2)
         direct_sh = round(tot_yi * 1e8 * max(0.0, inst_pct - intern) / 100.0, 2)
         return 1, wide_sh, direct_sh
-    if d3 <= 1.2 or (d2 <= 1.2 and intern <= 0.2):
+    if d3 <= 1.2 and (d3 + tie_tol < d2):
         direct_sh = round(tot_yi * 1e8 * inst_pct / 100.0, 2)
         wide_sh = round(tot_yi * 1e8 * min(100.0, inst_pct + intern) / 100.0, 2)
         return 0, wide_sh, direct_sh
+    if min(d2, d3) <= 1.2:
+        # 0 < internal <= 0.2% 且 s2/s3 在两位小数舍入容差内无法严格区分时，保守标 -1：wide 不低估、direct 不误扣
+        wide_pct = min(100.0, max(inst_pct, 100.0 - indiv))
+        wide_sh = round(tot_yi * 1e8 * wide_pct / 100.0, 2)
+        direct_sh = round(tot_yi * 1e8 * inst_pct / 100.0, 2)
+        return -1, wide_sh, direct_sh
     fallback_sh = round(tot_yi * 1e8 * inst_pct / 100.0, 2)
     return -1, fallback_sh, fallback_sh
 
@@ -627,7 +683,7 @@ def fetch_etf_holder_structure_one(
     """
     抓取东财 FundArchivesDatas.aspx?type=cyrjg 持有人结构（2026H1+ 后实名时代官方第二锚点）：
       - ex_sh 缺失时 reconciled_ok 显式置 -1 (UNKNOWN) 而非 1；
-      - 兼容发起式/在途份额正向差（如 510310 0.56%~0.95% 不误杀）。
+      - 兼容场外未挂牌份额正向差（如 510310 场外约 0.44 亿份，原发起份额已全部赎回，不误杀）。
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -652,12 +708,16 @@ def fetch_etf_holder_structure_one(
         if len(tds) < 5:
             continue
         rd = tds[0][:10]
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", rd) or rd < min_rd:
+        if not source_date(rd) or rd < min_rd:
             continue
         inst_pct = _parse_float(tds[1])
         indiv_pct = _parse_float(tds[2])
         internal_pct = _parse_float(tds[3])
         tot_yi = _parse_float(tds[4])
+        if tot_yi is None or tot_yi <= 0 or inst_pct is None:
+            continue
+        if any(v is not None and not 0 <= v <= 100 for v in (inst_pct, indiv_pct, internal_pct)):
+            continue
         inst_inc, wide_sh, direct_sh = classify_cyrjg_structure(
             inst_pct, indiv_pct, internal_pct, tot_yi
         )
@@ -703,7 +763,7 @@ def fetch_all_etf_holder_structure(
     all_rows: list[dict[str, Any]] = []
     total = len(etfs)
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {
             pool.submit(
                 fetch_etf_holder_structure_one,
@@ -714,7 +774,7 @@ def fetch_all_etf_holder_structure(
             ): etf
             for etf in etfs
         }
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 all_rows.extend(fut.result())
@@ -735,7 +795,7 @@ def fetch_etf_gross_flows_one(
     """
     抓取东财 FundArchivesDatas.aspx?type=gmbd 季度总申购/总赎回份额：
       - 严格过滤非季末（03-31/06-30/09-30/12-31 以外）与 NULL 行；
-      - 兼容发起式份额差（如 510310）做期末份额对账；
+      - 兼容场外未挂牌份额正向差（如 510310 场外约 0.44 亿份；原发起份额已全部赎回）做期末份额对账；
       - 计算季频抵消率 K/C = min(申购, 赎回) / max(申购, 赎回) 揭示净流背后双向换手。
     """
     try:
@@ -760,7 +820,7 @@ def fetch_etf_gross_flows_one(
         if len(tds) < 6:
             continue
         rd = tds[0][:10]
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", rd) or rd < min_rd:
+        if not source_date(rd) or rd < min_rd:
             continue
         if rd[5:10] not in ("03-31", "06-30", "09-30", "12-31"):
             continue
@@ -807,7 +867,7 @@ def fetch_all_etf_gross_flows(
 ) -> list[dict[str, Any]]:
     all_rows: list[dict[str, Any]] = []
     # 控制并发为 3 线程以显著降低东财 gmbd 接口 HTTP 514 限频概率
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with FetchPool(max_workers=3) as pool:
         futures = {
             pool.submit(
                 fetch_etf_gross_flows_one,
@@ -818,7 +878,7 @@ def fetch_all_etf_gross_flows(
             ): etf
             for etf in etfs
         }
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 all_rows.extend(fut.result())
@@ -896,7 +956,7 @@ def extract_pub_dates_by_kind(
         if not kind:
             parsed = _parse_report_date_and_kind_from_title(str(ev.get("title") or ""))
             kind = parsed[1] if parsed else ""
-        if not code or len(rd) != 10 or len(pub_d) != 10 or pub_d < rd:
+        if not code or not source_date(rd) or not source_date(pub_d) or pub_d < rd:
             continue
         if kind in ("annual", "semiannual") and is_valid_periodic_pub_date(rd, pub_d):
             cm = periodic.setdefault(code, {})
@@ -1016,14 +1076,16 @@ def fetch_etf_jjgg_metadata_one(
         except Exception as e:
             logger.debug("JJGG type=3 failed for %s pg %d: %s", code, pg, e)
             break
-        if not items:
+        if not isinstance(items, list) or not items:
             break
         oldest_pg = "9999-99-99"
         for it in items:
+            if not isinstance(it, dict):
+                continue
             title = str(it.get("TITLE") or "").strip()
             pub_d = str(it.get("PUBLISHDATEDesc") or "")[:10]
             art_id = str(it.get("ID") or "").strip()
-            if len(pub_d) != 10:
+            if not source_date(pub_d):
                 continue
             if pub_d < oldest_pg:
                 oldest_pg = pub_d
@@ -1106,14 +1168,16 @@ def fetch_etf_jjgg_metadata_one(
         except Exception as e:
             logger.debug("JJGG type=0 failed for %s pg %d: %s", code, pg, e)
             break
-        if not items:
+        if not isinstance(items, list) or not items:
             break
         oldest_pg = "9999-99-99"
         for it in items:
+            if not isinstance(it, dict):
+                continue
             title = str(it.get("TITLE") or "").strip()
             pub_d = str(it.get("PUBLISHDATEDesc") or "")[:10]
             art_id = str(it.get("ID") or "").strip()
-            if len(pub_d) != 10:
+            if not source_date(pub_d):
                 continue
             if pub_d < oldest_pg:
                 oldest_pg = pub_d
@@ -1160,7 +1224,7 @@ def fetch_all_etf_jjgg_metadata(
 ) -> tuple[dict[str, dict[str, str]], list[dict[str, Any]]]:
     pub_map: dict[str, dict[str, str]] = {}
     all_events: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {
             pool.submit(
                 fetch_etf_jjgg_metadata_one,
@@ -1171,7 +1235,7 @@ def fetch_all_etf_jjgg_metadata(
             ): e["code"]
             for e in etfs
         }
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             code = futures[fut]
             try:
                 p_dates, evs = fut.result()
@@ -1236,18 +1300,18 @@ def _normalize_official_date(text: str, default_year: int | None = None) -> str 
     s = (text or "").strip()
     m_full = re.search(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})", s)
     if m_full:
-        return f"{int(m_full.group(1)):04d}-{int(m_full.group(2)):02d}-{int(m_full.group(3)):02d}"
+        return source_date(f"{int(m_full.group(1)):04d}-{int(m_full.group(2)):02d}-{int(m_full.group(3)):02d}")
     # CRHC 格式常见为 "DD YYYY-MM"
     m_rev = re.search(r"\b(\d{2})\s+(20\d{2})-(\d{2})\b", s)
     if m_rev:
-        return f"{m_rev.group(2)}-{m_rev.group(3)}-{m_rev.group(1)}"
+        return source_date(f"{m_rev.group(2)}-{m_rev.group(3)}-{m_rev.group(1)}")
     m_md = re.search(r"\b(\d{2})-(\d{2})\b", s)
     if m_md:
-        yr = default_year or datetime.now().year
+        yr = default_year or datetime.now(_CN_TZ).year
         cand = f"{yr:04d}-{m_md.group(1)}-{m_md.group(2)}"
-        if cand > datetime.now().strftime("%Y-%m-%d"):
+        if cand > datetime.now(_CN_TZ).strftime("%Y-%m-%d"):
             cand = f"{yr - 1:04d}-{m_md.group(1)}-{m_md.group(2)}"
-        return cand
+        return source_date(cand)
     return None
 
 
@@ -1385,24 +1449,25 @@ def fetch_crhc_events() -> list[dict[str, Any]]:
 
     # 2. xwzx 动态 JSON 接口（公司新闻 A005002001003）
     try:
-        from src.fetchers.http_client import make_session
-
-        sess = make_session(trust_env=False)
-        for yr in (str(datetime.now().year), str(datetime.now().year - 1)):
-            r_api = sess.post(
+        year = datetime.now(_CN_TZ).year
+        for yr in (str(year), str(year - 1)):
+            r_api = request_with_fallback(
+                "POST",
                 "https://www.crhc.cn/api/custom/contentApi/getContentXwzxBycode",
                 json={"code": "A005002001003", "size": 25, "pageNum": 1, "pageNo": 0, "startTime": yr},
                 headers={"Referer": "https://www.crhc.cn/rmzx/xwzx/A005002001index_1.htm"},
-                timeout=8.0,
+                timeout=8.0, retries=1,
             )
             if r_api.status_code != 200:
                 continue
             recs = ((r_api.json() or {}).get("data") or {}).get("records") or []
             for rec in recs:
+                if not isinstance(rec, dict):
+                    continue
                 title = str(rec.get("title") or "").strip()
                 pub_date = str(rec.get("publishTime") or rec.get("pubTime") or "")[:10]
                 u_path = str(rec.get("url") or rec.get("linkUrl") or "").strip()
-                if len(pub_date) != 10:
+                if not source_date(pub_date):
                     continue
                 if u_path:
                     full_url = _normalize_safe_http_url(u_path, "https://www.crhc.cn/")
@@ -1479,7 +1544,7 @@ def fetch_cninfo_announcements(lookback_days: int = 365) -> list[dict[str, Any]]
     从巨潮资讯网检索中央汇金、国新投资、中国诚通、证金等与增持/股权/ETF相关的正式公告，
     严格关键词清洗并输出结构化属性（主体 × 资产范围 × 动作 × 阶段）。
     """
-    end_dt = datetime.now()
+    end_dt = datetime.now(_CN_TZ)
     start_dt = end_dt - timedelta(days=lookback_days)
     sdate = start_dt.strftime("%Y-%m-%d")
     edate = end_dt.strftime("%Y-%m-%d")
@@ -1531,8 +1596,8 @@ def fetch_cninfo_announcements(lookback_days: int = 365) -> list[dict[str, Any]]
                 ann_id = str(a.get("announcementId") or "").strip()
                 if not ann_id or ann_id in seen:
                     continue
-                title = _clean_html(a.get("announcementTitle", ""))
-                sec_name = _clean_html(a.get("secName", ""))
+                title = _clean_html(str(a.get("announcementTitle") or ""))
+                sec_name = _clean_html(str(a.get("secName") or ""))
                 if not title:
                     continue
                 if any(noise in title for noise in EXCLUDE_NOISE):

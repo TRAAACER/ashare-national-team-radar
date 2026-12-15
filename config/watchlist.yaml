@@ -1,5 +1,5 @@
-# 国家队动向监控 (GJDJK) 核心配置 v4.1
-# 覆盖 8 大主宽基基准指数 + 上证180精确基准(000010)、沪深双所 31 只核心宽基与国新央企 ETF、分级清洁国家队实体白名单
+# 国家队动向监控 (GJDJK) 核心配置 v4.6.1
+# 覆盖 8 大主宽基基准指数 + 上证180精确基准(000010)、沪深双所 31 只核心宽基与国新央企 ETF、分级清洁国家队实体白名单、PIT 上市日期、联接核验标记与官方折算比例
 
 benchmarks:
   - code: "000300"
@@ -105,41 +105,56 @@ etfs:
     exchange: "SH"
     group: "HS300"
     exact_index: "000300"
+    listed_date: "2012-05-28"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.80
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "510310"
     name: "易方达沪深300ETF"
     exchange: "SH"
     group: "HS300"
     exact_index: "000300"
+    listed_date: "2013-03-25"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.82
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "510330"
     name: "华夏沪深300ETF"
     exchange: "SH"
     group: "HS300"
     exact_index: "000300"
+    listed_date: "2013-01-16"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.84
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159919"
     name: "嘉实沪深300ETF"
     exchange: "SZ"
     group: "HS300"
     exact_index: "000300"
+    listed_date: "2012-05-28"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.82
+    feeder_verified: true
+    feeder_mode: "分表"
   - code: "510360"
     name: "广发沪深300ETF"
     exchange: "SH"
     group: "HS300"
     exact_index: "000300"
+    listed_date: "2015-09-09"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.35
+    feeder_verified: true
+    feeder_mode: "明示包含"
 
   # 上证50 / 上证180（510180 精确跟踪上证180 000010，严禁与上证50混用对照）
   - code: "510050"
@@ -147,33 +162,45 @@ etfs:
     exchange: "SH"
     group: "SZ50"
     exact_index: "000016"
+    listed_date: "2005-02-23"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.82
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "510180"
     name: "华安上证180ETF"
     exchange: "SH"
     group: "SZ50"
     exact_index: "000010"
+    listed_date: "2006-05-18"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.88
+    feeder_verified: true
+    feeder_mode: "分表"
   - code: "510100"
     name: "易方达上证50ETF"
     exchange: "SH"
     group: "SZ50"
     exact_index: "000016"
+    listed_date: "2019-10-09"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.10
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "510850"
     name: "工银上证50ETF"
     exchange: "SH"
     group: "SZ50"
     exact_index: "000016"
+    listed_date: "2019-03-06"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.30
+    feeder_verified: true
+    feeder_mode: "分表"
 
   # 中证500
   - code: "510500"
@@ -181,33 +208,45 @@ etfs:
     exchange: "SH"
     group: "ZZ500"
     exact_index: "000905"
+    listed_date: "2013-03-15"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.75
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "512500"
     name: "华夏中证500ETF"
     exchange: "SH"
     group: "ZZ500"
     exact_index: "000905"
+    listed_date: "2015-05-29"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.65
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159922"
     name: "嘉实中证500ETF"
     exchange: "SZ"
     group: "ZZ500"
     exact_index: "000905"
+    listed_date: "2013-03-15"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.45
+    feeder_verified: true
+    feeder_mode: "分表"
   - code: "510510"
     name: "广发中证500ETF"
     exchange: "SH"
     group: "ZZ500"
     exact_index: "000905"
+    listed_date: "2013-05-24"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.35
+    feeder_verified: true
+    feeder_mode: "明示包含"
 
   # 中证1000（四巨头汇金持股均在 85%~92%）
   - code: "512100"
@@ -215,41 +254,56 @@ etfs:
     exchange: "SH"
     group: "ZZ1000"
     exact_index: "000852"
+    listed_date: "2016-11-04"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.82
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159845"
     name: "华夏中证1000ETF"
     exchange: "SZ"
     group: "ZZ1000"
     exact_index: "000852"
+    listed_date: "2021-03-31"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.82
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "560010"
     name: "广发中证1000ETF"
     exchange: "SH"
     group: "ZZ1000"
     exact_index: "000852"
+    listed_date: "2022-08-04"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.85
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "159629"
     name: "富国中证1000ETF"
     exchange: "SZ"
     group: "ZZ1000"
     exact_index: "000852"
+    listed_date: "2022-08-03"
     core_giant: true
     huijin_core: true
     base_nt_weight: 0.80
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "159633"
     name: "易方达中证1000ETF"
     exchange: "SZ"
     group: "ZZ1000"
     exact_index: "000852"
+    listed_date: "2022-08-04"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.40
+    feeder_verified: true
+    feeder_mode: "明示包含"
 
   # 创业板（159915 汇金约占 54%，其余两只散户/机构混合度较高）
   - code: "159915"
@@ -257,25 +311,34 @@ etfs:
     exchange: "SZ"
     group: "CYB"
     exact_index: "399006"
+    listed_date: "2011-12-09"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.48
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "159977"
     name: "天弘创业板ETF"
     exchange: "SZ"
     group: "CYB"
     exact_index: "399006"
+    listed_date: "2019-09-27"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.12
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159952"
     name: "广发创业板ETF"
     exchange: "SZ"
     group: "CYB"
     exact_index: "399006"
+    listed_date: "2017-05-19"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.22
+    feeder_verified: true
+    feeder_mode: "明示包含"
 
   # 科创50（散户/量化换手重，仅易方达 588080 汇金占比约 42%）
   - code: "588000"
@@ -283,25 +346,34 @@ etfs:
     exchange: "SH"
     group: "KC50"
     exact_index: "000688"
+    listed_date: "2020-11-16"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.25
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "588080"
     name: "易方达科创50ETF"
     exchange: "SH"
     group: "KC50"
     exact_index: "000688"
+    listed_date: "2020-11-16"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.42
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "588050"
     name: "工银科创50ETF"
     exchange: "SH"
     group: "KC50"
     exact_index: "000688"
+    listed_date: "2020-11-16"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.14
+    feeder_verified: true
+    feeder_mode: "分表"
 
   # 中证A500
   - code: "563360"
@@ -309,41 +381,56 @@ etfs:
     exchange: "SH"
     group: "A500"
     exact_index: "000510"
+    listed_date: "2024-10-15"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.32
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159352"
     name: "南方中证A500ETF"
     exchange: "SZ"
     group: "A500"
     exact_index: "000510"
+    listed_date: "2024-10-15"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.30
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "159361"
     name: "易方达中证A500ETF"
     exchange: "SZ"
     group: "A500"
     exact_index: "000510"
+    listed_date: "2024-11-19"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.30
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "159338"
     name: "国泰中证A500ETF"
     exchange: "SZ"
     group: "A500"
     exact_index: "000510"
+    listed_date: "2024-10-15"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.28
+    feeder_verified: true
+    feeder_mode: "单列"
   - code: "512050"
     name: "华夏中证A500ETF"
     exchange: "SH"
     group: "A500"
     exact_index: "000510"
+    listed_date: "2024-11-15"
     core_giant: true
     huijin_core: false
     base_nt_weight: 0.30
+    feeder_verified: true
+    feeder_mode: "单列"
 
   # 国新央企主题（各自独立中证定制指数，无同指数对照）
   - code: "560070"
@@ -351,17 +438,31 @@ etfs:
     exchange: "SH"
     group: "SOE"
     exact_index: "932039"
+    listed_date: "2023-06-06"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.65
+    feeder_verified: true
+    feeder_mode: "明示包含"
   - code: "560170"
     name: "南方央企科技引领ETF"
     exchange: "SH"
     group: "SOE"
     exact_index: "932038"
+    listed_date: "2023-07-06"
     core_giant: false
     huijin_core: false
     base_nt_weight: 0.60
+    feeder_verified: true
+    feeder_mode: "单列"
+
+# v4.6 官方公告精确拆合份比例（严格 PIT：仅当 published_at <= trade_date 时生效）
+official_split_factors:
+  - code: "510310"
+    trade_date: "2024-09-20"
+    split_factor: 0.49977589
+    published_at: "2024-09-13"
+    source: "易方达沪深300ETF基金份额合并提示性公告(2024-09-13)"
 
 # v4.1 精选同精确指数对照池（复用交易所全市场份额回包零额外请求 + pingzhongdata 官方 NAV）
 # 仅作同指数对照残差与风格基线，绝不计入主估算 31 只宽基全池与国家队金额；

@@ -2,116 +2,114 @@ name: Test & Publish Windows Release
 
 on:
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'v*'
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v4.5.0)'
+        description: 'Existing tag pointing at the selected commit'
         required: true
-        default: 'v4.5.0'
+        default: 'v4.6.1'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: 'requirements-lock.txt'
-
-      - name: Install locked dependencies
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements-lock.txt
+      - name: Check browser assets
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-lock.txt
-
-      - name: Verify frozen CI real-data fixture & run full pytest suite
-        run: |
-          python -m pytest -v
+          Get-ChildItem -Path web -Filter '*.js' | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - run: python -m pytest --ignore=tests/e2e -q
+      - run: python -m pytest tests/e2e -q -rs
 
   build-win64-release:
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact tag and commit
+        id: version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?\z') { throw 'Invalid tag' }
+          $commit = git rev-parse --verify "refs/tags/$tag^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $commit -ne (git rev-parse HEAD)) { throw 'Tag must exist at tested revision' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install locked dependencies & PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-lock.txt pyinstaller
-
-      - name: Run full regression test suite
-        run: python -m pytest -v
-
-      - name: Resolve release tag
-        id: ver
-        shell: pwsh
-        run: |
-          $tag = "${{ github.event.inputs.tag_name }}"
-          if (-not $tag) { $tag = "${{ github.ref_name }}" }
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-
-      - name: Build & self-test standalone Windows portable ZIP
-        shell: pwsh
-        run: |
-          python scripts/build_release.py --version "${{ steps.ver.outputs.tag }}"
-
-      - name: Publish GitHub Release with portable ZIP
-        uses: softprops/action-gh-release@v2
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - run: python -m pip install -r requirements-lock.txt
+      - name: Build and smoke test offline
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: python scripts/build_release.py --version "$env:RELEASE_TAG"
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: "${{ steps.ver.outputs.tag }} · v4.5.0 算法实质性校准、界面化繁为简与文案自然化"
-          draft: false
-          prerelease: false
-          body: |
-            ## A股国家队宽基 ETF 动向监控雷达 ${{ steps.ver.outputs.tag }}（Win11 免安装便携版）
-
-            ### 🚀 下载即用（无需安装 Python）
-            1. 在下方 **Assets** 下载 `ashare-national-team-radar-${{ steps.ver.outputs.tag }}-win64.zip`；
-            2. **完整解压**到本地目录（如 `D:\GJDJK`）；
-            3. 双击 **`GJDJK.exe`** 即可打开独立浅色桌面看板（首次启动自动回填近 5 年 `1,250` 个交易日历史行情、官方净值与沪深官方份额，约 2 分钟；后续每日增量几秒完成，关窗即彻底退出、零后台常驻）；
-            4. 双击 **`开启晚间自动巡检.bat`**（或在设置页一键开启），即可 **周一至周五每晚 22:30** 交易所份额公布后自动静默核实——仅在波段启动/10日升级确认/波段反转或 1日极端/官宣急报时弹大卡片，其余静默退出不刷屏（错过关机下次开机自动补跑）。
-
-            ### ✨ v4.5.0 核心升级：算法实质性校准 + 界面化繁为简 + 文案自然化
-            - **5 项算法与数据源实质性修复（严格样本内/外验证，拒绝历史参数过拟合）**：
-              - **波段内反向日与调仓保护**：修复波段内弱反向日误标 `BUY/SELL` 及降温期跨宽基调仓被覆盖的问题，全 5 年反向误标日 **`45 → 0`**（涉及波段 `22 → 0`）；
-              - **对照池僵尸零流 ETF 降权治理**：引入严格因果 20 日零流率与代数平衡权重 `0.35` 加权中位数，消除小规模零流对照稀释（`2023-02-07` 假负残差幅值降 `72%`），同时稳健抵御单只异常暴冲；
-              - **924 狂热日幻影库存隔离**：新增 `V45_PROD_SPEC` 与因果浮筹缓冲，彻底消除 924 三日 `+292.1亿份` 幻影库存污染，使 `2024Q4`（季报真值 `0.00`）假卖出由 **`12 天 → 0 天`**，同期 `2025-04-07..08` 真实关税护盘完整保留（`1,437.1亿`），与锁定基线日频相关性 `0.9985`、物理守恒违约 `0`；
-              - **波段入场防抖与对照残差符号一致**：拦截仅靠 `t-4` 滑出触发的伪入场（`4/4`），清除全部 **`5 → 0`** 例负残差高证据误判；
-              - **第 5 信号灯纠错与数据源加固**：全库 **`78 → 0`** 天高低位自相矛盾清零；巨潮公告切换全 `https://` 与多页去重翻页，并加固行情/份额/并发同步等 11 项边界问题。
-            - **样本外客观实证（IS `<=2024` / OOS `2025` / OOS `2026`，`1,248` 个核实交易日）**：
-              - 6 大外部固定历史拐点保持 **`6/6`（0~1 日内命中）**，924 狂热单边拦截 **`100%`**；
-              - 零动作审计季误报由 **`90天 / 11波段 → 60天 / 7波段`**（`-33.3% / -36.4%`），`2021~2025` 假卖出 **`34 → 12天`**（`-64.7%`），`OOS 2026H1` 假买入 **`2 → 0天`**；
-              - 明确排除收盘折溢价、期指基差/两融机械规则、PCF 爬虫、静默期 `m_sell=0.5` 等 6 类样本外退化或过拟合方案（详见 `docs/ALGORITHM_AUDIT_REPORT.md`）。
-            - **界面化繁为简与文案自然化**：
-              - 首屏 Hero 去重降噪、移除重复宽基柱状图让趋势图全宽展示、区间统计条精简为 4 格；
-              - 五维信号灯默认折叠技术细节（文字量下降 `70%+`，支持一键「查看信号拆解」展开）、31 只 ETF 明细表默认聚焦 7 核心列并正名「所属指数」（支持「展开全部列」）、联接基金季频表默认折叠；设置提示缩减 `50.5%`，口径说明弹窗精简 `60.9%`；
-              - 全栈界面、弹窗、提醒卡片、导出报表与历史库清除英文枚举与模型黑话，统一为自然易懂的日常投研中文表达（详见 `docs/UI_COPY_REVIEW_REPORT.md`）。
-
-            > ⚠️ **免责声明**：本工具基于公开交易所与财经接口数据推演，仅刻画一级市场份额可观测动向，仅用于数据监测与个人复盘研究，不构成任何投资建议。
-          files: |
-            dist/ashare-national-team-radar-*-win64.zip
+          name: windows-portable
+          if-no-files-found: error
+          path: |
+            dist/ashare-national-team-radar-${{ steps.version.outputs.tag }}-win64.zip
             dist/SHA256SUMS.txt
+
+  publish:
+    needs: build-win64-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.build-win64-release.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+          path: dist
+      - name: Verify and publish the tested archive
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "ashare-national-team-radar-$RELEASE_TAG-win64.zip" SHA256SUMS.txt
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "GJDJK $RELEASE_TAG · Windows 便携版" \
+              --notes "请完整解压后启动 GJDJK.exe。升级前停止巡检、退出程序并备份整个 data 目录。前瞻台账和维护规则见包内 docs。仅供研究。" \
+              "ashare-national-team-radar-$RELEASE_TAG-win64.zip" SHA256SUMS.txt
+          fi

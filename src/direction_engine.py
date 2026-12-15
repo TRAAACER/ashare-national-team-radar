@@ -647,7 +647,7 @@ def infer_event_market_scope(ev: dict[str, Any]) -> str:
         return explicit
     title = str(ev.get("title") or "")
     t_set = {str(x) for x in (ev.get("target_indices") or []) if x}
-    if "港股" in title or (t_set and t_set <= {"932039"}):
+    if "港股" in title:
         return "HK_THEME"
     if t_set and t_set <= SOE_THEME_INDICES:
         return "SOE_THEME"
@@ -725,17 +725,19 @@ def match_official_events_scope_and_direction(
     active_official_events: list[dict[str, Any]],
     index_flows: dict[str, dict[str, float]] | None = None,
     verified_new_channel_indices: set[str] | None = None,
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """
     对短窗内官方已执行 ETF 事件进行严格方向一致性 + 资产/市场范围匹配：
-      - 返回 (official_scope_status, matched_events, background_events)
-      - official_scope_status ∈ {"matched", "background", "unrelated", "none"}
+      - 返回 (official_scope_status, matched_events, scoped_events, background_events)
+      - official_scope_status ∈ {"matched", "scoped_matched", "background", "unrelated", "none"}
       - 绝不允许：
           (1) 增持官宣事件背书 STRONG_SELL / MODERATE_SELL（或反向大流出）；
-          (2) 港股主题/单主题央企红利事件 (HK_THEME) 在平静 A 股宽基日冒充 OFFICIAL_CONFIRMED。
+          (2) 港股主题事件 (HK_THEME) 进入 matched 背书 A 股宽基主池；
+          (3) 央企主题事件 (SOE_THEME) 在央企主题同向估算占比 < 50% 时越界背书全池主判断
+              （改为独立列示于 scoped_events，official_scope_status='scoped_matched'）。
     """
     if not active_official_events:
-        return "none", [], []
+        return "none", [], [], []
 
     if verdict_code in ("STRONG_BUY", "MODERATE_BUY"):
         sig_dir = "buy"
@@ -749,6 +751,7 @@ def match_official_events_scope_and_direction(
     idx_flows = index_flows or {}
     nc_idxs = verified_new_channel_indices or set()
     matched: list[dict[str, Any]] = []
+    scoped: list[dict[str, Any]] = []
     background: list[dict[str, Any]] = []
     saw_unrelated = False
 
@@ -782,26 +785,50 @@ def match_official_events_scope_and_direction(
 
         # 2. 按事件市场/指数范围严格匹配
         if scope == "HK_THEME":
-            # 港股主题 ETF 事件不得背书 A 股宽基主池，除非监控池内实际存在同目标指数的同向显著流
-            if ev_targets and idx_flows and _has_same_dir_flow(ev_targets, ev_dir, min_net=1.5, min_nt=1.0):
-                matched.append(ev)
-            else:
-                saw_unrelated = True
-                background.append(ev)
+            # 港股主题 ETF 事件严禁进入 A 股宽基主池 matched
+            saw_unrelated = True
+            background.append(ev)
             continue
 
         if scope == "SOE_THEME":
             check_idxs = ev_targets or set(SOE_THEME_INDICES)
+            same_sign_total = (
+                F_center_raw is None
+                or (ev_dir == "buy" and F_center_raw > 0.0)
+                or (ev_dir == "sell" and F_center_raw < 0.0)
+            )
             if idx_flows:
-                if sig_dir == ev_dir and _has_same_dir_flow(check_idxs, ev_dir, min_net=1.5, min_nt=1.0):
+                has_theme_flow = _has_same_dir_flow(check_idxs, ev_dir, min_net=1.5, min_nt=1.0)
+                soe_nt_same_dir = 0.0
+                for ix in check_idxs:
+                    fl = idx_flows.get(ix)
+                    if not fl:
+                        continue
+                    nt = float(fl.get("nt_mid_yi") or 0.0)
+                    if ev_dir == "buy" and nt > 0.0:
+                        soe_nt_same_dir += nt
+                    elif ev_dir == "sell" and nt < 0.0:
+                        soe_nt_same_dir += -nt
+                total_same_dir = (
+                    (float(F_center_raw) if ev_dir == "buy" else -float(F_center_raw))
+                    if F_center_raw is not None
+                    else 0.0
+                )
+                soe_dominates_pool = bool(
+                    total_same_dir > 1e-6 and (soe_nt_same_dir / total_same_dir) >= 0.50
+                )
+                theme_active = (sig_dir == ev_dir and has_theme_flow) or (
+                    ev.get("publish_date") == trade_date and same_sign_total and has_theme_flow
+                )
+                if theme_active and soe_dominates_pool:
                     matched.append(ev)
-                elif ev.get("publish_date") == trade_date and (F_center_raw is None or (ev_dir == "buy" and F_center_raw > 0) or (ev_dir == "sell" and F_center_raw < 0)) and _has_same_dir_flow(check_idxs, ev_dir, min_net=1.5, min_nt=1.0):
-                    matched.append(ev)
+                elif theme_active or (ev.get("publish_date") == trade_date and same_sign_total):
+                    scoped.append(ev)
                 else:
                     background.append(ev)
             else:
                 if sig_dir == ev_dir:
-                    matched.append(ev)
+                    scoped.append(ev)
                 else:
                     background.append(ev)
             continue
@@ -834,12 +861,14 @@ def match_official_events_scope_and_direction(
             background.append(ev)
 
     if matched:
-        return "matched", matched, background
+        return "matched", matched, scoped, background
+    if scoped:
+        return "scoped_matched", [], scoped, background
     if background and not saw_unrelated:
-        return "background", [], background
+        return "background", [], [], background
     if background:
-        return "unrelated", [], background
-    return "none", [], []
+        return "unrelated", [], [], background
+    return "none", [], [], []
 
 
 def detect_new_channel_candidates(
@@ -1229,7 +1258,7 @@ def evaluate_direction_layer(
     verified_nc_indices = {str(c.get("exact_index") or "") for c in verified_nc if c.get("exact_index")}
 
     # 5. 官方已执行 ETF 事件范围 & 方向一致性校验
-    official_scope_status, matched_official_events, background_official_events = match_official_events_scope_and_direction(
+    official_scope_status, matched_official_events, scoped_official_events, background_official_events = match_official_events_scope_and_direction(
         trade_date=trade_date,
         verdict_code=verdict_code,
         F_center_raw=F_center_raw,
@@ -1241,6 +1270,8 @@ def evaluate_direction_layer(
     has_matched_official = official_scope_status == "matched"
     if has_matched_official:
         reason_codes.append("OFFICIAL_EVENT_MATCHED")
+    elif official_scope_status == "scoped_matched":
+        reason_codes.append("OFFICIAL_EVENT_SCOPED_THEME")
     elif official_scope_status == "unrelated":
         reason_codes.append("OFFICIAL_EVENT_SCOPE_OR_DIR_MISMATCH")
     elif official_scope_status == "background":
@@ -2120,6 +2151,8 @@ def evaluate_direction_layer(
         },
         "official_events_active": active_official_events,
         "official_events_matched": matched_official_events,
+        "official_events_scoped": scoped_official_events,
+        "scoped_official_events": scoped_official_events,
         "official_events_background": background_official_events,
         "new_channel_candidates": new_channel_candidates,
         "new_channel_verified_count": len(verified_nc),

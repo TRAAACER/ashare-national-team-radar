@@ -7,16 +7,61 @@ import json
 import os
 import sqlite3
 import sys
+import time
+from copy import deepcopy
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from src.config import DB_PATH, DEFAULT_SETTINGS
+from src.db_inputs import _val_to_log_str, _vals_differ, load_etf_snapshot, merge_etf_input, resolve_share_source
+from src.db_schema import ensure_column, initialize_schema
+from src.config import DB_PATH, DEFAULT_SETTINGS, PROVENANCE_CUTOVER_DATE
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _BJ_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover
+    _BJ_TZ = timezone(timedelta(hours=8))
 
 
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _now_bj_iso() -> str:
+    return datetime.now(_BJ_TZ).isoformat(timespec="seconds")
+
+
+def _validate_frozen_observation(
+    entry: dict[str, Any], kind: str, proven: int, recorded: str, computed: str, published: str
+) -> None:
+    """写入层最后一道约束。按传入的冻结时钟校验，不读取当前系统时间替代 asof。"""
+    from src.trading_calendar import is_trading_day, load_holiday_calendar, next_trading_day
+    from src.sidecar_evidence import verified_calendar_years
+
+    def as_bj(raw: Any) -> datetime:
+        if len(str(raw).strip()) <= 10:
+            raise ValueError("前瞻记录需要精确时间")
+        value = datetime.fromisoformat(str(raw))
+        return value.astimezone(_BJ_TZ) if value.tzinfo else value.replace(tzinfo=_BJ_TZ)
+
+    trade_date = str(entry["trade_date"])
+    holidays, metadata = load_holiday_calendar()
+    if not proven or not is_trading_day(trade_date, holidays=holidays):
+        raise ValueError("前瞻定格缺少可证时戳或非交易日")
+    ready = as_bj(entry.get("data_ready_at"))
+    floor = as_bj(entry.get("earliest_next_close"))
+    following = next_trading_day(trade_date, holidays=holidays)
+    if not {trade_date[:4], following[:4]} <= verified_calendar_years(metadata, holidays):
+        raise ValueError("前瞻定格所用日历尚未核验")
+    if floor != as_bj(f"{following}T15:00:00"):
+        raise ValueError("前瞻定格截止时间与离线交易日历不一致")
+    if ready < as_bj(f"{trade_date}T15:00:00") or (ready > floor) != (kind == "late_arrival"):
+        raise ValueError("前瞻定格时间或迟到归类异常")
+    if min(map(as_bj, (computed, recorded, published))) < max(ready, floor):
+        raise ValueError("不得提前写入前瞻定格")
 
 
 def _parse_dt(s: str | None) -> datetime | None:
@@ -37,27 +82,31 @@ def _is_pid_alive(pid: int) -> bool:
         try:
             import ctypes
 
-            SYNCHRONIZE = 0x00100000
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = ctypes.windll.kernel32.OpenProcess(
-                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
-            )
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.WaitForSingleObject.restype = wintypes.DWORD
+            handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
             if not handle:
-                return False
+                # 只有 ERROR_INVALID_PARAMETER 表示不存在，拒绝访问时等租约自然过期。
+                return ctypes.get_last_error() != 87
             try:
-                exit_code = ctypes.c_ulong()
-                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return exit_code.value == 259  # STILL_ACTIVE
-                return True
+                return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0 表示已退出
             finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
+                kernel.CloseHandle(handle)
         except Exception:
             return True
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except OSError:
+        return True  # 权限受限等不确定情形下不抢占有效租约
 
 
 def _statutory_published_at(report_date: str) -> str:
@@ -89,12 +138,22 @@ class Database:
             check_same_thread=False,
             isolation_level=None if immediate else "",
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=30000;")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            # 首次同时启动时 WAL 升级可能直接返回 SQLITE_BUSY，SQLite 不一定调用 busy handler。
+            for attempt in range(5):
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if attempt == 4 or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                        raise
+                    time.sleep(0.025 * (2 ** attempt))
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            # SQLite REPLACE 的隐式 DELETE 仅在 recursive_triggers 开启时执行 DELETE 触发器。
+            conn.execute("PRAGMA recursive_triggers=ON")
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -108,396 +167,35 @@ class Database:
         finally:
             conn.close()
 
-    @staticmethod
-    def _ensure_column(conn: sqlite3.Connection, table: str, col: str, col_def: str) -> None:
-        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        if col not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+    _ensure_column = staticmethod(ensure_column)
 
     def init_schema(self) -> None:
-        with self.connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS etf_daily (
-                    trade_date TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    name TEXT,
-                    exchange TEXT,
-                    group_id TEXT,
-                    open REAL,
-                    high REAL,
-                    low REAL,
-                    close REAL,
-                    pct_chg REAL,
-                    volume REAL,
-                    amount REAL,
-                    amount_is_estimated INTEGER DEFAULT 0,
-                    nav REAL,
-                    acc_nav REAL,
-                    nav_pct_chg REAL,
-                    fhsp TEXT DEFAULT '',
-                    total_shares REAL,
-                    share_delta REAL,
-                    net_flow_yi REAL,
-                    flow_status TEXT DEFAULT '',
-                    split_factor REAL DEFAULT 1.0,
-                    eff_ratio REAL,
-                    amount_ma20 REAL,
-                    amount_ratio REAL,
-                    tail_amount REAL,
-                    tail_share REAL,
-                    tail_ma5 REAL,
-                    tail_ratio REAL,
-                    share_source TEXT,
-                    updated_at TEXT,
-                    PRIMARY KEY (trade_date, code)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_etf_daily_date ON etf_daily(trade_date);
-                CREATE INDEX IF NOT EXISTS idx_etf_daily_code_date ON etf_daily(code, trade_date);
-
-                CREATE TABLE IF NOT EXISTS benchmark_daily (
-                    trade_date TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    name TEXT,
-                    close REAL,
-                    pct_chg REAL,
-                    amount REAL,
-                    updated_at TEXT,
-                    PRIMARY KEY (trade_date, code)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_benchmark_date ON benchmark_daily(trade_date);
-
-                CREATE TABLE IF NOT EXISTS daily_logs (
-                    trade_date TEXT PRIMARY KEY,
-                    data_stage TEXT NOT NULL,
-                    sh_shares_ready INTEGER DEFAULT 0,
-                    sz_shares_ready INTEGER DEFAULT 0,
-                    sh_index_close REAL,
-                    sh_index_pct REAL,
-                    hs300_close REAL,
-                    hs300_pct REAL,
-                    zz1000_pct REAL,
-                    cyb_pct REAL,
-                    total_net_flow_yi REAL,
-                    gross_inflow_yi REAL,
-                    gross_outflow_yi REAL,
-                    nt_est_low_yi REAL,
-                    nt_est_mid_yi REAL,
-                    nt_est_high_yi REAL,
-                    nt_confidence REAL,
-                    verdict_code TEXT,
-                    verdict_label TEXT,
-                    rotation_desc TEXT,
-                    lamps_json TEXT,
-                    group_flows_json TEXT,
-                    top_movers_json TEXT,
-                    scale_json TEXT DEFAULT '{}',
-                    meta_json TEXT DEFAULT '{}',
-                    auto_summary TEXT,
-                    user_note TEXT DEFAULT '',
-                    user_tags TEXT DEFAULT '',
-                    updated_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS user_notes (
-                    trade_date TEXT PRIMARY KEY,
-                    user_note TEXT DEFAULT '',
-                    user_tags TEXT DEFAULT '',
-                    updated_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS announcements (
-                    ann_id TEXT PRIMARY KEY,
-                    publish_date TEXT,
-                    title TEXT,
-                    org_name TEXT,
-                    matched_keyword TEXT,
-                    event_category TEXT DEFAULT '主体股权事件',
-                    url TEXT,
-                    notified INTEGER DEFAULT 0,
-                    created_at TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_ann_date ON announcements(publish_date DESC);
-
-                CREATE TABLE IF NOT EXISTS etf_holdings (
-                    code TEXT NOT NULL,
-                    etf_name TEXT,
-                    report_date TEXT NOT NULL,
-                    published_at TEXT DEFAULT '',
-                    holder_name TEXT NOT NULL,
-                    entity_label TEXT,
-                    entity_category TEXT,
-                    hold_shares REAL,
-                    hold_ratio REAL,
-                    est_value_yi REAL,
-                    updated_at TEXT,
-                    PRIMARY KEY (code, report_date, holder_name)
-                );
-
-                CREATE TABLE IF NOT EXISTS etf_holdings_raw (
-                    code TEXT NOT NULL,
-                    etf_name TEXT,
-                    report_date TEXT NOT NULL,
-                    holder_rank INTEGER NOT NULL,
-                    holder_name TEXT NOT NULL,
-                    holder_type TEXT DEFAULT '',
-                    hold_shares REAL,
-                    hold_ratio REAL,
-                    entity_tier TEXT DEFAULT '',
-                    entity_label TEXT DEFAULT '',
-                    published_at TEXT NOT NULL,
-                    source TEXT DEFAULT 'eastmoney_top10',
-                    fetched_at TEXT NOT NULL,
-                    PRIMARY KEY (code, report_date, holder_rank)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_hr_code_rd ON etf_holdings_raw(code, report_date);
-
-                CREATE TABLE IF NOT EXISTS etf_holder_structure (
-                    code TEXT NOT NULL,
-                    report_date TEXT NOT NULL,
-                    inst_pct REAL,
-                    indiv_pct REAL,
-                    internal_pct REAL,
-                    total_shares_yi REAL,
-                    inst_includes_internal INTEGER DEFAULT -1,
-                    wide_inst_shares REAL,
-                    direct_inst_shares REAL,
-                    reconciled_ok INTEGER DEFAULT 1,
-                    published_at TEXT NOT NULL,
-                    source TEXT DEFAULT 'eastmoney_cyrjg',
-                    fetched_at TEXT NOT NULL,
-                    PRIMARY KEY (code, report_date)
-                );
-
-                CREATE TABLE IF NOT EXISTS etf_inventory_daily (
-                    trade_date TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    anchor_status TEXT NOT NULL,
-                    anchor_report_date TEXT,
-                    w_prior REAL,
-                    h_est_yi REAL,
-                    h_low_yi REAL,
-                    h_high_yi REAL,
-                    inventory_revision_yi REAL DEFAULT 0.0,
-                    nt_dH_yi REAL,
-                    nt_dF_yi REAL,
-                    nt_dF_low_yi REAL,
-                    nt_dF_high_yi REAL,
-                    m4_dF_yi REAL,
-                    ctl_residual_pct REAL,
-                    PRIMARY KEY (trade_date, code)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_inv_code_date ON etf_inventory_daily(code, trade_date);
-
-                CREATE TABLE IF NOT EXISTS app_settings (
-                    key TEXT PRIMARY KEY,
-                    value_json TEXT,
-                    updated_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS notifications_sent (
-                    dedup_key TEXT PRIMARY KEY,
-                    trade_date TEXT,
-                    stage TEXT,
-                    title TEXT,
-                    body TEXT,
-                    channels_json TEXT,
-                    sent_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS notification_outbox (
-                    dedup_key TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    trade_date TEXT,
-                    stage TEXT,
-                    title TEXT,
-                    body TEXT,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT DEFAULT '',
-                    claimed_at TEXT,
-                    sent_at TEXT,
-                    updated_at TEXT,
-                    PRIMARY KEY (dedup_key, channel)
-                );
-
-                CREATE TABLE IF NOT EXISTS sync_leases (
-                    lease_name TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    owner_pid INTEGER NOT NULL,
-                    acquired_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS sync_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_type TEXT,
-                    started_at TEXT,
-                    finished_at TEXT,
-                    status TEXT,
-                    message TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS etf_gross_flows (
-                    code TEXT NOT NULL,
-                    report_date TEXT NOT NULL,
-                    period_creation_yi REAL,
-                    period_redemption_yi REAL,
-                    end_shares_yi REAL,
-                    end_nav_yi REAL,
-                    nav_chg_pct REAL,
-                    offset_ratio REAL,
-                    reconciled_ok INTEGER DEFAULT -1,
-                    published_at TEXT NOT NULL,
-                    source TEXT DEFAULT 'eastmoney_gmbd',
-                    updated_at TEXT,
-                    PRIMARY KEY (code, report_date)
-                );
-
-                CREATE TABLE IF NOT EXISTS control_etf_daily (
-                    trade_date TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    name TEXT,
-                    exchange TEXT,
-                    group_id TEXT,
-                    exact_index TEXT,
-                    nav REAL,
-                    acc_nav REAL,
-                    nav_pct_chg REAL,
-                    fhsp TEXT DEFAULT '',
-                    total_shares REAL,
-                    share_delta REAL,
-                    net_flow_yi REAL,
-                    flow_status TEXT DEFAULT '',
-                    split_factor REAL DEFAULT 1.0,
-                    share_source TEXT,
-                    updated_at TEXT,
-                    PRIMARY KEY (trade_date, code)
-                );
-                CREATE INDEX IF NOT EXISTS idx_ctl_date ON control_etf_daily(trade_date);
-                CREATE INDEX IF NOT EXISTS idx_ctl_code_date ON control_etf_daily(code, trade_date);
-
-                CREATE TABLE IF NOT EXISTS etf_aux_events (
-                    event_id TEXT PRIMARY KEY,
-                    event_type TEXT NOT NULL,
-                    code TEXT DEFAULT '',
-                    event_date TEXT NOT NULL,
-                    published_at TEXT NOT NULL,
-                    title TEXT DEFAULT '',
-                    payload_json TEXT DEFAULT '{}',
-                    source TEXT DEFAULT '',
-                    updated_at TEXT
-                );
-                CREATE INDEX IF NOT EXISTS idx_aux_type_date ON etf_aux_events(event_type, event_date);
-                CREATE INDEX IF NOT EXISTS idx_aux_code_type ON etf_aux_events(code, event_type);
-                """
-            )
-            # 幂等迁移：平滑升级旧库字段，零数据丢失
-            self._ensure_column(conn, "etf_daily", "amount_is_estimated", "INTEGER DEFAULT 0")
-            self._ensure_column(conn, "etf_daily", "flow_status", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "etf_daily", "tail_ma5", "REAL")
-            self._ensure_column(conn, "etf_daily", "acc_nav", "REAL")
-            self._ensure_column(conn, "etf_daily", "nav_pct_chg", "REAL")
-            self._ensure_column(conn, "etf_daily", "fhsp", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "etf_daily", "split_factor", "REAL DEFAULT 1.0")
-            self._ensure_column(conn, "etf_daily", "eff_ratio", "REAL")
-            self._ensure_column(conn, "daily_logs", "scale_json", "TEXT DEFAULT '{}'")
-            self._ensure_column(conn, "daily_logs", "meta_json", "TEXT DEFAULT '{}'")
-            self._ensure_column(conn, "announcements", "event_category", "TEXT DEFAULT '主体股权事件'")
-            self._ensure_column(conn, "announcements", "source", "TEXT DEFAULT 'cninfo'")
-            self._ensure_column(conn, "announcements", "asset_scope", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "announcements", "action", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "announcements", "stage", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "announcements", "target_indices_json", "TEXT DEFAULT '[]'")
-            self._ensure_column(conn, "announcements", "is_executed_etf", "INTEGER DEFAULT 0")
-            self._ensure_column(conn, "etf_holdings", "published_at", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "etf_holdings_raw", "pub_date_source", "TEXT DEFAULT 'statutory_fallback'")
-            self._ensure_column(conn, "etf_holder_structure", "pub_date_source", "TEXT DEFAULT 'statutory_fallback'")
-
-            # v4.0 首次升级一次性检查：旧库若仍为旧默认值 backfill_days == 250，则一次性升为 1250（后续完全尊重用户手动调整）
-            mig_row = conn.execute(
-                "SELECT value_json FROM app_settings WHERE key = '_v4_backfill_migrated'"
-            ).fetchone()
-            if mig_row is None:
-                bf_row = conn.execute(
-                    "SELECT value_json FROM app_settings WHERE key = 'backfill_days'"
-                ).fetchone()
-                now_s = _now_str()
-                if bf_row is not None:
-                    try:
-                        old_bf = json.loads(bf_row["value_json"])
-                        if old_bf == 250:
-                            conn.execute(
-                                "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'backfill_days'",
-                                (json.dumps(1250), now_s),
-                            )
-                    except Exception:
-                        pass
-                conn.execute(
-                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('_v4_backfill_migrated', 'true', ?)",
-                    (now_s,),
-                )
-
-            # 把旧库 daily_logs 中已有的个人批注/标签同步迁移到独立 user_notes 表
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO user_notes (trade_date, user_note, user_tags, updated_at)
-                SELECT trade_date, COALESCE(user_note, ''), COALESCE(user_tags, ''), COALESCE(updated_at, ?)
-                FROM daily_logs
-                WHERE TRIM(COALESCE(user_note, '')) != '' OR TRIM(COALESCE(user_tags, '')) != ''
-                """,
-                (_now_str(),),
-            )
-
-            # 把旧库 notifications_sent 中已成功送达的记录幂等迁移至 notification_outbox，防止升级后重复弹窗
-            sent_rows = conn.execute(
-                "SELECT dedup_key, trade_date, stage, title, body, channels_json, sent_at FROM notifications_sent"
-            ).fetchall()
-            valid_channels = {"win_toast", "feishu", "wecom", "personal_wechat", "custom_webhook"}
-            for sr in sent_rows:
-                try:
-                    chs = json.loads(sr["channels_json"] or "[]")
-                except Exception:
-                    chs = []
-                if not isinstance(chs, list):
-                    continue
-                for ch in chs:
-                    if ch in valid_channels:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO notification_outbox (
-                                dedup_key, channel, trade_date, stage, title, body,
-                                status, attempts, last_error, claimed_at, sent_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'sent', 1, '', ?, ?, ?)
-                            """,
-                            (
-                                sr["dedup_key"],
-                                ch,
-                                sr["trade_date"] or "",
-                                sr["stage"] or "",
-                                sr["title"] or "",
-                                sr["body"] or "",
-                                sr["sent_at"] or _now_str(),
-                                sr["sent_at"] or _now_str(),
-                                sr["sent_at"] or _now_str(),
-                            ),
-                        )
+        # 同一写锁覆盖存在性检查、建表、旧库迁移、不可变触发器和标记。
+        with self.connect(immediate=True) as conn:
+            initialize_schema(conn, _now_str, self._ensure_column)
 
     # ---------- Cross-process Sync Leases ----------
+    @staticmethod
+    def _require_sync_lease(conn: sqlite3.Connection, owner_id: str | None) -> None:
+        if owner_id is None:
+            return
+        row = conn.execute(
+            """SELECT expires_at FROM sync_leases
+               WHERE lease_name = 'main_sync' AND owner_id = ? AND owner_pid = ?""",
+            (owner_id, os.getpid()),
+        ).fetchone()
+        if row is None or (_parse_dt(row["expires_at"]) or datetime.min) <= datetime.now():
+            raise RuntimeError("同步租约已失效或被其他进程接管，中止发布以防覆写")
+
     def acquire_sync_lease(
         self, owner_id: str, ttl_seconds: int = 900, lease_name: str = "main_sync"
     ) -> bool:
         """基于 SQLite BEGIN IMMEDIATE 的跨进程+多实例同步互斥租约."""
-        now_dt = datetime.now()
-        now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-        exp_s = (now_dt + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
         pid = os.getpid()
         with self.connect(immediate=True) as conn:
+            now_dt = datetime.now()
+            now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            exp_s = (now_dt + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
             row = conn.execute(
                 "SELECT owner_id, owner_pid, expires_at FROM sync_leases WHERE lease_name = ?",
                 (lease_name,),
@@ -507,7 +205,7 @@ class Database:
                 existing_pid = int(row["owner_pid"] or 0)
                 exp_dt = _parse_dt(row["expires_at"])
                 not_expired = exp_dt is not None and exp_dt > now_dt
-                if existing_owner != owner_id and not_expired and _is_pid_alive(existing_pid):
+                if (existing_owner != owner_id or existing_pid != pid) and not_expired and _is_pid_alive(existing_pid):
                     return False
             conn.execute(
                 """
@@ -523,11 +221,27 @@ class Database:
             )
             return True
 
+    def renew_sync_lease(
+        self, owner_id: str, ttl_seconds: int = 900, lease_name: str = "main_sync"
+    ) -> bool:
+        """只续期持有中的同一进程租约，不复活已过期或已移交的租约。"""
+        if ttl_seconds <= 0:
+            return False
+        with self.connect(immediate=True) as conn:
+            now = datetime.now()
+            expires = (now + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
+            cur = conn.execute(
+                """UPDATE sync_leases SET expires_at = ?
+                   WHERE lease_name = ? AND owner_id = ? AND owner_pid = ? AND expires_at > ?""",
+                (expires, lease_name, owner_id, os.getpid(), now.strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            return cur.rowcount == 1
+
     def release_sync_lease(self, owner_id: str, lease_name: str = "main_sync") -> None:
         with self.connect(immediate=True) as conn:
             conn.execute(
-                "DELETE FROM sync_leases WHERE lease_name = ? AND owner_id = ?",
-                (lease_name, owner_id),
+                "DELETE FROM sync_leases WHERE lease_name = ? AND owner_id = ? AND owner_pid = ?",
+                (lease_name, owner_id, os.getpid()),
             )
 
     def is_sync_lease_held_by_other(self, owner_id: str, lease_name: str = "main_sync") -> bool:
@@ -542,14 +256,20 @@ class Database:
                 return False
             exp_dt = _parse_dt(row["expires_at"])
             return bool(
-                row["owner_id"] != owner_id
+                (row["owner_id"] != owner_id or row["owner_pid"] != os.getpid())
                 and exp_dt is not None
                 and exp_dt > now_dt
                 and _is_pid_alive(int(row["owner_pid"] or 0))
             )
 
     def mark_stale_sync_runs_interrupted(self) -> int:
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
+            lease = conn.execute(
+                "SELECT owner_pid, expires_at FROM sync_leases WHERE lease_name = 'main_sync'"
+            ).fetchone()
+            if lease and (_parse_dt(lease["expires_at"]) or datetime.min) > datetime.now():
+                if _is_pid_alive(int(lease["owner_pid"] or 0)):
+                    return 0
             cur = conn.execute(
                 """
                 UPDATE sync_runs
@@ -562,7 +282,7 @@ class Database:
 
     # ---------- Settings ----------
     def get_settings(self) -> dict[str, Any]:
-        settings = dict(DEFAULT_SETTINGS)
+        settings = deepcopy(DEFAULT_SETTINGS)
         with self.connect() as conn:
             rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
             for r in rows:
@@ -593,72 +313,500 @@ class Database:
                 )
         return self.get_settings()
 
+    def complete_maintenance_cycle(self, cycle_id: str, record: dict[str, Any]) -> None:
+        """同一事务内读取和合并，避免多窗口同时确认不同周期时相互覆盖。"""
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'maintenance_completed_cycles'"
+            ).fetchone()
+            cycles = json.loads(row["value_json"]) if row else {}
+            if not isinstance(cycles, dict):
+                raise ValueError("维护周期记录格式异常，未写入")
+            cycles[cycle_id] = record
+            conn.execute(
+                """INSERT INTO app_settings (key, value_json, updated_at)
+                   VALUES ('maintenance_completed_cycles', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                       value_json = excluded.value_json, updated_at = excluded.updated_at""",
+                (json.dumps(cycles, ensure_ascii=False), _now_str()),
+            )
+
+    # ---------- Provenance Cutover, Pre-Cutover Baseline & Revision Audit (v4.6.1) ----------
+    def _get_provenance_cutover_in_conn(self, conn: sqlite3.Connection) -> str:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'provenance_cutover_date'"
+        ).fetchone()
+        if row and row["value_json"]:
+            try:
+                val = json.loads(row["value_json"])
+                if isinstance(val, str):
+                    return datetime.strptime(val, "%Y-%m-%d").date().isoformat()
+            except Exception:
+                pass
+        return PROVENANCE_CUTOVER_DATE
+
+    def get_provenance_cutover_date(self) -> str:
+        with self.connect() as conn:
+            return self._get_provenance_cutover_in_conn(conn)
+
+    def set_provenance_cutover_date(self, cutover_date: str) -> None:
+        val = datetime.strptime(str(cutover_date)[:10], "%Y-%m-%d").date().isoformat()
+        with self.connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES ('provenance_cutover_date', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(val), _now_str()),
+            )
+
+    def _should_stamp_first_seen(
+        self,
+        conn: sqlite3.Connection,
+        row_date: str | None,
+        now_iso: str,
+        cutover: str | None = None,
+    ) -> bool:
+        """
+        前瞻时点防污染门禁：
+          - 当当前日期 >= cutover 且目标记录业务日期 < cutover 时，禁止将当前时刻补造为历史 first_seen_at；
+          - 其余情况（正式前瞻日期 >= cutover，或模拟回放时钟早于 cutover 的实时写入）允许记录真实首见时间。
+        """
+        eff_cutover = cutover or self._get_provenance_cutover_in_conn(conn)
+        rd = str(row_date or "")[:10]
+        now_d = str(now_iso or "")[:10]
+        if len(rd) == 10 and len(now_d) == 10 and rd < eff_cutover and now_d >= eff_cutover:
+            return False
+        return True
+
+    @staticmethod
+    def _append_revision_logs(
+        conn: sqlite3.Connection,
+        revisions: list[tuple[str, str, str, str, str | None, str | None, str]],
+    ) -> None:
+        if not revisions:
+            return
+        conn.executemany(
+            """
+            INSERT INTO input_revision_log (
+                observed_at, table_name, record_key, field_name, old_val, new_val, source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            revisions,
+        )
+
+    def get_input_revision_logs(
+        self,
+        *,
+        table_name: str | None = None,
+        record_key: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM input_revision_log WHERE 1=1"
+        params: list[Any] = []
+        if table_name:
+            query += " AND table_name = ?"
+            params.append(table_name)
+        if record_key:
+            query += " AND record_key = ?"
+            params.append(record_key)
+        query += " ORDER BY observed_at DESC, id DESC LIMIT ?"
+        params.append(limit)
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    def count_input_revision_logs(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM input_revision_log").fetchone()
+            return int(row["cnt"] or 0) if row else 0
+
+    @staticmethod
+    def _registered_baseline(conn: sqlite3.Connection, cutover: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            """SELECT payload_json, code_hash FROM shadow_evidence_ledger
+               WHERE trade_date=? AND module_name='pre_cutover_baseline' AND record_kind='baseline_snapshot'
+               ORDER BY recorded_at ASC, rowid ASC LIMIT 1""",
+            (cutover,),
+        ).fetchone()
+        if row is None:
+            return None
+        snapshot = json.loads(row["payload_json"])
+        digest = snapshot.get("sha256") if isinstance(snapshot, dict) else None
+        if (not isinstance(digest, str) or len(digest) != 64 or digest[:16] != row["code_hash"]
+                or snapshot.get("cutover_date") != cutover):
+            raise ValueError("已登记的历史基线指纹异常")
+        return snapshot
+
+    def get_pre_cutover_baseline(self) -> dict[str, Any] | None:
+        # 不能仅凭可变的 app_settings 项证明已登记，分界日切换也不沿用旧指纹。
+        with self.connect() as conn:
+            return self._registered_baseline(conn, self._get_provenance_cutover_in_conn(conn))
+
+    def register_pre_cutover_baseline(self, cutover_date: str | None = None) -> dict[str, Any]:
+        """
+        在正式前瞻盲测开始前，对 < cutover_date 的历史基线数据计算确定性 SHA-256 指纹并幂等登记，
+        供前瞻首日（如 2026-12-15）衔接历史前日份额与既有实名锚而不补造伪时间戳。
+        """
+        with self.connect(immediate=True) as conn:
+            eff_cutover = (
+                datetime.strptime(str(cutover_date)[:10], "%Y-%m-%d").date().isoformat()
+                if cutover_date else self._get_provenance_cutover_in_conn(conn)
+            )
+            # 只追加台账是权威登记。设置项意外丢失时从台账恢复，禁止重新给已改动的历史签名。
+            existing = self._registered_baseline(conn, eff_cutover)
+            if existing is not None:
+                conn.execute(
+                    """INSERT INTO app_settings (key, value_json, updated_at)
+                       VALUES ('_provenance_baseline_snapshot', ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+                           updated_at=excluded.updated_at WHERE app_settings.value_json IS NOT excluded.value_json""",
+                    (json.dumps(existing, ensure_ascii=False), _now_str()),
+                )
+                return existing
+            now_iso = _now_bj_iso()
+            now_s = _now_str()
+            h = hashlib.sha256()
+            etf_rows = conn.execute(
+                """
+                SELECT trade_date, code, close, nav, total_shares, share_source, split_factor
+                FROM etf_daily
+                WHERE trade_date < ?
+                ORDER BY trade_date ASC, code ASC
+                """,
+                (eff_cutover,),
+            ).fetchall()
+            bm_rows = conn.execute(
+                """
+                SELECT trade_date, code, close, volume, volume_unit, data_source
+                FROM benchmark_daily
+                WHERE trade_date < ? AND code = '000300'
+                ORDER BY trade_date ASC
+                """,
+                (eff_cutover,),
+            ).fetchall()
+            hr_rows = conn.execute(
+                """
+                SELECT code, report_date, holder_rank, holder_name, hold_shares, entity_tier, published_at, pub_date_source
+                FROM etf_holdings_raw
+                WHERE published_at < ?
+                ORDER BY code ASC, report_date ASC, holder_rank ASC
+                """,
+                (eff_cutover,),
+            ).fetchall()
+
+            for tag, rows_q in (("etf", etf_rows), ("bm300", bm_rows), ("hr", hr_rows)):
+                h.update(f"[{tag}:{len(rows_q)}]\n".encode("utf-8"))
+                for rq in rows_q:
+                    h.update(
+                        json.dumps(list(rq), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    )
+                    h.update(b"\n")
+
+            snap = {
+                "cutover_date": eff_cutover,
+                "sha256": h.hexdigest(),
+                "registered_at": now_iso,
+                "counts": {
+                    "etf_daily_rows": len(etf_rows),
+                    "benchmark_000300_rows": len(bm_rows),
+                    "holdings_raw_rows": len(hr_rows),
+                },
+            }
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES ('_provenance_baseline_snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(snap, ensure_ascii=False), now_s),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO shadow_evidence_ledger (
+                    trade_date, module_name, code_hash, param_hash, record_kind,
+                    data_ready_at, earliest_next_close, computed_at, recorded_at, published_at,
+                    timestamps_proven, state, side, payload_json
+                ) VALUES (?, 'pre_cutover_baseline', ?, ?, 'baseline_snapshot', ?, ?, ?, ?, ?, 1, 'REGISTERED', NULL, ?)
+                """,
+                (
+                    eff_cutover,
+                    snap["sha256"][:16],
+                    eff_cutover,
+                    now_iso,
+                    f"{eff_cutover}T15:00:00+08:00",
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                    json.dumps(snap, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            return snap
+
     # ---------- Benchmark & ETF Daily ----------
     def upsert_benchmark_rows(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
         now = _now_str()
-        with self.connect() as conn:
-            conn.executemany(
+        dates_in = [str(r["trade_date"])[:10] for r in rows if r.get("trade_date")]
+        if not dates_in:
+            return
+        min_d, max_d = min(dates_in), max(dates_in)
+        with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in conn.execute(
                 """
-                INSERT INTO benchmark_daily (trade_date, code, name, close, pct_chg, amount, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(trade_date, code) DO UPDATE SET
-                    name = COALESCE(excluded.name, benchmark_daily.name),
-                    close = COALESCE(excluded.close, benchmark_daily.close),
-                    pct_chg = COALESCE(excluded.pct_chg, benchmark_daily.pct_chg),
-                    amount = COALESCE(excluded.amount, benchmark_daily.amount),
-                    updated_at = excluded.updated_at
+                SELECT trade_date, code, name, close, pct_chg, amount,
+                       volume, volume_unit, data_source, first_seen_at, last_revised_at
+                FROM benchmark_daily
+                WHERE trade_date >= ? AND trade_date <= ?
                 """,
-                [
+                (min_d, max_d),
+            ).fetchall():
+                existing_map[(er["trade_date"], er["code"])] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for r in rows:
+                td = str(r["trade_date"])[:10]
+                code = str(r["code"])
+                ex = existing_map.get((td, code))
+                inc_unit = str(r.get("volume_unit") or "")
+                inc_src = str(r.get("data_source") or "")
+                inc_vol = r.get("volume")
+                inc_amt = r.get("amount")
+                inc_close = r.get("close")
+                inc_pct = r.get("pct_chg")
+                inc_name = r.get("name")
+                explicit_fs = str(r.get("first_seen_at") or "").strip() or None
+                can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+
+                if ex is None:
+                    fs_val = explicit_fs or (now_iso if can_stamp else None)
+                    rev_val = None
+                    final_name = inc_name
+                    final_close = inc_close
+                    final_pct = inc_pct
+                    final_amt = inc_amt
+                    final_vol = inc_vol
+                    final_unit = inc_unit
+                    final_src = inc_src
+                else:
+                    ex_unit = str(ex.get("volume_unit") or "")
+                    if ex_unit == "sina_shares" and inc_unit != "sina_shares":
+                        # 不能将降级源收盘价、涨跌幅或量写入已核验的新浪记录。
+                        continue
+                    final_name = inc_name if inc_name is not None else ex.get("name")
+                    final_close = inc_close if inc_close is not None else ex.get("close")
+                    final_pct = inc_pct if inc_pct is not None else ex.get("pct_chg")
+                    if inc_unit and inc_unit != ex_unit:
+                        # 严禁把旧腾讯原始量（或遗留 amount）重新贴标为新浪股数。
+                        if inc_vol is None and inc_amt is None:
+                            continue
+                        final_amt, final_vol = inc_amt, inc_vol
+                        final_unit, final_src = inc_unit, inc_src
+                    else:
+                        final_amt = inc_amt if inc_amt is not None else ex.get("amount")
+                        final_vol = inc_vol if inc_vol is not None else ex.get("volume")
+                        final_unit = inc_unit or ex_unit
+                        final_src = inc_src or str(ex.get("data_source") or "")
+
+                    upgraded_to_sina = (ex_unit != "sina_shares" and final_unit == "sina_shares")
+                    vol_arrived = (
+                        ex.get("volume") is None and (final_vol is not None or (
+                            final_unit == "sina_shares" and ex.get("amount") is None and final_amt is not None
+                        ))
+                    )
+
+                    rec_key = f"{td}:{code}"
+                    row_revised = False
+                    for fname, old_v, new_v in (
+                        ("close", ex.get("close"), final_close),
+                        ("volume", ex.get("volume"), final_vol),
+                        # 仅在 amount 确实用作后备分母时单列其变更，避免与 volume 重复。
+                        ("amount", ex.get("amount") if final_vol is None else None, final_amt),
+                        ("pct_chg", ex.get("pct_chg"), final_pct),
+                        ("volume_unit", ex_unit or None, final_unit or None),
+                    ):
+                        if _vals_differ(old_v, new_v):
+                            revisions.append(
+                                (
+                                    now_iso,
+                                    "benchmark_daily",
+                                    rec_key,
+                                    fname,
+                                    _val_to_log_str(old_v),
+                                    _val_to_log_str(new_v),
+                                    "upsert_benchmark_rows",
+                                )
+                            )
+                            row_revised = True
+
+                    # 严禁对已存在的历史行用 now_iso 补填 NULL first_seen_at；
+                    # 仅在从非 sina_shares 升格为 sina_shares 或 volume 首次到达且允许打标时更新 first_seen_at
+                    if upgraded_to_sina or vol_arrived:
+                        fs_val = explicit_fs or (now_iso if can_stamp else None)
+                    elif ex.get("first_seen_at") is not None:
+                        fs_val = ex.get("first_seen_at")
+                    else:
+                        fs_val = explicit_fs  # stays None for pre-existing NULL historical rows
+
+                    rev_val = now_iso if row_revised else ex.get("last_revised_at")
+
+                existing_map[(td, code)] = {
+                    "trade_date": td,
+                    "code": code,
+                    "name": final_name,
+                    "close": final_close,
+                    "pct_chg": final_pct,
+                    "amount": final_amt,
+                    "volume": final_vol,
+                    "volume_unit": final_unit,
+                    "data_source": final_src,
+                    "first_seen_at": fs_val,
+                    "last_revised_at": rev_val,
+                }
+
+                payload_rows.append(
                     (
-                        r["trade_date"],
-                        r["code"],
-                        r.get("name"),
-                        r.get("close"),
-                        r.get("pct_chg"),
-                        r.get("amount"),
+                        td,
+                        code,
+                        final_name,
+                        final_close,
+                        final_pct,
+                        final_amt,
+                        final_vol,
+                        final_unit,
+                        final_src,
+                        fs_val,
+                        rev_val,
                         now,
                     )
-                    for r in rows
-                ],
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO benchmark_daily (
+                    trade_date, code, name, close, pct_chg, amount,
+                    volume, volume_unit, data_source, first_seen_at, last_revised_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date, code) DO UPDATE SET
+                    name = excluded.name,
+                    close = excluded.close,
+                    pct_chg = excluded.pct_chg,
+                    amount = excluded.amount,
+                    volume = excluded.volume,
+                    volume_unit = excluded.volume_unit,
+                    data_source = excluded.data_source,
+                    first_seen_at = excluded.first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
+                    updated_at = excluded.updated_at
+                """,
+                payload_rows,
             )
-        self.fill_missing_benchmark_pct_chg()
+            self._append_revision_logs(conn, revisions)
+            self._fill_missing_benchmark_pct_chg(conn)
 
     def fill_missing_benchmark_pct_chg(self) -> None:
-        """为 pct_chg 为 NULL 的基准指数首日行按库内前一日收盘价自动补算涨跌幅."""
-        with self.connect() as conn:
-            codes = [r["code"] for r in conn.execute("SELECT DISTINCT code FROM benchmark_daily").fetchall()]
-            updates: list[tuple[float, str, str]] = []
-            for code in codes:
-                series = conn.execute(
-                    "SELECT trade_date, close, pct_chg FROM benchmark_daily WHERE code = ? ORDER BY trade_date ASC",
-                    (code,),
-                ).fetchall()
-                prev_close: float | None = None
-                for row in series:
-                    c = row["close"]
-                    if row["pct_chg"] is None and prev_close and prev_close > 0 and c is not None:
-                        pct = round((float(c) - prev_close) / prev_close * 100.0, 3)
-                        updates.append((pct, row["trade_date"], code))
-                    if c is not None and float(c) > 0:
-                        prev_close = float(c)
-            if updates:
-                conn.executemany(
-                    "UPDATE benchmark_daily SET pct_chg = ? WHERE trade_date = ? AND code = ?",
-                    updates,
-                )
+        with self.connect(immediate=True) as conn:
+            self._fill_missing_benchmark_pct_chg(conn)
+
+    @staticmethod
+    def _fill_missing_benchmark_pct_chg(conn: sqlite3.Connection) -> None:
+        """与行情写入在同一事务，只查缺口及其前一条正收盘价，保持原 Python 舍入。"""
+        rows = conn.execute(
+            """SELECT b.trade_date, b.code, b.close,
+                      (SELECT p.close FROM benchmark_daily p
+                       WHERE p.code = b.code AND p.trade_date < b.trade_date AND p.close > 0
+                       ORDER BY p.trade_date DESC LIMIT 1) AS prev_close
+               FROM benchmark_daily b WHERE b.pct_chg IS NULL AND b.close IS NOT NULL"""
+        )
+        updates = []
+        for row in rows:
+            if row["prev_close"] is not None:
+                prev = float(row["prev_close"])
+                pct = round((float(row["close"]) - prev) / prev * 100.0, 3)
+                updates.append((pct, row["trade_date"], row["code"]))
+        if updates:
+            conn.executemany(
+                "UPDATE benchmark_daily SET pct_chg = ? WHERE trade_date = ? AND code = ? AND pct_chg IS NULL",
+                updates,
+            )
 
     def upsert_etf_daily_rows(self, rows: list[dict[str, Any]]) -> None:
         """
         原始行情/净值/份额/尾盘字段补丁写入：仅覆盖非 None 的原始字段，避免行情写入抹掉已拉到的净值、份额或尾盘数据。
+        同时执行 v4.6.1 防历史回填时间戳污染门禁与字段级修订审计（input_revision_log + last_revised_at）。
         派生字段（share_delta/net_flow_yi/amount_ma20/amount_ratio/flow_status/split_factor/eff_ratio/tail_ma5）
         请统一走 update_etf_derived_rows 或 publish_analysis_results，确保可显式写回 NULL。
         """
         if not rows:
             return
         now = _now_str()
-        with self.connect() as conn:
+        dates_in = [str(r["trade_date"])[:10] for r in rows if r.get("trade_date")]
+        if not dates_in:
+            return
+        min_d, max_d = min(dates_in), max(dates_in)
+        with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map = load_etf_snapshot(conn, rows, min_d, max_d, patch=False)
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for r in rows:
+                td = str(r["trade_date"])[:10]
+                code = str(r["code"])
+                ex = existing_map.get((td, code))
+                can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+                merged = merge_etf_input(ex, r, now_iso, can_stamp, revisions, patch=False)
+                existing_map[(td, code)] = merged
+                payload_rows.append(
+                    (
+                        td,
+                        code,
+                        r.get("name"),
+                        r.get("exchange"),
+                        r.get("group_id"),
+                        r.get("open"),
+                        r.get("high"),
+                        r.get("low"),
+                        r.get("close"),
+                        r.get("pct_chg"),
+                        r.get("volume"),
+                        r.get("amount"),
+                        (int(bool(r["amount_is_estimated"])) if "amount_is_estimated" in r and r["amount_is_estimated"] is not None else None),
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp") if "fhsp" in r else None,
+                        r.get("total_shares"),
+                        r.get("share_delta"),
+                        r.get("net_flow_yi"),
+                        r.get("flow_status", ""),
+                        r.get("split_factor", 1.0),
+                        r.get("eff_ratio"),
+                        r.get("amount_ma20"),
+                        r.get("amount_ratio"),
+                        r.get("tail_amount"),
+                        r.get("tail_share"),
+                        r.get("tail_ma5"),
+                        r.get("tail_ratio"),
+                        merged.get("share_source"),
+                        merged.get("first_seen_at"),
+                        merged.get("shares_first_seen_at"),
+                        merged.get("nav_first_seen_at"),
+                        merged.get("last_revised_at"),
+                        now,
+                    )
+                )
+
             conn.executemany(
                 """
                 INSERT INTO etf_daily (
@@ -667,9 +815,9 @@ class Database:
                     nav, acc_nav, nav_pct_chg, fhsp, total_shares, share_delta, net_flow_yi,
                     flow_status, split_factor, eff_ratio,
                     amount_ma20, amount_ratio, tail_amount, tail_share, tail_ma5, tail_ratio,
-                    share_source, updated_at
+                    share_source, first_seen_at, shares_first_seen_at, nav_first_seen_at, last_revised_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(trade_date, code) DO UPDATE SET
                     name = COALESCE(excluded.name, etf_daily.name),
                     exchange = COALESCE(excluded.exchange, etf_daily.exchange),
@@ -711,56 +859,68 @@ class Database:
                     tail_share = COALESCE(excluded.tail_share, etf_daily.tail_share),
                     tail_ratio = COALESCE(excluded.tail_ratio, etf_daily.tail_ratio),
                     share_source = COALESCE(excluded.share_source, etf_daily.share_source),
+                    first_seen_at = excluded.first_seen_at,
+                    shares_first_seen_at = excluded.shares_first_seen_at,
+                    nav_first_seen_at = excluded.nav_first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
                     updated_at = excluded.updated_at
                 """,
-                [
-                    (
-                        r["trade_date"],
-                        r["code"],
-                        r.get("name"),
-                        r.get("exchange"),
-                        r.get("group_id"),
-                        r.get("open"),
-                        r.get("high"),
-                        r.get("low"),
-                        r.get("close"),
-                        r.get("pct_chg"),
-                        r.get("volume"),
-                        r.get("amount"),
-                        (int(bool(r["amount_is_estimated"])) if "amount_is_estimated" in r and r["amount_is_estimated"] is not None else None),
-                        r.get("nav"),
-                        r.get("acc_nav"),
-                        r.get("nav_pct_chg"),
-                        r.get("fhsp") if "fhsp" in r else None,
-                        r.get("total_shares"),
-                        r.get("share_delta"),
-                        r.get("net_flow_yi"),
-                        r.get("flow_status", ""),
-                        r.get("split_factor", 1.0),
-                        r.get("eff_ratio"),
-                        r.get("amount_ma20"),
-                        r.get("amount_ratio"),
-                        r.get("tail_amount"),
-                        r.get("tail_share"),
-                        r.get("tail_ma5"),
-                        r.get("tail_ratio"),
-                        r.get("share_source"),
-                        now,
-                    )
-                    for r in rows
-                ],
+                payload_rows,
             )
+            self._append_revision_logs(conn, revisions)
 
     def patch_etf_daily_rows(self, rows: list[dict[str, Any]]) -> int:
         """
         仅更新 etf_daily 中已存在的有效交易日行情行（close > 0）：
         供官方 NAV、尾盘 5m 特征与沪深官方份额补充使用，绝不为非交易周末（如 12-31/06-30）、
         上市前募集期或全天停牌日插入 close=NULL 的幽灵行。
+        同步执行 v4.6.1 历史回填防污染与字段修订审计（input_revision_log + last_revised_at）。
         """
         if not rows:
             return 0
         now = _now_str()
-        with self.connect() as conn:
+        dates_in = [str(r["trade_date"])[:10] for r in rows if r.get("trade_date")]
+        if not dates_in:
+            return 0
+        min_d, max_d = min(dates_in), max(dates_in)
+        with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map = load_etf_snapshot(conn, rows, min_d, max_d, patch=True)
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            updates: list[tuple[Any, ...]] = []
+            for r in rows:
+                td = str(r["trade_date"])[:10]
+                code = str(r["code"])
+                ex = existing_map.get((td, code))
+                if ex is None:
+                    continue
+                can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+                merged = merge_etf_input(ex, r, now_iso, can_stamp, revisions, patch=True)
+                existing_map[(td, code)] = merged
+                updates.append(
+                    (
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        r.get("fhsp"),
+                        r.get("total_shares"),
+                        r.get("tail_amount"),
+                        r.get("tail_share"),
+                        r.get("tail_ratio"),
+                        merged.get("share_source"),
+                        merged.get("first_seen_at"),
+                        merged.get("shares_first_seen_at"),
+                        merged.get("nav_first_seen_at"),
+                        merged.get("last_revised_at"),
+                        now,
+                        td,
+                        code,
+                    )
+                )
+
+            if not updates:
+                return 0
             cur = conn.executemany(
                 """
                 UPDATE etf_daily SET
@@ -773,27 +933,16 @@ class Database:
                     tail_share = COALESCE(?, tail_share),
                     tail_ratio = COALESCE(?, tail_ratio),
                     share_source = COALESCE(?, share_source),
+                    first_seen_at = ?,
+                    shares_first_seen_at = ?,
+                    nav_first_seen_at = ?,
+                    last_revised_at = ?,
                     updated_at = ?
                 WHERE trade_date = ? AND code = ? AND close IS NOT NULL AND close > 0
                 """,
-                [
-                    (
-                        r.get("nav"),
-                        r.get("acc_nav"),
-                        r.get("nav_pct_chg"),
-                        r.get("fhsp") if "fhsp" in r else None,
-                        r.get("total_shares"),
-                        r.get("tail_amount"),
-                        r.get("tail_share"),
-                        r.get("tail_ratio"),
-                        r.get("share_source"),
-                        now,
-                        r["trade_date"],
-                        r["code"],
-                    )
-                    for r in rows
-                ],
+                updates,
             )
+            self._append_revision_logs(conn, revisions)
             return int(cur.rowcount or 0)
 
     def _apply_derived_updates(self, conn: sqlite3.Connection, rows: list[dict[str, Any]], now: str) -> None:
@@ -998,12 +1147,7 @@ class Database:
         """
         now = _now_str()
         with self.connect(immediate=True) as conn:
-            if lease_owner_id is not None:
-                row_l = conn.execute(
-                    "SELECT owner_id FROM sync_leases WHERE lease_name = 'main_sync'"
-                ).fetchone()
-                if row_l is None or row_l["owner_id"] != lease_owner_id:
-                    raise RuntimeError("同步租约已失效或被其他进程接管，中止发布以防覆写")
+            self._require_sync_lease(conn, lease_owner_id)
             self._apply_derived_updates(conn, derived_rows, now)
             if inventory_rows:
                 self._apply_inventory_updates(conn, inventory_rows)
@@ -1235,12 +1379,15 @@ class Database:
 
     # ---------- Announcements ----------
     def upsert_announcements(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """返回本次新入库且尚未通知的公告列表；已存在记录可补全结构化事件属性与 event_category."""
+        """返回本次新入库且尚未通知的公告列表；已存在记录可补全结构化事件属性与 event_category，并记录核心修订."""
         if not items:
             return []
         now = _now_str()
         newly_inserted: list[dict[str, Any]] = []
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
             for item in items:
                 cat = item.get("event_category") or "主体股权事件"
                 src = str(item.get("source") or "cninfo")
@@ -1255,16 +1402,23 @@ class Database:
                 )
                 is_exec_etf = int(bool(item.get("is_executed_etf", False)))
                 exists = conn.execute(
-                    "SELECT 1 FROM announcements WHERE ann_id = ?", (item["ann_id"],)
+                    """
+                    SELECT publish_date, title, target_indices_json, is_executed_etf, first_seen_at, last_revised_at
+                    FROM announcements WHERE ann_id = ?
+                    """,
+                    (item["ann_id"],),
                 ).fetchone()
                 if not exists:
+                    exp_fs = str(item.get("first_seen_at") or "").strip() or None
+                    can_stamp = self._should_stamp_first_seen(conn, item.get("publish_date"), now_iso, cutover)
+                    fs_val = exp_fs or (now_iso if can_stamp else None)
                     conn.execute(
                         """
                         INSERT INTO announcements (
                             ann_id, publish_date, title, org_name, matched_keyword, event_category,
                             source, asset_scope, action, stage, target_indices_json, is_executed_etf,
-                            url, notified, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            url, notified, first_seen_at, last_revised_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
                         """,
                         (
                             item["ann_id"],
@@ -1280,6 +1434,7 @@ class Database:
                             target_indices_json,
                             is_exec_etf,
                             item.get("url", ""),
+                            fs_val,
                             now,
                         ),
                     )
@@ -1295,7 +1450,28 @@ class Database:
                         }
                     )
                 else:
+                    row_revised = False
                     if src == "official_seed":
+                        for fname, old_v, new_v in (
+                            ("publish_date", exists["publish_date"], item["publish_date"]),
+                            ("title", exists["title"], item["title"]),
+                            ("target_indices_json", exists["target_indices_json"], target_indices_json),
+                            ("is_executed_etf", exists["is_executed_etf"], is_exec_etf),
+                        ):
+                            if _vals_differ(old_v, new_v):
+                                revisions.append(
+                                    (
+                                        now_iso,
+                                        "announcements",
+                                        str(item["ann_id"]),
+                                        fname,
+                                        _val_to_log_str(old_v),
+                                        _val_to_log_str(new_v),
+                                        "upsert_announcements",
+                                    )
+                                )
+                                row_revised = True
+                        rev_val = now_iso if row_revised else exists["last_revised_at"]
                         # 静态权威种子纠偏必须同步更新 publish_date / title / url 与显式 target_indices_json（含 '[]'），同时保留 notified
                         conn.execute(
                             """
@@ -1311,7 +1487,8 @@ class Database:
                                 stage = ?,
                                 target_indices_json = ?,
                                 is_executed_etf = ?,
-                                url = COALESCE(NULLIF(?, ''), url)
+                                url = COALESCE(NULLIF(?, ''), url),
+                                last_revised_at = ?
                             WHERE ann_id = ?
                             """,
                             (
@@ -1327,10 +1504,30 @@ class Database:
                                 target_indices_json,
                                 is_exec_etf,
                                 item.get("url", ""),
+                                rev_val,
                                 item["ann_id"],
                             ),
                         )
                     else:
+                        eff_ti = target_indices_json if target_indices_json != "[]" else exists["target_indices_json"]
+                        for fname, old_v, new_v in (
+                            ("target_indices_json", exists["target_indices_json"], eff_ti),
+                            ("is_executed_etf", exists["is_executed_etf"], is_exec_etf),
+                        ):
+                            if _vals_differ(old_v, new_v):
+                                revisions.append(
+                                    (
+                                        now_iso,
+                                        "announcements",
+                                        str(item["ann_id"]),
+                                        fname,
+                                        _val_to_log_str(old_v),
+                                        _val_to_log_str(new_v),
+                                        "upsert_announcements",
+                                    )
+                                )
+                                row_revised = True
+                        rev_val = now_iso if row_revised else exists["last_revised_at"]
                         conn.execute(
                             """
                             UPDATE announcements
@@ -1343,7 +1540,8 @@ class Database:
                                     WHEN ? != '[]' THEN ?
                                     ELSE target_indices_json
                                 END,
-                                is_executed_etf = ?
+                                is_executed_etf = ?,
+                                last_revised_at = ?
                             WHERE ann_id = ?
                             """,
                             (
@@ -1355,9 +1553,11 @@ class Database:
                                 target_indices_json,
                                 target_indices_json,
                                 is_exec_etf,
+                                rev_val,
                                 item["ann_id"],
                             ),
                         )
+            self._append_revision_logs(conn, revisions)
         return newly_inserted
 
     def mark_announcements_notified(self, ann_ids: list[str]) -> None:
@@ -1584,10 +1784,49 @@ class Database:
         return {k: round(min(0.98, v), 4) for k, v in sums.items() if v > 0}
 
     # ---------- v4.0 Holdings Raw (Rank-Keyed, Snapshot Replace) ----------
+    def apply_exact_pub_dates(self, exact_pub_by_code: dict[str, dict[str, str]]) -> int:
+        """同一事务校验 JJGG 定期披露，更新两张表并记录日期和来源的升格。"""
+        from src.fetchers.holdings_ann import is_valid_periodic_pub_date
+
+        if not exact_pub_by_code:
+            return 0
+        updated = 0
+        revisions = []
+        with self.connect(immediate=True) as conn:
+            seen = _now_bj_iso()
+            for code, by_report in exact_pub_by_code.items():
+                for rd, pub in (by_report or {}).items():
+                    if not is_valid_periodic_pub_date(rd, pub):
+                        continue
+                    for table, rank in (("etf_holdings_raw", "holder_rank"), ("etf_holder_structure", "NULL")):
+                        rows = conn.execute(
+                            f"""SELECT {rank} AS rk, published_at, pub_date_source FROM {table}
+                                WHERE code=? AND report_date=?
+                                  AND (published_at IS NOT ? OR pub_date_source IS NOT 'jjgg_exact')""",
+                            (code, rd, pub),
+                        ).fetchall()
+                        if not rows:
+                            continue
+                        for row in rows:
+                            key = f"{code}:{rd}" + (f":{row['rk']}" if row["rk"] is not None else "")
+                            for field, value in (("published_at", pub), ("pub_date_source", "jjgg_exact")):
+                                if row[field] != value:
+                                    revisions.append((seen, table, key, field, row[field], value, "jjgg_exact"))
+                        conn.execute(
+                            f"""UPDATE {table} SET published_at=?, pub_date_source='jjgg_exact', last_revised_at=?
+                                WHERE code=? AND report_date=?
+                                  AND (published_at IS NOT ? OR pub_date_source IS NOT 'jjgg_exact')""",
+                            (pub, seen, code, rd, pub),
+                        )
+                        updated += len(rows)
+            self._append_revision_logs(conn, revisions)
+        return updated
+
     def replace_holdings_raw_snapshots(self, items: list[dict[str, Any]]) -> int:
         """
         按 (code, report_date) 整份快照原子替换写入 etf_holdings_raw（单事务内先删旧快照再插新快照，
         防止修订残留旧行，且主键含 holder_rank 完整保留同名持有人如双中国人寿）。
+        v4.6.1：移除 prior_snap_min 倒填缺陷，逐 rank 保留既有 first_seen_at（含 NULL），并对核心字段变更记入 input_revision_log。
         """
         if not items:
             return 0
@@ -1599,7 +1838,21 @@ class Database:
 
         inserted = 0
         with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
             for (code, rd), snap_rows in by_snap.items():
+                prior_rows = conn.execute(
+                    """
+                    SELECT holder_rank, holder_name, hold_shares, hold_ratio,
+                           entity_tier, published_at, pub_date_source, first_seen_at, last_revised_at
+                    FROM etf_holdings_raw
+                    WHERE code = ? AND report_date = ?
+                    """,
+                    (code, rd),
+                ).fetchall()
+                prior_by_rank = {int(pr["holder_rank"]): dict(pr) for pr in prior_rows}
+                exact = {pr["published_at"] for pr in prior_rows if pr["pub_date_source"] == "jjgg_exact"}
                 conn.execute(
                     "DELETE FROM etf_holdings_raw WHERE code = ? AND report_date = ?",
                     (code, rd),
@@ -1625,35 +1878,83 @@ class Database:
                     used_ranks.add(rank_val)
                     pub = str(it.get("published_at") or "").strip() or _statutory_published_at(rd)
                     pub_src = str(it.get("pub_date_source") or "statutory_fallback")
+                    if pub_src == "statutory_fallback" and len(exact) == 1:
+                        pub, pub_src = next(iter(exact)), "jjgg_exact"
+                    h_name = str(it["holder_name"]).strip()
+                    h_shares = it.get("hold_shares")
+                    h_ratio = it.get("hold_ratio")
+                    h_tier = str(it.get("entity_tier") or "").strip()
+                    exp_fs = str(it.get("first_seen_at") or "").strip() or None
+                    prior = prior_by_rank.get(rank_val)
+                    if prior is not None:
+                        rec_key = f"{code}:{rd}:{rank_val}"
+                        row_revised = False
+                        for fname, old_v, new_v in (
+                            ("holder_name", prior.get("holder_name"), h_name),
+                            ("hold_shares", prior.get("hold_shares"), h_shares),
+                            ("hold_ratio", prior.get("hold_ratio"), h_ratio),
+                            ("entity_tier", prior.get("entity_tier") or None, h_tier or None),
+                            ("published_at", prior.get("published_at"), pub),
+                            ("pub_date_source", prior.get("pub_date_source"), pub_src),
+                        ):
+                            if (old_v is not None and new_v is None) or _vals_differ(old_v, new_v):
+                                revisions.append(
+                                    (
+                                        now_iso,
+                                        "etf_holdings_raw",
+                                        rec_key,
+                                        fname,
+                                        _val_to_log_str(old_v),
+                                        _val_to_log_str(new_v),
+                                        "replace_holdings_raw_snapshots",
+                                    )
+                                )
+                                row_revised = True
+                        first_seen = prior.get("first_seen_at") if prior.get("first_seen_at") is not None else exp_fs
+                        last_rev = now_iso if row_revised else prior.get("last_revised_at")
+                    else:
+                        can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                        first_seen = exp_fs or (now_iso if can_stamp else None)
+                        last_rev = None
                     params.append(
                         (
                             code,
                             it.get("etf_name", ""),
                             rd,
                             rank_val,
-                            str(it["holder_name"]).strip(),
+                            h_name,
                             str(it.get("holder_type") or "").strip(),
-                            it.get("hold_shares"),
-                            it.get("hold_ratio"),
-                            str(it.get("entity_tier") or "").strip(),
+                            h_shares,
+                            h_ratio,
+                            h_tier,
                             str(it.get("entity_label") or "").strip(),
                             pub,
                             pub_src,
                             str(it.get("source") or "eastmoney_top10"),
+                            first_seen,
+                            last_rev,
                             str(it.get("fetched_at") or now),
                         )
                     )
+                # 快照收缩是已有输入的删除，不应在审计中静默消失。
+                for removed in sorted(prior_by_rank.keys() - used_ranks):
+                    revisions.append((
+                        now_iso, "etf_holdings_raw", f"{code}:{rd}:{removed}", "holder_rank",
+                        json.dumps(prior_by_rank[removed], ensure_ascii=False, sort_keys=True),
+                        None, "replace_holdings_raw_snapshots",
+                    ))
                 conn.executemany(
                     """
                     INSERT INTO etf_holdings_raw (
                         code, etf_name, report_date, holder_rank, holder_name, holder_type,
                         hold_shares, hold_ratio, entity_tier, entity_label,
-                        published_at, pub_date_source, source, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        published_at, pub_date_source, source, first_seen_at, last_revised_at, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
                 inserted += len(params)
+            self._append_revision_logs(conn, revisions)
         return inserted
 
     def get_all_holdings_raw(self) -> list[dict[str, Any]]:
@@ -1765,13 +2066,110 @@ class Database:
             return 0
         now = _now_str()
         with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in conn.execute(
+                """
+                SELECT code, report_date, inst_pct, indiv_pct, internal_pct, total_shares_yi,
+                       wide_inst_shares, direct_inst_shares, reconciled_ok, published_at, pub_date_source,
+                       first_seen_at, last_revised_at
+                FROM etf_holder_structure
+                """
+            ).fetchall():
+                existing_map[(er["code"], er["report_date"])] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for it in items:
+                code = str(it["code"])
+                rd = str(it["report_date"])
+                pub = str(it.get("published_at") or _statutory_published_at(rd))
+                exp_fs = str(it.get("first_seen_at") or "").strip() or None
+                inst_inc = int(it["inst_includes_internal"]) if it.get("inst_includes_internal") is not None else -1
+                rec_ok = int(it.get("reconciled_ok", -1))
+                ex = existing_map.get((code, rd))
+                pub_src = str(it.get("pub_date_source") or "statutory_fallback")
+                if ex and ex.get("pub_date_source") == "jjgg_exact" and pub_src == "statutory_fallback":
+                    pub, pub_src = ex["published_at"], "jjgg_exact"
+                if ex is None:
+                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                    fs_val = exp_fs or (now_iso if can_stamp else None)
+                    rev_val = None
+                else:
+                    rec_key = f"{code}:{rd}"
+                    row_revised = False
+                    for fname, old_v, new_v in (
+                        ("inst_pct", ex.get("inst_pct"), it.get("inst_pct")),
+                        ("indiv_pct", ex.get("indiv_pct"), it.get("indiv_pct")),
+                        ("internal_pct", ex.get("internal_pct"), it.get("internal_pct")),
+                        ("total_shares_yi", ex.get("total_shares_yi"), it.get("total_shares_yi")),
+                        ("wide_inst_shares", ex.get("wide_inst_shares"), it.get("wide_inst_shares")),
+                        ("direct_inst_shares", ex.get("direct_inst_shares"), it.get("direct_inst_shares")),
+                        ("reconciled_ok", ex.get("reconciled_ok"), rec_ok),
+                        ("published_at", ex.get("published_at"), pub),
+                        ("pub_date_source", ex.get("pub_date_source"), pub_src),
+                    ):
+                        if (old_v is not None and new_v is None) or _vals_differ(old_v, new_v):
+                            revisions.append(
+                                (
+                                    now_iso,
+                                    "etf_holder_structure",
+                                    rec_key,
+                                    fname,
+                                    _val_to_log_str(old_v),
+                                    _val_to_log_str(new_v),
+                                    "upsert_holder_structure",
+                                )
+                            )
+                            row_revised = True
+                    fs_val = ex.get("first_seen_at") if ex.get("first_seen_at") is not None else exp_fs
+                    rev_val = now_iso if row_revised else ex.get("last_revised_at")
+
+                existing_map[(code, rd)] = {
+                    "code": code,
+                    "report_date": rd,
+                    "inst_pct": it.get("inst_pct"),
+                    "indiv_pct": it.get("indiv_pct"),
+                    "internal_pct": it.get("internal_pct"),
+                    "total_shares_yi": it.get("total_shares_yi"),
+                    "wide_inst_shares": it.get("wide_inst_shares"),
+                    "direct_inst_shares": it.get("direct_inst_shares"),
+                    "reconciled_ok": rec_ok,
+                    "published_at": pub,
+                    "pub_date_source": pub_src,
+                    "first_seen_at": fs_val,
+                    "last_revised_at": rev_val,
+                }
+
+                payload_rows.append(
+                    (
+                        code,
+                        rd,
+                        it.get("inst_pct"),
+                        it.get("indiv_pct"),
+                        it.get("internal_pct"),
+                        it.get("total_shares_yi"),
+                        inst_inc,
+                        it.get("wide_inst_shares"),
+                        it.get("direct_inst_shares"),
+                        rec_ok,
+                        pub,
+                        pub_src,
+                        str(it.get("source") or "eastmoney_cyrjg"),
+                        fs_val,
+                        rev_val,
+                        str(it.get("fetched_at") or now),
+                    )
+                )
+
             conn.executemany(
                 """
                 INSERT INTO etf_holder_structure (
                     code, report_date, inst_pct, indiv_pct, internal_pct, total_shares_yi,
                     inst_includes_internal, wide_inst_shares, direct_inst_shares, reconciled_ok,
-                    published_at, pub_date_source, source, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    published_at, pub_date_source, source, first_seen_at, last_revised_at, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code, report_date) DO UPDATE SET
                     inst_pct = excluded.inst_pct,
                     indiv_pct = excluded.indiv_pct,
@@ -1784,28 +2182,13 @@ class Database:
                     published_at = excluded.published_at,
                     pub_date_source = excluded.pub_date_source,
                     source = excluded.source,
+                    first_seen_at = excluded.first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
                     fetched_at = excluded.fetched_at
                 """,
-                [
-                    (
-                        str(it["code"]),
-                        str(it["report_date"]),
-                        it.get("inst_pct"),
-                        it.get("indiv_pct"),
-                        it.get("internal_pct"),
-                        it.get("total_shares_yi"),
-                        int(it["inst_includes_internal"]) if it.get("inst_includes_internal") is not None else -1,
-                        it.get("wide_inst_shares"),
-                        it.get("direct_inst_shares"),
-                        int(it.get("reconciled_ok", -1)),
-                        str(it.get("published_at") or _statutory_published_at(str(it["report_date"]))),
-                        str(it.get("pub_date_source") or "statutory_fallback"),
-                        str(it.get("source") or "eastmoney_cyrjg"),
-                        str(it.get("fetched_at") or now),
-                    )
-                    for it in items
-                ],
+                payload_rows,
             )
+            self._append_revision_logs(conn, revisions)
         return len(items)
 
     def get_all_holder_structure(self) -> list[dict[str, Any]]:
@@ -1891,15 +2274,30 @@ class Database:
         body: str,
         stale_seconds: int = 300,
     ) -> bool:
+        """保留原布尔契约，新调用方使用 claim_notification_attempt 绑定回执。"""
+        return self.claim_notification_attempt(
+            dedup_key, channel, trade_date, stage, title, body, stale_seconds
+        ) is not None
+
+    def claim_notification_attempt(
+        self,
+        dedup_key: str,
+        channel: str,
+        trade_date: str,
+        stage: str,
+        title: str,
+        body: str,
+        stale_seconds: int = 300,
+    ) -> int | None:
         """
         原子认领单通道发送权（跨进程+并发安全）：
-        - 若该 (dedup_key, channel) 已 status='sent'，返回 False（绝不重复发）；
-        - 若正在发送且未超过 stale_seconds，返回 False（防并发双发）；
+        - 若该 (dedup_key, channel) 已 status='sent'，返回 None（绝不重复发）；
+        - 若正在发送且未超过 stale_seconds，返回 None（防并发双发）；
         - 若尚未发送或上次 failed，认领并标记 status='sending'，允许重试！
         """
-        now_dt = datetime.now()
-        now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         with self.connect(immediate=True) as conn:
+            now_dt = datetime.now()
+            now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
             row = conn.execute(
                 "SELECT status, attempts, claimed_at FROM notification_outbox WHERE dedup_key = ? AND channel = ?",
                 (dedup_key, channel),
@@ -1907,11 +2305,11 @@ class Database:
             if row is not None:
                 st = row["status"]
                 if st == "sent":
-                    return False
+                    return None
                 if st == "sending":
                     c_dt = _parse_dt(row["claimed_at"])
                     if c_dt is not None and (now_dt - c_dt).total_seconds() < stale_seconds:
-                        return False
+                        return None
                 attempts = int(row["attempts"] or 0) + 1
                 conn.execute(
                     """
@@ -1922,7 +2320,7 @@ class Database:
                     """,
                     (attempts, now_s, now_s, trade_date, stage, title, body, dedup_key, channel),
                 )
-                return True
+                return attempts
 
             conn.execute(
                 """
@@ -1933,7 +2331,7 @@ class Database:
                 """,
                 (dedup_key, channel, trade_date, stage, title, body, now_s, now_s),
             )
-            return True
+            return 1
 
     def complete_notification_channel(
         self,
@@ -1945,9 +2343,20 @@ class Database:
         stage: str = "",
         title: str = "",
         body: str = "",
+        *,
+        attempt: int | None = None,
     ) -> None:
         now_s = _now_str()
         with self.connect(immediate=True) as conn:
+            claim = conn.execute(
+                "SELECT status, attempts FROM notification_outbox WHERE dedup_key = ? AND channel = ?",
+                (dedup_key, channel),
+            ).fetchone()
+            # 发送超时后另一进程可能已取得新一轮发送权，旧回调绝不能推进或回退新状态。
+            if claim is None or claim["status"] != "sending":
+                return
+            if attempt is not None and claim["attempts"] != attempt:
+                return
             if ok:
                 conn.execute(
                     """
@@ -2138,13 +2547,92 @@ class Database:
             return 0
         now = _now_str()
         with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in conn.execute(
+                """
+                SELECT code, report_date, period_creation_yi, period_redemption_yi,
+                       end_shares_yi, published_at, first_seen_at, last_revised_at
+                FROM etf_gross_flows
+                """
+            ).fetchall():
+                existing_map[(er["code"], er["report_date"])] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for it in items:
+                code = str(it["code"])
+                rd = str(it["report_date"])
+                pub = str(it.get("published_at") or _statutory_published_at(rd))
+                exp_fs = str(it.get("first_seen_at") or "").strip() or None
+                ex = existing_map.get((code, rd))
+                if ex is None:
+                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                    fs_val = exp_fs or (now_iso if can_stamp else None)
+                    rev_val = None
+                else:
+                    rec_key = f"{code}:{rd}"
+                    row_revised = False
+                    for fname, old_v, new_v in (
+                        ("period_creation_yi", ex.get("period_creation_yi"), it.get("period_creation_yi")),
+                        ("period_redemption_yi", ex.get("period_redemption_yi"), it.get("period_redemption_yi")),
+                        ("end_shares_yi", ex.get("end_shares_yi"), it.get("end_shares_yi")),
+                        ("published_at", ex.get("published_at"), pub),
+                    ):
+                        if (old_v is not None and new_v is None) or _vals_differ(old_v, new_v):
+                            revisions.append(
+                                (
+                                    now_iso,
+                                    "etf_gross_flows",
+                                    rec_key,
+                                    fname,
+                                    _val_to_log_str(old_v),
+                                    _val_to_log_str(new_v),
+                                    "upsert_gross_flows",
+                                )
+                            )
+                            row_revised = True
+                    fs_val = ex.get("first_seen_at") if ex.get("first_seen_at") is not None else exp_fs
+                    rev_val = now_iso if row_revised else ex.get("last_revised_at")
+
+                existing_map[(code, rd)] = {
+                    "code": code,
+                    "report_date": rd,
+                    "period_creation_yi": it.get("period_creation_yi"),
+                    "period_redemption_yi": it.get("period_redemption_yi"),
+                    "end_shares_yi": it.get("end_shares_yi"),
+                    "published_at": pub,
+                    "first_seen_at": fs_val,
+                    "last_revised_at": rev_val,
+                }
+
+                payload_rows.append(
+                    (
+                        code,
+                        rd,
+                        it.get("period_creation_yi"),
+                        it.get("period_redemption_yi"),
+                        it.get("end_shares_yi"),
+                        it.get("end_nav_yi"),
+                        it.get("nav_chg_pct"),
+                        it.get("offset_ratio"),
+                        int(it.get("reconciled_ok", -1)),
+                        pub,
+                        str(it.get("source") or "eastmoney_gmbd"),
+                        fs_val,
+                        rev_val,
+                        now,
+                    )
+                )
+
             conn.executemany(
                 """
                 INSERT INTO etf_gross_flows (
                     code, report_date, period_creation_yi, period_redemption_yi,
                     end_shares_yi, end_nav_yi, nav_chg_pct, offset_ratio,
-                    reconciled_ok, published_at, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reconciled_ok, published_at, source, first_seen_at, last_revised_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code, report_date) DO UPDATE SET
                     period_creation_yi = excluded.period_creation_yi,
                     period_redemption_yi = excluded.period_redemption_yi,
@@ -2155,26 +2643,13 @@ class Database:
                     reconciled_ok = excluded.reconciled_ok,
                     published_at = excluded.published_at,
                     source = excluded.source,
+                    first_seen_at = excluded.first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
                     updated_at = excluded.updated_at
                 """,
-                [
-                    (
-                        str(it["code"]),
-                        str(it["report_date"]),
-                        it.get("period_creation_yi"),
-                        it.get("period_redemption_yi"),
-                        it.get("end_shares_yi"),
-                        it.get("end_nav_yi"),
-                        it.get("nav_chg_pct"),
-                        it.get("offset_ratio"),
-                        int(it.get("reconciled_ok", -1)),
-                        str(it.get("published_at") or _statutory_published_at(str(it["report_date"]))),
-                        str(it.get("source") or "eastmoney_gmbd"),
-                        now,
-                    )
-                    for it in items
-                ],
+                payload_rows,
             )
+            self._append_revision_logs(conn, revisions)
         return len(items)
 
     def get_latest_gross_flows_by_code(self) -> dict[str, dict[str, Any]]:
@@ -2205,31 +2680,76 @@ class Database:
         if not rows:
             return 0
         now = _now_str()
+        dates_in = [str(r["trade_date"])[:10] for r in rows if r.get("trade_date")]
+        if not dates_in:
+            return 0
+        min_d, max_d = min(dates_in), max(dates_in)
         with self.connect(immediate=True) as conn:
-            conn.executemany(
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in conn.execute(
                 """
-                INSERT INTO control_etf_daily (
-                    trade_date, code, name, exchange, group_id, exact_index,
-                    nav, acc_nav, nav_pct_chg, fhsp, total_shares,
-                    share_delta, net_flow_yi, flow_status, split_factor, share_source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(trade_date, code) DO UPDATE SET
-                    name = COALESCE(excluded.name, control_etf_daily.name),
-                    exchange = COALESCE(excluded.exchange, control_etf_daily.exchange),
-                    group_id = COALESCE(excluded.group_id, control_etf_daily.group_id),
-                    exact_index = COALESCE(excluded.exact_index, control_etf_daily.exact_index),
-                    nav = COALESCE(excluded.nav, control_etf_daily.nav),
-                    acc_nav = COALESCE(excluded.acc_nav, control_etf_daily.acc_nav),
-                    nav_pct_chg = COALESCE(excluded.nav_pct_chg, control_etf_daily.nav_pct_chg),
-                    fhsp = COALESCE(excluded.fhsp, control_etf_daily.fhsp),
-                    total_shares = COALESCE(excluded.total_shares, control_etf_daily.total_shares),
-                    share_source = COALESCE(excluded.share_source, control_etf_daily.share_source),
-                    updated_at = excluded.updated_at
+                SELECT trade_date, code, nav, fhsp, total_shares, share_source, first_seen_at, last_revised_at
+                FROM control_etf_daily
+                WHERE trade_date >= ? AND trade_date <= ?
                 """,
-                [
+                (min_d, max_d),
+            ).fetchall():
+                existing_map[(er["trade_date"], er["code"])] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for r in rows:
+                td = str(r["trade_date"])[:10]
+                code = str(r["code"])
+                ex = existing_map.get((td, code))
+                share_source = resolve_share_source(ex or {}, r)
+                exp_fs = str(r.get("first_seen_at") or "").strip() or None
+                can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+                if ex is None:
+                    fs_val = exp_fs or (now_iso if can_stamp else None)
+                    rev_val = None
+                else:
+                    rec_key = f"{td}:{code}"
+                    row_revised = False
+                    for fname, old_v, new_v in (
+                        ("nav", ex.get("nav"), r.get("nav")),
+                        ("total_shares", ex.get("total_shares"), r.get("total_shares")),
+                        ("share_source", ex.get("share_source"), share_source),
+                        ("fhsp", ex.get("fhsp"), r.get("fhsp")),
+                    ):
+                        if new_v is not None and _vals_differ(old_v, new_v):
+                            revisions.append(
+                                (
+                                    now_iso,
+                                    "control_etf_daily",
+                                    rec_key,
+                                    fname,
+                                    _val_to_log_str(old_v),
+                                    _val_to_log_str(new_v),
+                                    "upsert_control_etf_daily",
+                                )
+                            )
+                            row_revised = True
+                    fs_val = ex.get("first_seen_at") if ex.get("first_seen_at") is not None else exp_fs
+                    rev_val = now_iso if row_revised else ex.get("last_revised_at")
+
+                existing_map[(td, code)] = {
+                    "trade_date": td,
+                    "code": code,
+                    "nav": r.get("nav") if r.get("nav") is not None else (ex.get("nav") if ex else None),
+                    "total_shares": r.get("total_shares") if r.get("total_shares") is not None else (ex.get("total_shares") if ex else None),
+                    "share_source": share_source,
+                    "fhsp": r.get("fhsp") if r.get("fhsp") is not None else (ex.get("fhsp") if ex else None),
+                    "first_seen_at": fs_val,
+                    "last_revised_at": rev_val,
+                }
+
+                payload_rows.append(
                     (
-                        r["trade_date"],
-                        r["code"],
+                        td,
+                        code,
                         r.get("name"),
                         r.get("exchange"),
                         r.get("group_id"),
@@ -2243,19 +2763,110 @@ class Database:
                         r.get("net_flow_yi"),
                         r.get("flow_status", ""),
                         r.get("split_factor", 1.0),
-                        r.get("share_source"),
+                        share_source,
+                        fs_val,
+                        rev_val,
                         now,
                     )
-                    for r in rows
-                ],
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO control_etf_daily (
+                    trade_date, code, name, exchange, group_id, exact_index,
+                    nav, acc_nav, nav_pct_chg, fhsp, total_shares,
+                    share_delta, net_flow_yi, flow_status, split_factor, share_source,
+                    first_seen_at, last_revised_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date, code) DO UPDATE SET
+                    name = COALESCE(excluded.name, control_etf_daily.name),
+                    exchange = COALESCE(excluded.exchange, control_etf_daily.exchange),
+                    group_id = COALESCE(excluded.group_id, control_etf_daily.group_id),
+                    exact_index = COALESCE(excluded.exact_index, control_etf_daily.exact_index),
+                    nav = COALESCE(excluded.nav, control_etf_daily.nav),
+                    acc_nav = COALESCE(excluded.acc_nav, control_etf_daily.acc_nav),
+                    nav_pct_chg = COALESCE(excluded.nav_pct_chg, control_etf_daily.nav_pct_chg),
+                    fhsp = COALESCE(excluded.fhsp, control_etf_daily.fhsp),
+                    total_shares = COALESCE(excluded.total_shares, control_etf_daily.total_shares),
+                    share_source = COALESCE(excluded.share_source, control_etf_daily.share_source),
+                    first_seen_at = excluded.first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
+                    updated_at = excluded.updated_at
+                """,
+                payload_rows,
             )
+            self._append_revision_logs(conn, revisions)
         return len(rows)
 
     def patch_control_etf_nav(self, rows: list[dict[str, Any]]) -> int:
         if not rows:
             return 0
         now = _now_str()
+        dates_in = [str(r["trade_date"])[:10] for r in rows if r.get("trade_date")]
+        if not dates_in:
+            return 0
+        min_d, max_d = min(dates_in), max(dates_in)
         with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            existing_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in conn.execute(
+                """
+                SELECT trade_date, code, nav, fhsp, last_revised_at
+                FROM control_etf_daily
+                WHERE trade_date >= ? AND trade_date <= ?
+                """,
+                (min_d, max_d),
+            ).fetchall():
+                existing_map[(er["trade_date"], er["code"])] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            updates: list[tuple[Any, ...]] = []
+            for r in rows:
+                td = str(r["trade_date"])[:10]
+                code = str(r["code"])
+                ex = existing_map.get((td, code))
+                if ex is None:
+                    continue
+                inc_fhsp = r.get("fhsp") if "fhsp" in r else None
+                rec_key = f"{td}:{code}"
+                row_revised = False
+                for fname, old_v, new_v in (
+                    ("nav", ex.get("nav"), r.get("nav")),
+                    ("fhsp", ex.get("fhsp"), inc_fhsp),
+                ):
+                    if new_v is not None and _vals_differ(old_v, new_v):
+                        revisions.append(
+                            (
+                                now_iso,
+                                "control_etf_daily",
+                                rec_key,
+                                fname,
+                                _val_to_log_str(old_v),
+                                _val_to_log_str(new_v),
+                                "patch_control_etf_nav",
+                            )
+                        )
+                        row_revised = True
+                rev_val = now_iso if row_revised else ex.get("last_revised_at")
+                if r.get("nav") is not None:
+                    ex["nav"] = r.get("nav")
+                if inc_fhsp is not None:
+                    ex["fhsp"] = inc_fhsp
+                ex["last_revised_at"] = rev_val
+                updates.append(
+                    (
+                        r.get("nav"),
+                        r.get("acc_nav"),
+                        r.get("nav_pct_chg"),
+                        inc_fhsp,
+                        rev_val,
+                        now,
+                        td,
+                        code,
+                    )
+                )
+            if not updates:
+                return 0
             cur = conn.executemany(
                 """
                 UPDATE control_etf_daily SET
@@ -2263,22 +2874,13 @@ class Database:
                     acc_nav = COALESCE(?, acc_nav),
                     nav_pct_chg = COALESCE(?, nav_pct_chg),
                     fhsp = COALESCE(?, fhsp),
+                    last_revised_at = ?,
                     updated_at = ?
                 WHERE trade_date = ? AND code = ?
                 """,
-                [
-                    (
-                        r.get("nav"),
-                        r.get("acc_nav"),
-                        r.get("nav_pct_chg"),
-                        r.get("fhsp") if "fhsp" in r else None,
-                        now,
-                        r["trade_date"],
-                        r["code"],
-                    )
-                    for r in rows
-                ],
+                updates,
             )
+            self._append_revision_logs(conn, revisions)
             return int(cur.rowcount or 0)
 
     def get_all_control_etf_daily(
@@ -2301,13 +2903,93 @@ class Database:
         if not items:
             return 0
         now = _now_str()
+        ev_ids = [str(it["event_id"]) for it in items if it.get("event_id")]
         with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            existing_map: dict[str, dict[str, Any]] = {}
+            if ev_ids:
+                # SQLite IN 子句分批查询避免超过参数上限
+                for idx in range(0, len(ev_ids), 500):
+                    chunk = ev_ids[idx : idx + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for er in conn.execute(
+                        f"SELECT event_id, event_date, published_at, payload_json, first_seen_at, last_revised_at FROM etf_aux_events WHERE event_id IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        existing_map[er["event_id"]] = dict(er)
+
+            revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
+            payload_rows: list[tuple[Any, ...]] = []
+            for it in items:
+                eid = str(it["event_id"])
+                ed = str(it["event_date"])
+                pub = str(it.get("published_at") or ed)
+                p_json = (
+                    it["payload_json"]
+                    if isinstance(it.get("payload_json"), str)
+                    else json.dumps(it.get("payload") or {}, ensure_ascii=False)
+                )
+                exp_fs = str(it.get("first_seen_at") or "").strip() or None
+                ex = existing_map.get(eid)
+                if ex is None:
+                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                    fs_val = exp_fs or (now_iso if can_stamp else None)
+                    rev_val = None
+                else:
+                    row_revised = False
+                    for fname, old_v, new_v in (
+                        ("event_date", ex.get("event_date"), ed),
+                        ("published_at", ex.get("published_at"), pub),
+                        ("payload_json", ex.get("payload_json"), p_json),
+                    ):
+                        if _vals_differ(old_v, new_v):
+                            revisions.append(
+                                (
+                                    now_iso,
+                                    "etf_aux_events",
+                                    eid,
+                                    fname,
+                                    _val_to_log_str(old_v),
+                                    _val_to_log_str(new_v),
+                                    "upsert_aux_events",
+                                )
+                            )
+                            row_revised = True
+                    fs_val = ex.get("first_seen_at") if ex.get("first_seen_at") is not None else exp_fs
+                    rev_val = now_iso if row_revised else ex.get("last_revised_at")
+
+                existing_map[eid] = {
+                    "event_id": eid,
+                    "event_date": ed,
+                    "published_at": pub,
+                    "payload_json": p_json,
+                    "first_seen_at": fs_val,
+                    "last_revised_at": rev_val,
+                }
+
+                payload_rows.append(
+                    (
+                        eid,
+                        str(it["event_type"]),
+                        str(it.get("code") or ""),
+                        ed,
+                        pub,
+                        str(it.get("title") or ""),
+                        p_json,
+                        str(it.get("source") or ""),
+                        fs_val,
+                        rev_val,
+                        now,
+                    )
+                )
+
             conn.executemany(
                 """
                 INSERT INTO etf_aux_events (
                     event_id, event_type, code, event_date, published_at,
-                    title, payload_json, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, payload_json, source, first_seen_at, last_revised_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(event_id) DO UPDATE SET
                     event_type = excluded.event_type,
                     code = excluded.code,
@@ -2316,27 +2998,13 @@ class Database:
                     title = excluded.title,
                     payload_json = excluded.payload_json,
                     source = excluded.source,
+                    first_seen_at = excluded.first_seen_at,
+                    last_revised_at = excluded.last_revised_at,
                     updated_at = excluded.updated_at
                 """,
-                [
-                    (
-                        str(it["event_id"]),
-                        str(it["event_type"]),
-                        str(it.get("code") or ""),
-                        str(it["event_date"]),
-                        str(it.get("published_at") or it["event_date"]),
-                        str(it.get("title") or ""),
-                        (
-                            it["payload_json"]
-                            if isinstance(it.get("payload_json"), str)
-                            else json.dumps(it.get("payload") or {}, ensure_ascii=False)
-                        ),
-                        str(it.get("source") or ""),
-                        now,
-                    )
-                    for it in items
-                ],
+                payload_rows,
             )
+            self._append_revision_logs(conn, revisions)
         return len(items)
 
     def get_aux_events(
@@ -2373,3 +3041,159 @@ class Database:
                     d["payload"] = {}
                 out.append(d)
             return out
+
+    # ---------- v4.6.1 Append-Only Shadow Evidence Ledger (Zero Feedback, Freeze-Once, Immutability Triggered) ----------
+    def append_shadow_ledger_entries(
+        self, entries: list[dict[str, Any]], *, lease_owner_id: str | None = None
+    ) -> int:
+        """
+        严格只追加（INSERT OR IGNORE）影子观察台账（配合 SQLite BEFORE UPDATE / BEFORE DELETE 触发器）：
+          - 主键 (trade_date, module_name, code_hash, param_hash, record_kind) 命中已定格记录时直接忽略，永不覆写；
+          - 支持 historical_replay / prospective_frozen / late_arrival / revision_audit / prospective_audit 分类分账；
+          - 返回本次新写入的定格/审计条数。
+        """
+        if not entries:
+            return 0
+        inserted = 0
+        with self.connect(immediate=True) as conn:
+            now_iso = _now_bj_iso()
+            self._require_sync_lease(conn, lease_owner_id)
+            cutover = self._get_provenance_cutover_in_conn(conn)
+            for e in entries:
+                payload_obj = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+                payload_val = e.get("payload_json")
+                if not isinstance(payload_val, str):
+                    payload_val = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+                rec_kind = str(e.get("record_kind") or "prospective_frozen")
+                if rec_kind in ("prospective_frozen", "late_arrival") and str(e["trade_date"]) < cutover:
+                    rec_kind = "historical_replay"
+                if rec_kind in ("prospective_frozen", "late_arrival", "historical_replay", "prospective_audit"):
+                    # 前置查询和实际插入之间可能有其它进程或新版代码完成定格。
+                    # 实际写锁内重核，允许后到资料补充 audit，禁止第二个权威结论。
+                    frozen = conn.execute(
+                        """SELECT 1 FROM shadow_evidence_ledger
+                           WHERE trade_date = ? AND module_name = ?
+                             AND record_kind IN ('prospective_frozen', 'late_arrival', 'historical_replay')
+                           LIMIT 1""",
+                        (str(e["trade_date"]), str(e["module_name"])),
+                    ).fetchone()
+                    if frozen is not None:
+                        continue
+                rec_at = str(e.get("recorded_at") or now_iso)
+                comp_at = str(e.get("computed_at") or rec_at)
+                pub_at = str(e.get("published_at") or rec_at)
+                proof = e.get("timestamps_proven")
+                if proof is None:
+                    proof = payload_obj.get("timestamps_proven")
+                ts_proven = int(proof is True or (type(proof) is int and proof == 1))
+                if rec_kind in ("prospective_frozen", "late_arrival"):
+                    _validate_frozen_observation(e, rec_kind, ts_proven, rec_at, comp_at, pub_at)
+                elif rec_kind == "historical_replay" and str(e["trade_date"]) >= cutover:
+                    raise ValueError("前瞻日期不能按历史回放占用定格位置")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO shadow_evidence_ledger (
+                        trade_date, module_name, code_hash, param_hash, record_kind,
+                        data_ready_at, earliest_next_close, computed_at, recorded_at, published_at,
+                        timestamps_proven, state, side, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(e["trade_date"]),
+                        str(e["module_name"]),
+                        str(e["code_hash"]),
+                        str(e["param_hash"]),
+                        rec_kind,
+                        e.get("data_ready_at"),
+                        str(e["earliest_next_close"]),
+                        comp_at,
+                        rec_at,
+                        pub_at,
+                        ts_proven,
+                        str(e["state"]),
+                        e.get("side"),
+                        payload_val,
+                    ),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    inserted += int(cur.rowcount)
+        return inserted
+
+    def get_shadow_ledger_entries(
+        self,
+        *,
+        module_name: str | None = None,
+        record_kind: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int | None = 200,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM shadow_evidence_ledger WHERE 1=1"
+        params: list[Any] = []
+        if module_name:
+            query += " AND module_name = ?"
+            params.append(module_name)
+        if record_kind:
+            query += " AND record_kind = ?"
+            params.append(record_kind)
+        if start_date:
+            query += " AND trade_date >= ?"
+            params.append(start_date)
+        if end_date:
+            query += " AND trade_date <= ?"
+            params.append(end_date)
+        query += " ORDER BY trade_date DESC, recorded_at ASC, rowid ASC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["timestamps_proven"] = bool(d.get("timestamps_proven"))
+                raw_p = d.pop("payload_json", "{}")
+                try:
+                    d["payload"] = json.loads(raw_p) if raw_p else {}
+                except Exception:
+                    d["payload"] = {}
+                out.append(d)
+            return out
+
+    def get_shadow_ledger_summary(self) -> dict[str, Any]:
+        """汇总影子台账各 record_kind 与 module_name 计数（供 /api/shadow-ledger 审计）."""
+        with self.connect() as conn:
+            by_kind = {
+                str(r["record_kind"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT record_kind, COUNT(*) AS cnt FROM shadow_evidence_ledger GROUP BY record_kind"
+                ).fetchall()
+            }
+            by_module = {
+                str(r["module_name"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT module_name, COUNT(*) AS cnt FROM shadow_evidence_ledger GROUP BY module_name"
+                ).fetchall()
+            }
+            total = sum(by_kind.values())
+        return {
+            "total": total,
+            "counts_by_kind": by_kind,
+            "counts_by_module": by_module,
+        }
+
+    def get_recent_split_events(self, since_date: str) -> list[dict[str, Any]]:
+        """返回 since_date 及之后的拆合份日线记录（供定期维护提醒检测未登记的非整数折算）."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT code, trade_date, split_factor, flow_status
+                FROM etf_daily
+                WHERE trade_date >= ?
+                  AND flow_status IN ('split', 'split_adjusted')
+                  AND split_factor IS NOT NULL
+                ORDER BY trade_date DESC, code ASC
+                """,
+                (since_date,),
+            ).fetchall()
+            return [dict(r) for r in rows]

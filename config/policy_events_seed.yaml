@@ -68,7 +68,7 @@ events:
     action: "增持"
     stage: "已执行"
     is_executed_etf: true
-    target_indices: ["932039"]
+    target_indices: []
     event_category: "ETF/基金增持"
     url: "https://www.crhc.cn/"
     note: "2024年6月19日国新投资公告认购港股通央企红利ETF（属港股主题，绝不背书A股宽基主池）"

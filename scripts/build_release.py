@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -15,28 +17,28 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from src.icon_gen import ensure_ico_file
+from src.icon_gen import create_app_image
 
 
 USAGE_TXT = """================================================================
-  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.5.0) · Win11 免安装便携版
+  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.6.1) · Win11 免安装便携版
 ================================================================
 
 【快速上手】
 1. 请先将整个压缩包完整解压到一个固定英文/中文目录（例如 D:\\GJDJK），
    切勿在压缩包预览窗口里直接双击运行！
 2. 双击「GJDJK.exe」即可打开独立桌面看板（无需安装 Python）：
-   - 首次运行会自动回填近 5 年（1,250 个交易日）历史行情、官方净值与沪深官方份额（约 2 分钟）；
+   - 首次运行会自动回填近 5 年（1,250 个交易日）历史行情、官方净值与沪深官方份额（耗时随数据源及网络变化）；
    - 点击右上角 × 关闭窗口即彻底退出，零后台常驻、不占内存。
 3. 推荐开启每晚 22:30 自动盘后巡检（二选一）：
    - 方式 A：双击本目录的「开启晚间自动巡检.bat」；
    - 方式 B：打开 GJDJK.exe → 左侧「提醒与设置」→ 开启每日定时巡检并保存。
-   （每晚 22:30 交易所公布官方份额后静默核实几秒即退出；若当晚关机错过，
+   （定时巡检按当时可得数据执行，次日收盘前的副核预览不能作为正式入账；若当晚关机错过，
     下次开机联网后自动补跑；仅在有核实异动或接口异常时弹大号提醒卡片。）
 
 【个人数据与升级】
 - 所有历史数据与个人复盘笔记均保存在本目录的 data\\gjdjk.db 中；
-- 升级新版本时，只需保留旧版的 data\\gjdjk.db 覆盖到新目录即可无缝延续。
+- 升级新版本时，请先退出并停掉计划任务，完整备份 data 目录后迁移整个目录，勿漏掉 WAL 文件。
 - 如需自定义宽基监控池或官方事件种子，可编辑本目录的 config\\watchlist.yaml 与 config\\policy_events_seed.yaml。
 
 【免责声明】
@@ -55,22 +57,31 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_release(version: str) -> Path:
-    ver = version.strip() or "v4.5.0"
-    ico_path = ensure_ico_file()
+CONFIG_FILES = ("watchlist.yaml", "policy_events_seed.yaml", "a_share_holidays.yaml")
+DOC_FILES = ("PROSPECTIVE_EVAL_PROTOCOL.md", "AGENT_MAINTENANCE_RUNBOOK.md")
 
-    dist_dir = ROOT_DIR / "dist"
-    build_dir = ROOT_DIR / "build"
-    pkg_name = f"ashare-national-team-radar-{ver}-win64"
-    raw_out = dist_dir / "GJDJK"
-    pkg_dir = dist_dir / pkg_name
-    zip_path = dist_dir / f"{pkg_name}.zip"
 
-    for p in (raw_out, pkg_dir):
-        if p.exists():
-            shutil.rmtree(p)
-    if zip_path.exists():
-        zip_path.unlink()
+def _source_hashes() -> dict[str, str]:
+    return {p.relative_to(ROOT_DIR).as_posix(): _sha256_file(p)
+            for p in sorted((ROOT_DIR / "src").rglob("*.py"))}
+
+
+def _stage_release(ver: str, stage: Path, pkg_name: str) -> Path:
+    # PyInstaller --noconfirm 只能清理临时目录，不能指向用户可能正在使用的便携版。
+    # 临时目录保持短路径名（d/GJDJK、b），仅在打 ZIP 时使用长前缀 pkg_name，避免触碰 Win32 MAX_PATH。
+    dist_dir = stage / "d"
+    build_dir = stage / "b"
+    pkg_dir = dist_dir / "GJDJK"
+    zip_path = stage / f"{pkg_name}.zip"
+    ico_path = stage / "gjdjk.ico"
+    create_app_image(128).save(ico_path, format="ICO", sizes=[(i, i) for i in (16, 32, 48, 64, 128)])
+    manifest = stage / "source_hashes.json"
+    hashes = _source_hashes()
+    manifest.write_text(json.dumps(hashes, sort_keys=True), encoding="utf-8")
+    required = [ROOT_DIR / "config" / f for f in CONFIG_FILES] + [ROOT_DIR / "docs" / f for f in DOC_FILES]
+    for path in required:
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
     pyinstaller_cmd = [
         sys.executable,
@@ -84,10 +95,10 @@ def build_release(version: str) -> Path:
         "GJDJK",
         "--icon",
         str(ico_path),
-        "--add-data",
-        f"{ROOT_DIR / 'config' / 'watchlist.yaml'};config",
-        "--add-data",
-        f"{ROOT_DIR / 'config' / 'policy_events_seed.yaml'};config",
+        "--specpath", str(stage),
+        "--add-data", f"{manifest};src",
+        *[arg for name in CONFIG_FILES for arg in ("--add-data", f"{ROOT_DIR / 'config' / name};config")],
+        "--collect-data", "tzdata",
         "--add-data",
         f"{ROOT_DIR / 'web'};web",
         "--collect-data",
@@ -147,27 +158,28 @@ def build_release(version: str) -> Path:
 
     print(f"[1/4] Building PyInstaller bundle for {ver}...")
     subprocess.run(pyinstaller_cmd, cwd=str(ROOT_DIR), check=True)
-    if not (raw_out / "GJDJK.exe").exists():
-        raise RuntimeError(f"Expected EXE not found at {raw_out / 'GJDJK.exe'}")
+    if not (pkg_dir / "GJDJK.exe").exists():
+        raise RuntimeError(f"Expected EXE not found at {pkg_dir / 'GJDJK.exe'}")
 
-    print(f"[2/4] Assembling portable package directory {pkg_dir.name}...")
-    raw_out.rename(pkg_dir)
+    print(f"[2/4] Assembling portable package directory {pkg_dir.name} (archive root: {pkg_name})...")
 
-    # 在 .exe 同级放置一份可编辑的 config/watchlist.yaml、policy_events_seed.yaml 与中文快捷脚本
-    ext_cfg_dir = pkg_dir / "config"
-    ext_cfg_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT_DIR / "config" / "watchlist.yaml", ext_cfg_dir / "watchlist.yaml")
-    shutil.copy2(ROOT_DIR / "config" / "policy_events_seed.yaml", ext_cfg_dir / "policy_events_seed.yaml")
-    shutil.copy2(ROOT_DIR / "LICENSE", pkg_dir / "LICENSE")
-    shutil.copy2(ROOT_DIR / "README.md", pkg_dir / "README.md")
+    for path in required + [ROOT_DIR / "LICENSE", ROOT_DIR / "README.md"]:
+        dest = pkg_dir / path.relative_to(ROOT_DIR)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest)
+    if _source_hashes() != hashes or (pkg_dir / "_internal/src/source_hashes.json").read_bytes() != manifest.read_bytes():
+        raise RuntimeError("Source changed during build or bundle manifest is missing")
+    for path in (ROOT_DIR / "web").rglob("*"):
+        if path.is_file() and (pkg_dir / "_internal" / path.relative_to(ROOT_DIR)).read_bytes() != path.read_bytes():
+            raise RuntimeError(f"Web asset differs: {path}")
 
     (pkg_dir / "开启晚间自动巡检.bat").write_text(
         '@echo off\r\nstart "" "%~dp0GJDJK.exe" --enable-schedule --schedule-time 22:30\r\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="",
     )
     (pkg_dir / "关闭自动巡检.bat").write_text(
         '@echo off\r\nstart "" "%~dp0GJDJK.exe" --disable-schedule\r\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="",
     )
     (pkg_dir / "使用说明.txt").write_text(USAGE_TXT, encoding="utf-8")
 
@@ -178,34 +190,52 @@ def build_release(version: str) -> Path:
         res = subprocess.run(
             [str(pkg_dir / "GJDJK.exe"), "--self-test", "--self-test-out", str(marker)],
             cwd=str(pkg_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
-        if res.returncode != 0 or not marker.exists() or "SELF_TEST_OK" not in marker.read_text(encoding="utf-8"):
-            raise RuntimeError(f"Standalone EXE self-test FAILED! exit={res.returncode}")
+        detail = marker.read_text(encoding="utf-8", errors="replace").strip() if marker.exists() else ""
+        if not detail:
+            detail = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        if res.returncode != 0 or not detail.startswith("SELF_TEST_OK"):
+            raise RuntimeError(f"Standalone EXE self-test FAILED! exit={res.returncode} detail={detail!r}")
     print("      Standalone EXE --self-test PASSED!")
 
-    # 确保打包目录干净（未残留测试 data/）
-    test_data = pkg_dir / "data"
-    if test_data.exists():
-        shutil.rmtree(test_data)
-
-    # 4. 打包成标准 ZIP 并生成 SHA256
     print(f"[4/4] Creating release archive {zip_path.name}...")
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(pkg_dir.rglob("*")):
-            if file_path.is_file():
-                arcname = file_path.relative_to(dist_dir).as_posix()
-                zf.write(file_path, arcname)
-
-    sha = _sha256_file(zip_path)
-    (dist_dir / "SHA256SUMS.txt").write_text(f"{sha}  {zip_path.name}\n", encoding="utf-8")
-    size_mb = zip_path.stat().st_size / (1024 * 1024)
-    print(f"DONE: {zip_path} ({size_mb:.1f} MB, SHA256={sha[:16]}...)")
+    with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in sorted(pkg_dir.rglob("*")):
+            relative = path.relative_to(pkg_dir)
+            if relative.parts[0].lower() in {"data", "logs"} or not path.is_file():
+                continue
+            if path.is_symlink() or path.name.lower().endswith((".db", ".db-shm", ".db-wal", ".db-journal", ".env")):
+                raise RuntimeError(f"Unexpected runtime file: {relative}")
+            zf.write(path, f"{pkg_name}/{relative.as_posix()}")
     return zip_path
+
+
+def build_release(version: str) -> Path:
+    ver = version.strip()
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", ver):
+        raise ValueError("Expected a release tag such as v4.6.1")
+    pkg_name = f"ashare-national-team-radar-{ver}-win64"
+    dist_dir = ROOT_DIR / "dist"
+    dist_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dist_dir, prefix=".build-") as tmp:
+        stage = Path(tmp)
+        staged = _stage_release(ver, stage, pkg_name)
+        checksum = stage / "SHA256SUMS.txt"
+        checksum.write_text(f"{_sha256_file(staged)}  {staged.name}\n", encoding="utf-8", newline="\n")
+        dest = dist_dir / staged.name
+        staged.replace(dest)
+        checksum.replace(dist_dir / checksum.name)
+        print(f"DONE: {dest}")
+        return dest
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v4.5.0", help="Release tag version, e.g. v4.5.0")
+    parser.add_argument("--version", default="v4.6.1", help="Release tag version, e.g. v4.6.1")
     args = parser.parse_args()
     build_release(args.version)

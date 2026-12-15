@@ -53,7 +53,7 @@ def get_startup_command() -> str:
 def _run_ps(script: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
     creationflags = 0x08000000 if sys.platform == "win32" else 0
     return subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -140,19 +140,26 @@ def set_autostart(enabled: bool, schedule_time: str = "22:30") -> tuple[bool, st
         return False, "当前非 Windows 系统"
 
     clean_time = normalize_schedule_time(schedule_time, "22:30")
-    _remove_legacy_registry_run()
-
     if not enabled:
         ps_del = f"""
-$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+$t = $null
+try {{
+  $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' -ErrorAction Stop
+}} catch {{
+  if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound,*') {{
+    throw
+  }}
+}}
 if ($null -ne $t) {{
-  Unregister-ScheduledTask -TaskName '{TASK_NAME}' -Confirm:$false
+  $t | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop
 }}
 Write-Output 'OK'
 """
         try:
             res = _run_ps(ps_del)
-            if res.returncode == 0:
+            if res.returncode == 0 and res.stdout.strip() == "OK":
+                _remove_legacy_registry_run()
                 return True, "已关闭每日自动定时巡检"
             return False, (res.stderr or res.stdout or "关闭计划任务失败").strip()
         except Exception as e:
@@ -173,7 +180,8 @@ Write-Output 'OK'
 """
     try:
         res = _run_ps(ps_reg)
-        if res.returncode == 0 and "OK" in res.stdout:
+        if res.returncode == 0 and res.stdout.strip() == "OK":
+            _remove_legacy_registry_run()
             return True, f"已设置周一至周五 {clean_time} 自动盘后巡检（有确认买卖才弹窗，无则静默退出；错过关机时下次开机自动补跑）"
         err = (res.stderr or res.stdout or "注册计划任务失败").strip()
         logger.warning("Register scheduled task failed: %s", err)

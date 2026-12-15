@@ -1,10 +1,4 @@
-"""生产库与离线库 v4.1 增补回填脚本：
-  1. 迁入 eastmoney_gmbd 季频总申赎与抵消率 K/C（etf_gross_flows）至 data/gjdjk.db；
-  2. 拉取 31 只宽基 JJGG 轻量元数据（HALT_SPLIT 停复牌/折算公告 + REPORT_PUB 精确披露日），补齐 pub_date_source='jjgg_exact'；
-  3. 写入静态官方历史事件种子（config/policy_events_seed.yaml）+ 免费官方源（证监会/国新/诚通）；
-  4. 拉取 17 只精选宽基对照 ETF 的官方份额 + pingzhongdata NAV 写入 control_etf_daily（同步写入生产库与 backtest_5y.db 独立辅表，绝不改动原有 7 表）；
-  5. 执行 NationalTeamAnalyzer(db).recompute_all() 原地重算生产库并校验零物理守恒违约。
-"""
+"""历史 v4.1 控制池与公告迁移，仅可对独立副本执行。不会自动写入运行库和回测快照。"""
 
 from __future__ import annotations
 
@@ -20,9 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.analyzer import NationalTeamAnalyzer
-from src.config import DATA_DIR, get_control_etf_map, load_watchlist
-from src.db import Database, _statutory_published_at
+from src.config import get_control_etf_map, load_watchlist
+from src.db import Database
 from src.fetchers.holdings_ann import (
     _nearest_exchange_share,
     _reconcile_report_shares,
@@ -43,8 +38,6 @@ from src.fetchers.shares import (
     fetch_szse_shares_range,
 )
 
-PROD_DB = DATA_DIR / "gjdjk.db"
-BT_DB = DATA_DIR / "backtest_5y.db"
 
 
 def _ensure_control_table_in_bt(conn: sqlite3.Connection) -> None:
@@ -68,7 +61,7 @@ def _ensure_control_table_in_bt(conn: sqlite3.Connection) -> None:
 
 def backfill_control_pool(
     prod_db: Database,
-    bt_db_path: Path,
+    bt_db_path: Path | None,
     trade_dates: list[str],
     *,
     max_workers: int = 8,
@@ -212,7 +205,8 @@ def backfill_control_pool(
 
     # 同步全量 control_etf_daily 到 backtest_5y.db 独立辅表（不改动原 7 表）
     all_ctl = prod_db.get_all_control_etf_daily()
-    if bt_db_path.exists() and all_ctl:
+    if bt_db_path is not None and all_ctl:
+        bt_db_path = require_work_db(bt_db_path, existing=True)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn_bt = sqlite3.connect(str(bt_db_path))
         _ensure_control_table_in_bt(conn_bt)
@@ -248,13 +242,19 @@ def backfill_control_pool(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="回填 v4.1 生产库与离线库增补表并重算生产日志")
+    parser.add_argument("--target", type=Path, required=True, help="已复制的生产库工作副本")
+    parser.add_argument("--mirror-db", type=Path, help="可选回测库副本，不传则不镜像")
     parser.add_argument("--control-days", type=int, default=1312, help="精选对照池回填最近交易日数（默认全量 1312 天）")
     parser.add_argument("--skip-control", action="store_true", help="跳过精选对照池回填")
     args = parser.parse_args()
 
     cfg = load_watchlist()
     etfs = cfg["etfs"]
-    db = Database(PROD_DB)
+    if args.mirror_db:
+        args.mirror_db = require_work_db(args.mirror_db, existing=True)
+        if args.mirror_db.samefile(args.target):
+            parser.error("目标库与镜像库不能相同")
+    db = Database(require_work_db(args.target, existing=True))
 
     # 读取交易所份额供 gmbd 发起式对账
     ex_shares_map: dict[str, dict[str, float]] = {}
@@ -269,23 +269,15 @@ def main() -> None:
         etfs, max_report_pages=4, max_all_pages=15, min_halt_date="2021-01-01"
     )
     _, quarterly_pub_by_code = extract_pub_dates_by_kind(jjgg_events)
-    with db.connect(immediate=True) as conn:
-        # 清理旧版可能混入的旧格式 REPORT_PUB 与停牌股票估值类误抓，再全量写入干净事件
-        conn.execute("DELETE FROM etf_aux_events WHERE event_type IN ('REPORT_PUB', 'HALT_SPLIT') AND source='eastmoney_jjgg'")
+    # 空回包不能被当作完整历史，再拉取时仅按事件 ID 增量更新。
+    if not jjgg_events or not periodic_pub_by_code:
+        raise RuntimeError("公告数据不完整，已停止本轮回填")
     n_jjgg = db.upsert_aux_events(jjgg_events)
 
-    # 先将全部标准定期报告重置为法定截止代理日（彻底肃清此前被 Q2/Q4 季报误覆盖的前视泄露！），再用严格验证的年报/中报日精确覆写
+    # 仅处理有证据的披露日，不能把未成功返回的旧精确值全表降为代理日。
     patched_pub = 0
     reconciled_fixed = 0
     with db.connect(immediate=True) as conn:
-        for tbl in ("etf_holdings_raw", "etf_holder_structure"):
-            for r_rd in conn.execute(f"SELECT DISTINCT report_date FROM {tbl}").fetchall():
-                rd = str(r_rd[0])
-                if rd[5:10] in ("06-30", "12-31"):
-                    conn.execute(
-                        f"UPDATE {tbl} SET published_at=?, pub_date_source='statutory_fallback' WHERE report_date=?",
-                        (_statutory_published_at(rd), rd),
-                    )
         for code, rd_map in periodic_pub_by_code.items():
             for rd, pd_exact in rd_map.items():
                 if is_valid_periodic_pub_date(rd, pd_exact):
@@ -340,7 +332,7 @@ def main() -> None:
     if not args.skip_control and all_dates:
         target_dates = all_dates[-args.control_days:] if args.control_days < len(all_dates) else all_dates
         print(f"[4/5] Backfilling curated 17-ETF control pool ({target_dates[0]} ~ {target_dates[-1]})...")
-        backfill_control_pool(db, BT_DB, target_dates)
+        backfill_control_pool(db, args.mirror_db, target_dates)
     else:
         print("[4/5] Skipped control pool backfill.")
 

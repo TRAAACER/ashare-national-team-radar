@@ -15,12 +15,16 @@ GJDJK v4.1.1 独立方向精确率对比回测与季频实名归属链构建工�
 
 from __future__ import annotations
 
+import argparse
+import itertools
 import json
 import shutil
 import sqlite3
 import sys
 import tempfile
 from collections import defaultdict
+from datetime import datetime
+from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from typing import Any
 
@@ -82,10 +86,10 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
     conn = sqlite3.connect(f"file:{bt_db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
 
-    # 1. 加载半年报/年报实名 Top-10 并用统一白名单分类
+    # 1. 加载半年报/年报实名 Top-10 并用统一白名单分类（同时保留 published_at 供 label_release 归属延迟追踪）
     named_by_cr: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in conn.execute(
-        "SELECT code, report_date, holder_rank, holder_name, hold_shares, hold_ratio FROM etf_holdings_raw"
+        "SELECT code, report_date, published_at, holder_rank, holder_name, hold_shares, hold_ratio FROM etf_holdings_raw"
     ).fetchall():
         sh = float(r["hold_shares"] or 0.0)
         if sh <= 0:
@@ -97,6 +101,7 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
                 "holder_name": str(r["holder_name"] or ""),
                 "parent_prefix": str(r["holder_name"] or "").split("-")[0].split("－")[0].strip(),
                 "hold_shares": sh,
+                "published_at": str(r["published_at"] or r["report_date"])[:10],
                 "entity_tier": tier or "NON_NT",
                 "entity_label": label or str(r["holder_name"] or "")[:24],
                 "tier_class": tier_class,
@@ -134,47 +139,50 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
     ]
     conn.close()
 
-    def _match_against_named(code: str, rd: str, target_shares: float | None) -> tuple[str, str, str]:
-        """返回 (status, tier_class, label)，status in {'UNIQUE','AMBIGUOUS','NONE'}."""
+    def _match_against_named(code: str, rd: str, target_shares: float | None) -> tuple[str, str, str, str]:
+        """返回 (status, tier_class, label, anchor_pub_date)，status in {'UNIQUE','AMBIGUOUS','NONE'}."""
         if target_shares is None or target_shares <= 0:
-            return "NONE", "", ""
+            return "NONE", "", "", ""
         holders = named_by_cr.get((code, rd), [])
         if not holders:
-            return "NONE", "", ""
+            return "NONE", "", "", ""
 
         # (a) 单一实名账户精确匹配
         hits = [h for h in holders if _shares_close(target_shares, h["hold_shares"])]
         if len(hits) == 1:
-            return "UNIQUE", hits[0]["tier_class"], hits[0]["entity_label"]
+            return "UNIQUE", hits[0]["tier_class"], hits[0]["entity_label"], hits[0]["published_at"]
         if len(hits) > 1:
             classes = {h["tier_class"] for h in hits}
             if len(classes) == 1:
-                return "UNIQUE", hits[0]["tier_class"], hits[0]["entity_label"]
-            return "AMBIGUOUS", "", "多主体同份额冲突"
+                return "UNIQUE", hits[0]["tier_class"], hits[0]["entity_label"], max(h["published_at"] for h in hits)
+            return "AMBIGUOUS", "", "多主体同份额冲突", ""
 
         # (b) 同前缀主体多账户合并匹配（如中国平安人寿自有+分红、中国人寿多产品等）
         by_parent: dict[tuple[str, str], float] = defaultdict(float)
         parent_lbl: dict[tuple[str, str], str] = {}
+        parent_pub: dict[tuple[str, str], str] = {}
         for h in holders:
             key = (h["parent_prefix"], h["tier_class"])
             by_parent[key] += h["hold_shares"]
             parent_lbl[key] = h["entity_label"]
+            parent_pub[key] = max(parent_pub.get(key, ""), h["published_at"])
         ghits = [(k, v) for k, v in by_parent.items() if _shares_close(target_shares, v)]
         if len(ghits) == 1:
             k = ghits[0][0]
-            return "UNIQUE", k[1], f"{parent_lbl[k]}(合并账户)"
+            return "UNIQUE", k[1], f"{parent_lbl[k]}(合并账户)", parent_pub.get(k, rd)
         if len(ghits) > 1:
             classes = {k[0][1] for k in ghits}
             if len(classes) == 1:
                 k = ghits[0][0]
-                return "UNIQUE", k[1], f"{parent_lbl[k]}(合并账户)"
-            return "AMBIGUOUS", "", "多合并主体份额冲突"
+                return "UNIQUE", k[1], f"{parent_lbl[k]}(合并账户)", parent_pub.get(k, rd)
+            return "AMBIGUOUS", "", "多合并主体份额冲突", ""
 
         # (c) 同一 ETF 多个 NT 主体合并（如汇金投资 + 汇金资管极少数合并披露）
-        nt_sum = sum(h["hold_shares"] for h in holders if h["tier_class"] == "NT")
+        nt_holders = [h for h in holders if h["tier_class"] == "NT"]
+        nt_sum = sum(h["hold_shares"] for h in nt_holders)
         if nt_sum > 0 and _shares_close(target_shares, nt_sum):
-            return "UNIQUE", "NT", "国家队主体(合并)"
-        return "NONE", "", ""
+            return "UNIQUE", "NT", "国家队主体(合并)", max(h["published_at"] for h in nt_holders)
+        return "NONE", "", "", ""
 
     # 组织索引
     records: list[dict[str, Any]] = []
@@ -186,6 +194,7 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
             "tier_class": "",
             "matched_entity": "",
             "match_method": "",
+            "label_release": "",
             "split_factor_in_q": q_split_factor.get((r["code"], r["report_date"]), 1.0),
         }
         records.append(rec)
@@ -195,13 +204,14 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
     for rec in records:
         c, rd = rec["code"], rec["report_date"]
         sf = rec["split_factor_in_q"]
-        votes: list[tuple[str, str, str]] = []  # (tier_class, label, method)
+        rec_pub = str(rec.get("published_at") or rd)[:10]
+        votes: list[tuple[str, str, str, str]] = []  # (tier_class, label, method, release_dt)
 
         # 1a. 期末匹配当期半年报/年报
         if rd[5:10] in ("06-30", "12-31"):
-            st, tc, lbl = _match_against_named(c, rd, rec["closing_shares"])
+            st, tc, lbl, apub = _match_against_named(c, rd, rec["closing_shares"])
             if st == "UNIQUE":
-                votes.append((tc, lbl, f"direct_close@{rd}"))
+                votes.append((tc, lbl, f"direct_close@{rd}", max(rec_pub, apub or rd)))
             elif st == "AMBIGUOUS":
                 rec["match_status"] = "AMBIGUOUS"
                 rec["match_method"] = f"ambiguous_close@{rd}"
@@ -210,11 +220,11 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
         # 1b. 期初匹配上一期半年报/年报（如 Q1 期初 -> prev FY；Q3 期初 -> H1；含季内折算调整）
         prev_rd = PREV_QUARTER.get(rd)
         if prev_rd and prev_rd[5:10] in ("06-30", "12-31") and (rec["opening_shares"] or 0.0) > 0:
-            st_o, tc_o, lbl_o = _match_against_named(c, prev_rd, rec["opening_shares"])
+            st_o, tc_o, lbl_o, apub_o = _match_against_named(c, prev_rd, rec["opening_shares"])
             if st_o == "NONE" and abs(sf - 1.0) > 0.01:
-                st_o, tc_o, lbl_o = _match_against_named(c, prev_rd, rec["opening_shares"] / sf)
+                st_o, tc_o, lbl_o, apub_o = _match_against_named(c, prev_rd, rec["opening_shares"] / sf)
             if st_o == "UNIQUE":
-                votes.append((tc_o, lbl_o, f"direct_open@{prev_rd}"))
+                votes.append((tc_o, lbl_o, f"direct_open@{prev_rd}", max(rec_pub, apub_o or prev_rd)))
             elif st_o == "AMBIGUOUS":
                 rec["match_status"] = "AMBIGUOUS"
                 rec["match_method"] = f"ambiguous_open@{prev_rd}"
@@ -227,20 +237,79 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
                 rec["matched_entity"] = votes[0][1]
                 rec["match_status"] = "NT_UNIQUE_MATCH" if votes[0][0] == "NT" else "NON_NT_UNIQUE_MATCH"
                 rec["match_method"] = "+".join(v[2] for v in votes)
+                rec["label_release"] = min(v[3] for v in votes)
             else:
                 rec["match_status"] = "AMBIGUOUS"
                 rec["match_method"] = "open_close_tier_conflict"
 
-    # Pass 2: 跨季度前向/后向链式传递（例：Q1 closing == Q2 opening，Q3 closing == Q4 opening，支持新开仓 opening=0 反向闭合！）
-    for _pass in range(6):
+    # Pass 1b (A6): 半年报/年报边界 1-to-2 精确整数子集合并闭合（覆盖如 510330 2024Q1 双分账户与中央汇金投资精确闭合）
+    subset_conflicts: set[int] = set()
+
+    def _subsets_1_2(items: list[int]) -> list[tuple[int, ...]]:
+        return [s for n in (1, 2) for s in itertools.combinations(items, n)]
+
+    def _mark_nt_subset(ids: tuple[int, ...], rel_dt: str, method: str, entity: str) -> bool:
+        changed_any = False
+        for idx_i in ids:
+            if idx_i in subset_conflicts:
+                continue
+            r_i = records[idx_i]
+            if r_i["match_status"] == "NON_NT_UNIQUE_MATCH":
+                continue
+            if r_i["match_status"] == "NT_UNIQUE_MATCH":
+                if rel_dt and (not r_i["label_release"] or rel_dt < r_i["label_release"]):
+                    r_i["label_release"] = rel_dt
+                    changed_any = True
+                continue
+            r_i["tier_class"] = "NT"
+            r_i["matched_entity"] = entity
+            r_i["match_status"] = "NT_UNIQUE_MATCH"
+            r_i["match_method"] = method
+            r_i["label_release"] = rel_dt
+            changed_any = True
+        return changed_any
+
+    for (c, rd), ids in by_cr_idx.items():
+        prev_rd = PREV_QUARTER.get(rd)
+        boundary_pairs: list[tuple[str, str]] = []
+        if prev_rd and prev_rd[5:10] in ("06-30", "12-31"):
+            boundary_pairs.append((prev_rd, "opening_shares"))
+        if rd[5:10] in ("06-30", "12-31"):
+            boundary_pairs.append((rd, "closing_shares"))
+        for b_rd, col in boundary_pairs:
+            ref_holders = named_by_cr.get((c, b_rd), [])
+            if not ref_holders:
+                continue
+            for sub in _subsets_1_2(ids):
+                vals = [float(records[i][col] or 0.0) for i in sub]
+                if not vals or min(vals) <= 0.0:
+                    continue
+                tot_int = round(sum(vals))
+                exact_hits = [h for h in ref_holders if round(h["hold_shares"]) == tot_int]
+                if not exact_hits:
+                    continue
+                if len(exact_hits) != 1 or exact_hits[0]["tier_class"] != "NT":
+                    if len(sub) > 1 or records[sub[0]]["match_status"] == "UNMATCHED":
+                        subset_conflicts.update(sub)
+                    continue
+                hit = exact_hits[0]
+                rel_dt = max(
+                    [hit["published_at"]]
+                    + [str(records[i].get("published_at") or rd)[:10] for i in sub]
+                )
+                _mark_nt_subset(sub, rel_dt, f"subset_{col}@{b_rd}:x{len(sub)}", hit["entity_label"])
+
+    # Pass 2 (A6 增强): 跨季度前向/后向链式传递（含单行桥接 + 1->2 / 2->1 精确整数子集桥接，严禁 2->2）
+    for _pass in range(len(records) + 1):
         changed = False
+        # 2a. 保留原单行传递（兼容含季内折算及 NON_NT 传递；尊重 Pass 1b 子集冲突隔离）
         for i, rec in enumerate(records):
-            if rec["match_status"] != "UNMATCHED":
+            if rec["match_status"] != "UNMATCHED" or i in subset_conflicts:
                 continue
             c, rd = rec["code"], rec["report_date"]
-            votes_p: list[tuple[str, str, str]] = []
+            rec_pub = str(rec.get("published_at") or rd)[:10]
+            votes_p: list[tuple[str, str, str, str]] = []
 
-            # 后向桥接：当前季 closing == 下一季 opening（含下一季折算）
             nxt_rd = NEXT_QUARTER.get(rd)
             if nxt_rd and (c, nxt_rd) in by_cr_idx:
                 nxt_hits = []
@@ -254,11 +323,12 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
                     ):
                         nxt_hits.append(nr)
                 if len(nxt_hits) == 1:
-                    votes_p.append((nxt_hits[0]["tier_class"], nxt_hits[0]["matched_entity"], f"back_bridge@{nxt_rd}"))
+                    rel_n = max(rec_pub, nxt_hits[0].get("label_release") or str(nxt_hits[0].get("published_at") or nxt_rd)[:10])
+                    votes_p.append((nxt_hits[0]["tier_class"], nxt_hits[0]["matched_entity"], f"back_bridge@{nxt_rd}", rel_n))
                 elif len(nxt_hits) > 1 and len({h["tier_class"] for h in nxt_hits}) == 1:
-                    votes_p.append((nxt_hits[0]["tier_class"], nxt_hits[0]["matched_entity"], f"back_bridge@{nxt_rd}"))
+                    rel_n = max(rec_pub, min(h.get("label_release") or nxt_rd for h in nxt_hits))
+                    votes_p.append((nxt_hits[0]["tier_class"], nxt_hits[0]["matched_entity"], f"back_bridge@{nxt_rd}", rel_n))
 
-            # 前向桥接：当前季 opening == 上一季 closing
             prv_rd = PREV_QUARTER.get(rd)
             if prv_rd and (c, prv_rd) in by_cr_idx and (rec["opening_shares"] or 0.0) > 0:
                 prv_hits = []
@@ -272,9 +342,11 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
                     ):
                         prv_hits.append(pr)
                 if len(prv_hits) == 1:
-                    votes_p.append((prv_hits[0]["tier_class"], prv_hits[0]["matched_entity"], f"fwd_bridge@{prv_rd}"))
+                    rel_p = max(rec_pub, prv_hits[0].get("label_release") or str(prv_hits[0].get("published_at") or prv_rd)[:10])
+                    votes_p.append((prv_hits[0]["tier_class"], prv_hits[0]["matched_entity"], f"fwd_bridge@{prv_rd}", rel_p))
                 elif len(prv_hits) > 1 and len({h["tier_class"] for h in prv_hits}) == 1:
-                    votes_p.append((prv_hits[0]["tier_class"], prv_hits[0]["matched_entity"], f"fwd_bridge@{prv_rd}"))
+                    rel_p = max(rec_pub, min(h.get("label_release") or prv_rd for h in prv_hits))
+                    votes_p.append((prv_hits[0]["tier_class"], prv_hits[0]["matched_entity"], f"fwd_bridge@{prv_rd}", rel_p))
 
             if votes_p:
                 tcs = {v[0] for v in votes_p}
@@ -283,13 +355,68 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
                     rec["matched_entity"] = votes_p[0][1]
                     rec["match_status"] = "NT_UNIQUE_MATCH" if votes_p[0][0] == "NT" else "NON_NT_UNIQUE_MATCH"
                     rec["match_method"] = "+".join(v[2] for v in votes_p)
+                    rec["label_release"] = min(v[3] for v in votes_p)
                     changed = True
                 else:
                     rec["match_status"] = "AMBIGUOUS"
                     rec["match_method"] = "bridge_tier_conflict"
                     changed = True
+
+        # 2b. A6 精确整数 1->2 / 2->1 跨季子集桥接（允许合并或拆分账户精确守恒传播，禁止 2->2）
+        for (c, rd), ids in by_cr_idx.items():
+            prv_rd = PREV_QUARTER.get(rd)
+            if not prv_rd or (c, prv_rd) not in by_cr_idx:
+                continue
+            left_ids = by_cr_idx[(c, prv_rd)]
+            for left in _subsets_1_2(left_ids):
+                for right in _subsets_1_2(ids):
+                    if len(left) == 2 and len(right) == 2:
+                        continue
+                    x_vals = [float(records[i]["closing_shares"] or 0.0) for i in left]
+                    z_vals = [float(records[i]["opening_shares"] or 0.0) for i in right]
+                    if min(x_vals + z_vals) <= 0.0 or round(sum(x_vals)) != round(sum(z_vals)):
+                        continue
+                    for origin, target, anchor_rd in ((left, right, prv_rd), (right, left, rd)):
+                        if all(records[i]["match_status"] == "NT_UNIQUE_MATCH" for i in origin):
+                            if any(j in subset_conflicts or records[j]["match_status"] == "NON_NT_UNIQUE_MATCH" for j in target):
+                                continue
+                            rel_dt = max(
+                                [records[i]["label_release"] or str(records[i].get("published_at") or anchor_rd)[:10] for i in origin]
+                                + [str(records[j].get("published_at") or records[j]["report_date"])[:10] for j in target]
+                            )
+                            ent_lbl = records[origin[0]]["matched_entity"] or "国家队主体"
+                            if _mark_nt_subset(target, rel_dt, f"bridge@{anchor_rd}:{len(origin)}->{len(target)}", ent_lbl):
+                                changed = True
+
         if not changed:
             break
+
+    # 计算显式活跃分类（BUY_ONLY / SELL_ONLY / BOTH / ZERO_REPORTED / SPLIT_EXCLUDE）与归属延迟天数
+    for rec in records:
+        has_sp = abs(float(rec["split_factor_in_q"]) - 1.0) > 0.01
+        pu = float(rec.get("purchase_shares") or 0.0)
+        re_v = float(rec.get("redemption_shares") or 0.0)
+        if has_sp:
+            act_cls = "SPLIT_EXCLUDE"
+        elif pu > 0.0 and re_v > 0.0:
+            act_cls = "BOTH"
+        elif pu > 0.0:
+            act_cls = "BUY_ONLY"
+        elif re_v > 0.0:
+            act_cls = "SELL_ONLY"
+        else:
+            act_cls = "ZERO_REPORTED"
+        rec["has_split_in_q"] = has_sp
+        rec["activity_class"] = act_cls
+        pub_s = str(rec.get("published_at") or "")[:10]
+        rel_s = str(rec.get("label_release") or "")[:10]
+        if len(pub_s) == 10 and len(rel_s) == 10:
+            try:
+                rec["extra_lag_days"] = (datetime.strptime(rel_s, "%Y-%m-%d") - datetime.strptime(pub_s, "%Y-%m-%d")).days
+            except Exception:
+                rec["extra_lag_days"] = None
+        else:
+            rec["extra_lag_days"] = None
 
     df = pd.DataFrame(records)
     if not df.empty:
@@ -297,6 +424,122 @@ def build_quarterly_identity_chain(bt_db_path: Path = BT_DB) -> pd.DataFrame:
         df["purchase_yi"] = (df["purchase_shares"].fillna(0.0) / 1e8).round(4)
         df["redemption_yi"] = (df["redemption_shares"].fillna(0.0) / 1e8).round(4)
     return df
+
+
+def build_quarter_etf_labels(chain_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    A6: 将季报身份归属链按 (code, report_date) 汇总为严格事后 ETF-季度真值表：
+      - 输出 available_after（所含账户最晚 label_release）与 activity_class（BUY_ONLY/SELL_ONLY/BOTH/ZERO_REPORTED/SPLIT_EXCLUDE）；
+      - 含折算季度（SPLIT_EXCLUDE）将 net_shares_yi 置 NaN，避免把折算残差误判为真实交易。
+    """
+    if chain_df.empty:
+        return pd.DataFrame()
+    nt = chain_df[chain_df["match_status"] == "NT_UNIQUE_MATCH"].copy()
+    if nt.empty:
+        return pd.DataFrame()
+    rows: list[dict[str, Any]] = []
+    for (code, rd), grp in nt.groupby(["code", "report_date"]):
+        has_sp = bool(grp["has_split_in_q"].any()) if "has_split_in_q" in grp.columns else False
+        pu_sum = float(grp["purchase_yi"].sum())
+        re_sum = float(grp["redemption_yi"].sum())
+        net_sum = float("nan") if has_sp else round(float(grp["net_shares_yi"].sum()), 4)
+        if has_sp:
+            act = "SPLIT_EXCLUDE"
+        elif pu_sum > 0.0 and re_sum > 0.0:
+            act = "BOTH"
+        elif pu_sum > 0.0:
+            act = "BUY_ONLY"
+        elif re_sum > 0.0:
+            act = "SELL_ONLY"
+        else:
+            act = "ZERO_REPORTED"
+        rel_vals = [str(x) for x in grp.get("label_release", []) if str(x)]
+        rows.append(
+            {
+                "code": str(code),
+                "report_date": str(rd),
+                "matched_rows": int(len(grp)),
+                "available_after": max(rel_vals) if rel_vals else "",
+                "has_split_in_q": has_sp,
+                "activity_class": act,
+                "purchase_yi": round(pu_sum, 4),
+                "redemption_yi": round(re_sum, 4),
+                "net_shares_yi": net_sum,
+            }
+        )
+    return pd.DataFrame(rows).sort_values(["report_date", "code"]).reset_index(drop=True)
+
+
+def build_510310_2024q3_supplement(
+    bt_db_path: Path = BT_DB,
+    official_split_factor: str = "0.49977589",
+) -> dict[str, Any]:
+    """
+    A6 可选只读补充报告：按 2024-09-13 易方达沪深300ETF 合并公告官方比例（0.49977589，上进位）
+    核验 510310 2024Q3 两条 PARSE_FAILED 记录；仅作为独立补充节输出，绝不篡改主指标口径。
+    """
+    if not bt_db_path.exists():
+        return {"available": False, "rows": []}
+    ratio = Decimal(official_split_factor)
+    conn = sqlite3.connect(f"file:{bt_db_path}?mode=ro", uri=True)
+    try:
+        q3 = conn.execute(
+            """
+            SELECT seq, opening_shares, purchase_shares, redemption_shares, closing_shares, published_at
+            FROM etf_quarterly_large_holders
+            WHERE code = '510310' AND report_date = '2024-09-30' AND parse_status = 'PARSE_FAILED'
+            ORDER BY seq
+            """
+        ).fetchall()
+        if not q3:
+            return {"available": False, "rows": []}
+        out_rows: list[dict[str, Any]] = []
+        for seq, op, pu, re_v, cl, q3_pub in q3:
+            if any(v is None for v in (op, pu, re_v, cl)):
+                continue
+            op_i, pu_i, re_i, cl_i = int(round(op)), int(round(pu)), int(round(re_v)), int(round(cl))
+            h1_match = conn.execute(
+                "SELECT holder_name FROM etf_holdings_raw WHERE code='510310' AND report_date='2024-06-30' AND ROUND(hold_shares)=?",
+                (op_i,),
+            ).fetchall()
+            fy_match = conn.execute(
+                "SELECT holder_name FROM etf_holdings_raw WHERE code='510310' AND report_date='2024-12-31' AND ROUND(hold_shares)=?",
+                (cl_i,),
+            ).fetchall()
+            entity = h1_match[0][0] if (len(h1_match) == 1 and len(fy_match) == 1 and h1_match[0][0] == fy_match[0][0]) else ""
+            ceil_open = int((Decimal(op_i) * ratio).to_integral_value(rounding=ROUND_CEILING))
+            delta_end_units = cl_i - ceil_open
+            rescaled_err = float(Decimal(cl_i) - Decimal(op_i + pu_i - re_i) * ratio)
+            out_rows.append(
+                {
+                    "code": "510310",
+                    "report_date": "2024-09-30",
+                    "seq": int(seq),
+                    "entity": entity,
+                    "opening_shares": op_i,
+                    "purchase_reported": pu_i,
+                    "redemption_reported": re_i,
+                    "closing_shares": cl_i,
+                    "official_split_factor": official_split_factor,
+                    "delta_end_units_shares": delta_end_units,
+                    "delta_end_units_yi": round(delta_end_units / 1e8, 4),
+                    "rescaled_conservation_diff": round(rescaled_err, 4),
+                    "q3_published_at": str(q3_pub or "2024-10-25")[:10],
+                    "annual_crosscheck_published_at": "2025-03-31",
+                }
+            )
+    finally:
+        conn.close()
+    total_yi = round(sum(r["delta_end_units_shares"] for r in out_rows) / 1e8, 4)
+    return {
+        "available": bool(out_rows),
+        "readonly_supplement": True,
+        "code": "510310",
+        "report_date": "2024-09-30",
+        "official_split_factor": official_split_factor,
+        "total_delta_end_units_yi": total_yi,
+        "rows": out_rows,
+    }
 
 
 def _simulate_v410_old_l2_direction(log: dict[str, Any]) -> tuple[str, str]:
@@ -347,7 +590,27 @@ def _simulate_v410_old_l2_direction(log: dict[str, Any]) -> tuple[str, str]:
     return dir_old, ev_old
 
 
-def run_comparison() -> dict[str, Any]:
+def load_quarterly_pred_dh(db_obj: Database) -> dict[tuple[str, str], float]:
+    """A5: 提取各标的季度累计预测份数变化，严格使用跨拆合份递推 V(t) = a(t)*V(t-1) + dH(t)."""
+    out_dh: dict[tuple[str, str], float] = defaultdict(float)
+    with db_obj.connect() as c_db:
+        for td_s, code, dh_yi, sf in c_db.execute(
+            """
+            SELECT i.trade_date, i.code, i.nt_dH_yi, COALESCE(d.split_factor, 1.0) AS sf
+            FROM etf_inventory_daily i
+            LEFT JOIN etf_daily d ON d.trade_date = i.trade_date AND d.code = i.code
+            WHERE i.nt_dH_yi IS NOT NULL
+            ORDER BY i.code ASC, i.trade_date ASC
+            """
+        ).fetchall():
+            yr, mm = td_s[:4], int(td_s[5:7])
+            q_rd = f"{yr}-03-31" if mm <= 3 else (f"{yr}-06-30" if mm <= 6 else (f"{yr}-09-30" if mm <= 9 else f"{yr}-12-31"))
+            sf_val = float(sf) if (sf is not None and float(sf) > 0.0) else 1.0
+            out_dh[(code, q_rd)] = out_dh[(code, q_rd)] * sf_val + float(dh_yi)
+    return out_dh
+
+
+def run_comparison(include_510310_supplement: bool = True) -> dict[str, Any]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     chain_df = build_quarterly_identity_chain(BT_DB)
     chain_csv = OUT_DIR / "quarterly_identity_chain.csv"
@@ -355,14 +618,19 @@ def run_comparison() -> dict[str, Any]:
 
     chain_stats = chain_df["match_status"].value_counts().to_dict() if not chain_df.empty else {}
 
-    # 聚合审计季频 NT 真值（按季度 & 按 ETF-季度）
+    # 聚合审计季频 NT 真值（按季度 & 按 ETF-季度；A6 严格剔除 SPLIT_EXCLUDE 折算残差行，避免把折算残差误作真实申购）
     nt_chain = chain_df[chain_df["match_status"] == "NT_UNIQUE_MATCH"].copy() if not chain_df.empty else pd.DataFrame()
+    nt_eval = (
+        nt_chain[~nt_chain["has_split_in_q"].fillna(False).astype(bool)].copy()
+        if (not nt_chain.empty and "has_split_in_q" in nt_chain.columns)
+        else nt_chain
+    )
     q_nt_truth: dict[str, dict[str, Any]] = {}
     etf_q_nt_truth: dict[tuple[str, str], float] = {}
-    if not nt_chain.empty:
-        for (c, rd), grp in nt_chain.groupby(["code", "report_date"]):
+    if not nt_eval.empty:
+        for (c, rd), grp in nt_eval.groupby(["code", "report_date"]):
             etf_q_nt_truth[(str(c), str(rd))] = float(grp["net_shares_yi"].sum())
-        for rd, grp in nt_chain.groupby("report_date"):
+        for rd, grp in nt_eval.groupby("report_date"):
             net_sh = float(grp["net_shares_yi"].sum())
             purch = float(grp["purchase_yi"].sum())
             redemp = float(grp["redemption_yi"].sum())
@@ -410,20 +678,8 @@ def run_comparison() -> dict[str, Any]:
         NationalTeamAnalyzer(db440).recompute_all(enable_wave_regime=True)
         logs_v440 = {x["trade_date"]: x for x in db440.get_daily_logs(limit=2000) if x["data_stage"] == "VERIFIED"}
 
-        # 提取各版本的逐日逐 ETF dH 用于季度累计份数 MAE 对比（Layer 1 守恒核 v4.1.1 与 v4.4.0 严格一致）
-        def _load_q_pred_dH(db_obj: Database) -> dict[tuple[str, str], float]:
-            out_dh: dict[tuple[str, str], float] = defaultdict(float)
-            with db_obj.connect() as c_db:
-                for td_s, code, dh_yi in c_db.execute(
-                    "SELECT trade_date, code, nt_dH_yi FROM etf_inventory_daily WHERE nt_dH_yi IS NOT NULL"
-                ).fetchall():
-                    yr, mm = td_s[:4], int(td_s[5:7])
-                    q_rd = f"{yr}-03-31" if mm <= 3 else (f"{yr}-06-30" if mm <= 6 else (f"{yr}-09-30" if mm <= 9 else f"{yr}-12-31"))
-                    out_dh[(code, q_rd)] += float(dh_yi)
-            return out_dh
-
-        pred_dh_v40 = _load_q_pred_dH(db40)
-        pred_dh_v411 = _load_q_pred_dH(db411)
+        pred_dh_v40 = load_quarterly_pred_dh(db40)
+        pred_dh_v411 = load_quarterly_pred_dh(db411)
 
     common_dates = sorted(set(logs_v40.keys()) & set(logs_v411.keys()) & set(logs_v440.keys()))
 
@@ -690,24 +946,275 @@ def run_comparison() -> dict[str, Any]:
         "v4_1_1_active_sign_acc_pct": round(sign_ok_411 / max(1, len(active_pairs)) * 100.0, 2),
     }
 
+    q_etf_labels_df = build_quarter_etf_labels(chain_df)
+    supplement_510310 = build_510310_2024q3_supplement(BT_DB) if include_510310_supplement else {"available": False, "readonly_supplement": True, "skipped_by_flag": True, "rows": []}
     report = {
         "common_verified_days": len(common_dates),
         "date_range": [common_dates[0], common_dates[-1]] if common_dates else [],
         "quarterly_identity_chain_counts": chain_stats,
+        "quarterly_etf_activity_counts": (
+            q_etf_labels_df["activity_class"].value_counts().to_dict() if not q_etf_labels_df.empty else {}
+        ),
         "quarterly_nt_ground_truth": list(q_nt_truth.values()),
         "quarterly_share_mae_eval": quarterly_share_eval,
         "direction_comparison": metrics_by_ver,
+        "supplement_510310_2024q3": supplement_510310,
     }
     out_json = OUT_DIR / "direction_accuracy_comparison.json"
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
 
 
-def main() -> None:
-    rep = run_comparison()
+# ==============================================================================
+# v4.6.1 P1-3: 前瞻盲测预登记协议离线评估辅助函数（严格只读，不改变既有回测输出）
+# 对应 docs/PROSPECTIVE_EVAL_PROTOCOL.md（GPT Section 3 预登记治理口径）
+# ==============================================================================
+
+
+def compute_one_sided_95_precision_lb(n_all_hits: int) -> float | None:
+    """连续 n 次独立阶段全命中时的单侧 95% 精确率下界：0.05 ** (1 / n)."""
+    if n_all_hits <= 0:
+        return None
+    return round(0.05 ** (1.0 / float(n_all_hits)), 6)
+
+
+def compute_manski_precision_bounds(
+    t_supported: int,
+    f_refuted: int,
+    u_unknown: int,
+) -> dict[str, Any]:
+    """
+    计算含未知标签时的 Manski 识别边界（分母为 0 记为 None 不可评）：
+      - identified_precision = T / (T + F)
+      - identification_coverage = (T + F) / N
+      - manski_lower = T / N
+      - manski_upper = (T + U) / N
+    """
+    t = max(0, int(t_supported))
+    f = max(0, int(f_refuted))
+    u = max(0, int(u_unknown))
+    n = t + f + u
+    tf = t + f
+    return {
+        "T": t,
+        "F": f,
+        "U": u,
+        "N": n,
+        "identified_precision": round(t / tf, 6) if tf > 0 else None,
+        "identification_coverage": round(tf / n, 6) if n > 0 else None,
+        "manski_lower": round(t / n, 6) if n > 0 else None,
+        "manski_upper": round((t + u) / n, 6) if n > 0 else None,
+    }
+
+
+def is_verifiable_quiet_interval(
+    low_yi: float | None,
+    high_yi: float | None,
+    band_yi: float = 20.0,
+) -> bool:
+    """仅当客观净变动区间 [low_yi, high_yi] 整体严格落在 (-band_yi, +band_yi) 内时，方可标注可验证静默."""
+    if low_yi is None or high_yi is None:
+        return False
+    lo = float(low_yi)
+    hi = float(high_yi)
+    if lo > hi:
+        return False
+    return lo > -abs(float(band_yi)) and hi < abs(float(band_yi))
+
+
+def deduplicate_event_clusters(
+    events: list[dict[str, Any]],
+    *,
+    gap_days: int = 5,
+) -> list[dict[str, Any]]:
+    """
+    对前瞻信号事件做事件簇去重：
+      - 共享相同 policy_action_id、共享同一 (anchor_report_date, side) 重叠窗口、
+        或同方向 A 股交易日间隔 <= gap_days（基于 config/a_share_holidays.yaml 精确交易日计数）的事件合并为同一事件簇；
+      - 注：间隔 > 5 个交易日仅用于告警去重，不自动证明统计独立性（仍需按政策周期复核）。
+    """
+    if not events:
+        return []
+    from src.trading_calendar import load_holiday_calendar, trading_days_between
+
+    holidays, _ = load_holiday_calendar()
+    ordered = sorted(
+        (ev for ev in events if len(str(ev.get("trade_date") or "")) >= 10),
+        key=lambda ev: (str(ev["trade_date"]), str(ev.get("code") or "")),
+    )
+    # 同一条记录可同时连接一条政策、一个锚窗口和前一个同向交易日。
+    # 只找首个命中会遗失稍后出现的 action_id，或把桥接两簇的事件重复计数。
+    parent = list(range(len(ordered)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def join(i: int, j: int) -> None:
+        left, right = root(i), root(j)
+        parent[max(left, right)] = min(left, right)
+
+    action_rows: dict[str, int] = {}
+    previous: dict[Any, int] = {}
+    windows: dict[tuple[Any, str], list[tuple[str, str, int]]] = defaultdict(list)
+    for i, ev in enumerate(ordered):
+        td = str(ev["trade_date"])[:10]
+        side = ev.get("side")
+        action_id = str(ev.get("policy_action_id") or "").strip()
+        anchor = str(ev.get("anchor_report_date") or "").strip()
+        if action_id:
+            join(i, action_rows.setdefault(action_id, i))
+        if anchor:
+            start = str(ev.get("window_start") or anchor)[:10]
+            end = str(ev.get("window_end") or td)[:10]
+            if start > end:
+                raise ValueError("Invalid evidence window")
+            group = windows[side, anchor]
+            for left, right, j in group:
+                if start <= right and left <= end:
+                    join(i, j)
+            group.append((start, end, i))
+        if side in previous:
+            j = previous[side]
+            last = str(ordered[j]["trade_date"])[:10]
+            days = trading_days_between(last, td, holidays=holidays)
+            gap = len(days) - 1 if days else (datetime.fromisoformat(td) - datetime.fromisoformat(last)).days
+            if gap <= gap_days:
+                join(i, j)
+        previous[side] = i
+
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for i, ev in enumerate(ordered):
+        groups[root(i)].append(ev)
+    clusters = []
+    for group in groups.values():
+        clusters.append({
+            "cluster_id": len(clusters) + 1, "start_date": str(group[0]["trade_date"])[:10],
+            "end_date": str(group[-1]["trade_date"])[:10], "side": group[0].get("side"),
+            "policy_action_id": next((str(ev["policy_action_id"]).strip() for ev in group if ev.get("policy_action_id")), ""),
+            "anchor_report_date": str(group[0].get("anchor_report_date") or "").strip(),
+            "event_count": len(group), "events": group,
+        })
+    return clusters
+
+
+def evaluate_prospective_promotion_gates(
+    candidate_metrics: dict[str, Any],
+    baseline_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    按预登记协议检验候选模型相对基线的升级门控：
+      1. 独立样本里程碑（>= 10 次全面替换评审起点，另标 1/3/5/10 阶段）；
+      2. 精确率点增益 >= +5pp；
+      3. 事件簇配对精确率差值置信下界 > 0；
+      4. 召回率差值置信下界 >= -5pp；
+      5. 首报延迟中位数增量 <= +1 交易日；
+      6. Manski 识别下界不可被未知项逆转（candidate.manski_lower > baseline.manski_upper，缺任一边界则不通过）。
+    """
+    def number(values: dict[str, Any], key: str, low=None, high=None) -> Decimal | None:
+        try:
+            value = Decimal(str(values.get(key)))
+        except ArithmeticError:
+            return None
+        if not value.is_finite() or (low is not None and value < low) or (high is not None and value > high):
+            return None
+        return value
+
+    c_prec = number(candidate_metrics, "precision", 0, 1)
+    b_prec = number(baseline_metrics, "precision", 0, 1)
+    gain = c_prec - b_prec if c_prec is not None and b_prec is not None else None
+    prec_gain = float(gain) if gain is not None else None
+    paired_ci_lo = number(candidate_metrics, "paired_precision_diff_ci_low", -1, 1)
+    recall_ci_lo = number(candidate_metrics, "recall_diff_ci_low", -1, 1)
+    delay_delta = number(candidate_metrics, "median_delay_delta_days")
+    count = number(candidate_metrics, "independent_clusters", 0)
+    n_clusters = int(count) if count is not None and count == count.to_integral_value() else 0
+    c_manski_lo = number(candidate_metrics, "manski_lower", 0, 1)
+    b_manski_hi = number(baseline_metrics, "manski_upper", 0, 1)
+
+    checks = {
+        "min_10_clusters": n_clusters >= 10,
+        "precision_gain_ge_5pp": gain is not None and gain >= Decimal("0.05"),
+        "paired_ci_low_gt_0": paired_ci_lo is not None and paired_ci_lo > 0,
+        "recall_diff_ci_low_ge_minus_5pp": recall_ci_lo is not None and recall_ci_lo >= Decimal("-0.05"),
+        "median_delay_delta_le_1d": delay_delta is not None and delay_delta <= 1,
+        "manski_no_reversal": c_manski_lo is not None and b_manski_hi is not None and c_manski_lo > b_manski_hi,
+    }
+    if n_clusters >= 10:
+        milestone = "FULL_REPLACEMENT_REVIEW_READY"
+    elif n_clusters >= 5:
+        milestone = "LIMITED_UPGRADE_REVIEW"
+    elif n_clusters >= 3:
+        milestone = "RESEARCH_POSTMORTEM"
+    elif n_clusters >= 1:
+        milestone = "FUNCTIONAL_CHECK"
+    else:
+        milestone = "PRE_START"
+
+    return {
+        "milestone": milestone,
+        "independent_clusters": n_clusters,
+        "one_sided_95_precision_lb_if_all_hit": compute_one_sided_95_precision_lb(n_clusters),
+        "precision_gain": prec_gain,
+        "checks": checks,
+        "passed_all_gates": all(checks.values()),
+    }
+
+
+def summarize_prospective_ledger(
+    db_path: Path = PROD_DB,
+    *,
+    cutover_date: str = "2026-12-15",
+) -> dict[str, Any]:
+    """只读读取本地库 shadow_evidence_ledger，汇总历史回放与正式前瞻台账进度."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(shadow_evidence_ledger)").fetchall()}
+        has_kind = "record_kind" in cols
+        if has_kind:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM shadow_evidence_ledger ORDER BY trade_date ASC, module_name ASC").fetchall()]
+        else:
+            rows = [
+                {**dict(r), "record_kind": "historical_replay", "timestamps_proven": 0}
+                for r in conn.execute("SELECT * FROM shadow_evidence_ledger ORDER BY trade_date ASC, module_name ASC").fetchall()
+            ]
+    finally:
+        conn.close()
+
+    by_kind: dict[str, int] = defaultdict(int)
+    prospective_by_module: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for r in rows:
+        rk = str(r.get("record_kind") or "")
+        by_kind[rk] += 1
+        td = str(r.get("trade_date") or "")
+        if td >= cutover_date and rk in {"prospective_frozen", "prospective_audit", "revision_audit", "late_arrival"}:
+            prospective_by_module[str(r.get("module_name") or "")][rk] += 1
+
+    return {
+        "cutover_date": cutover_date,
+        "total_rows": len(rows),
+        "counts_by_kind": dict(by_kind),
+        "prospective_by_module": {k: dict(v) for k, v in prospective_by_module.items()},
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="GJDJK 独立方向精确率对比回测与季频实名归属链构建工具")
+    parser.add_argument(
+        "--include-510310-supplement",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="是否单独输出 510310 2024Q3 折算只读补充核验节（绝不篡改主指标口径）",
+    )
+    args = parser.parse_args(argv)
+    rep = run_comparison(include_510310_supplement=bool(args.include_510310_supplement))
     print("=== 1. Quarterly Named-to-Anonymous Identity Chain (2021Q1–2025Q4, validation_eligible=1) ===")
     print("Status counts:", rep["quarterly_identity_chain_counts"])
-    print("\nAudited Quarterly NT Ground Truth (matched core ETFs):")
+    print("Activity counts:", rep["quarterly_etf_activity_counts"])
+    print("\nAudited Quarterly NT Ground Truth (matched core ETFs, SPLIT_EXCLUDE filtered):")
     print(pd.DataFrame(rep["quarterly_nt_ground_truth"]).to_string(index=False))
 
     print("\n=== 2. Quarterly Cumulative Share MAE & Sign Accuracy (v4.0 vs v4.1.1) ===")
@@ -716,6 +1223,10 @@ def main() -> None:
     print("\n=== 3. End-to-End Production Replay: v4.0 vs v4.1.0 vs v4.1.1 vs v4.4.0 (Tri-Speed) ===")
     df_cmp = pd.DataFrame(rep["direction_comparison"]).T
     print(df_cmp.to_string())
+
+    if args.include_510310_supplement and rep.get("supplement_510310_2024q3", {}).get("available"):
+        print("\n=== 4. Read-Only Supplement: 510310 2024Q3 Official Split Crosscheck (Primary Metric Unchanged) ===")
+        print(json.dumps(rep["supplement_510310_2024q3"], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

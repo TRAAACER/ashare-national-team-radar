@@ -7,12 +7,13 @@ import logging
 import math
 import re
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from src.fetchers.http_client import request_with_fallback
+from requests import RequestException
+
+from src.fetchers._validation import source_date
+from src.fetchers.http_client import FetchPool, completed_fetches, request_with_fallback, stopping
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,59 @@ def smoke_test_mini_racer_klc(try_live: bool = True) -> tuple[bool, str]:
     return True, "py_mini_racer V8 init ok"
 
 
+def _benchmark_points(
+    records: list[dict[str, Any]], source: str
+) -> dict[str, dict[str, Any]]:
+    """各源量纲只跟随本源原始记录。不跨源拼接成交量与单位。"""
+    unit = {"sina_json": "sina_shares", "ak_sina": "ak_sina_shares", "tencent_fqkline": "tencent_raw"}[source]
+    points = {}
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        day = source_date(item.get("day") if source == "sina_json" else item.get("date"))
+        close = _safe_float(item.get("close"))
+        if not day or close is None or close <= 0:
+            continue
+        volume = _safe_float(item.get("volume"))
+        if volume is None or volume <= 0:
+            volume = None
+            if day in points:
+                continue
+        points[day] = {
+            "close": close,
+            "volume": volume,
+            # 新浪 JSON 的 amount 保持旧契约，仍非可核验的人民币成交额。
+            "amount": (volume or 0.0) if source == "sina_json" else _safe_float(item.get("amount")),
+            "volume_unit": unit if volume else "",
+            "data_source": source,
+        }
+    return points
+
+
+def _benchmark_rows(
+    code: str, name: str, points: dict[str, dict[str, Any]], days: int
+) -> list[dict[str, Any]]:
+    """先按交易日合并排序，再由未舍入前收计算涨跌幅，避免以较晚收盘作前收。"""
+    rows = []
+    prev = None
+    for day, point in sorted(points.items()):
+        close = point["close"]
+        rows.append({
+            **point, "trade_date": day, "code": code, "name": name,
+            "close": round(close, 4),
+            "pct_chg": round((close - prev) / prev * 100.0, 3) if prev else None,
+        })
+        prev = close
+    return rows[-days:] if days > 0 else rows
+
+
+def _tencent_days(payload: Any, symbol: str) -> list[Any]:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    node = data.get(symbol) if isinstance(data, dict) else None
+    days = node.get("day") if isinstance(node, dict) else None
+    return [x for x in days if isinstance(x, (list, tuple)) and len(x) >= 6] if isinstance(days, list) else []
+
+
 def fetch_benchmark_daily(
     code: str, name: str, market: str, days: int = 320
 ) -> list[dict[str, Any]]:
@@ -122,7 +176,7 @@ def fetch_benchmark_daily(
     窗口首日无前收时 pct_chg 置 None 防止覆写库内真值。
     """
     sym = _tx_symbol(code, market)
-    sina_rows: list[dict[str, Any]] = []
+    sina: dict[str, dict[str, Any]] = {}
     try:
         resp = request_with_fallback(
             "GET",
@@ -132,130 +186,62 @@ def fetch_benchmark_daily(
             timeout=15.0,
         )
         items = resp.json()
-        prev_close: float | None = None
         if isinstance(items, list):
-            for it in items:
-                trade_date = str(it.get("day", ""))[:10]
-                if len(trade_date) != 10:
-                    continue
-                close = _safe_float(it.get("close"))
-                if close is None or close <= 0:
-                    continue
-                vol = _safe_float(it.get("volume")) or 0.0
-                pct_chg = round((close - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-                prev_close = close
-                sina_rows.append(
-                    {
-                        "trade_date": trade_date,
-                        "code": code,
-                        "name": name,
-                        "close": round(close, 4),
-                        "pct_chg": pct_chg,
-                        "amount": vol,
-                    }
-                )
-        if sina_rows:
-            earliest_sina = sina_rows[0]["trade_date"]
-            target_earliest = (datetime.now() - timedelta(days=int(days * 1.42))).strftime("%Y-%m-%d")
-            if days <= 600 or len(sina_rows) >= int(days * 0.90) or earliest_sina <= target_earliest:
-                return sina_rows
+            sina = _benchmark_points(items, "sina_json")
+        if sina:
+            target = (datetime.now(TZ_CN) - timedelta(days=int(days * 1.42))).date().isoformat()
+            if days <= 600 or len(sina) >= int(days * 0.90) or min(sina) <= target:
+                return _benchmark_rows(code, name, sina, days)
     except Exception as e:
         logger.warning("Sina JSON benchmark %s failed: %s", code, e)
 
     # 长周期（>600日）或新浪纯 JSON 失败时尝试锁保护 ak.index_zh_daily_sina 全历史接口
-    if days > 600 or not sina_rows:
-        try:
-            import akshare as ak
+    try:
+        import akshare as ak
 
-            with _SINA_KLC_LOCK:
-                df = ak.index_zh_daily_sina(symbol=sym)
-            if df is not None and not df.empty:
-                df = df.sort_values("date")
-                ak_rows: list[dict[str, Any]] = []
-                prev_close = None
-                for _, r in df.iterrows():
-                    trade_date = str(r["date"])[:10]
-                    if len(trade_date) != 10:
-                        continue
-                    close = _safe_float(r.get("close"))
-                    if close is None or close <= 0:
-                        continue
-                    amt = _safe_float(r.get("amount")) if "amount" in df.columns else _safe_float(r.get("volume"))
-                    pct_chg = round((close - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-                    prev_close = close
-                    ak_rows.append(
-                        {
-                            "trade_date": trade_date,
-                            "code": code,
-                            "name": name,
-                            "close": round(close, 4),
-                            "pct_chg": pct_chg,
-                            "amount": amt or 0.0,
-                        }
-                    )
-                if ak_rows:
-                    return ak_rows[-days:] if (days > 0 and len(ak_rows) > days) else ak_rows
-        except Exception as e:
-            logger.warning("ak.index_zh_daily_sina benchmark %s failed: %s", code, e)
-
-    if sina_rows:
-        return sina_rows
+        with _SINA_KLC_LOCK:
+            if stopping():
+                return []
+            df = ak.index_zh_daily_sina(symbol=sym)
+        if df is not None and not df.empty:
+            history = _benchmark_points(df.to_dict("records"), "ak_sina")
+            # 首次冷启动：长历史只填缺口，不得丢失同轮已核验的新浪股数。
+            for day, point in history.items():
+                if day not in sina or (not sina[day]["volume"] and point["volume"]):
+                    sina[day] = point
+    except Exception as e:
+        logger.warning("ak.index_zh_daily_sina benchmark %s failed: %s", code, e)
+    if sina:
+        return _benchmark_rows(code, name, sina, days)
 
     resp = request_with_fallback(
         "GET",
         f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{days},",
         timeout=12.0,
     )
-    payload = resp.json()
-    if not isinstance(payload, dict):
-        return []
-    data_map = payload.get("data")
-    if not isinstance(data_map, dict):
-        return []
-    node = data_map.get(sym)
-    if not isinstance(node, dict):
-        return []
-    klines = node.get("day") or []
-    rows: list[dict[str, Any]] = []
-    prev_close = None
-    for item in klines:
-        if not isinstance(item, (list, tuple)) or len(item) < 6:
-            continue
-        trade_date = str(item[0])[:10]
-        if len(trade_date) != 10:
-            continue
-        close = _safe_float(item[2])
-        if close is None or close <= 0:
-            continue
-        vol = _safe_float(item[5]) or 0.0
-        pct_chg = round((close - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-        prev_close = close
-        rows.append(
-            {
-                "trade_date": trade_date,
-                "code": code,
-                "name": name,
-                "close": round(close, 4),
-                "pct_chg": pct_chg,
-                "amount": vol,
-            }
-        )
-    return rows
+    items = [
+        {"date": x[0], "close": x[2], "volume": x[5]}
+        for x in _tencent_days(resp.json(), sym)
+    ]
+    return _benchmark_rows(code, name, _benchmark_points(items, "tencent_fqkline"), days)
 
 
 def _parse_sina_real_items(etf: dict[str, Any], items: list[dict[str, Any]], days: int) -> list[dict[str, Any]]:
     """将新浪 klc_kl.js / fund_etf_hist_sina 解密结果转为标准未复权日线行（含真实成交额标记）."""
-    normalized: list[tuple[str, dict[str, Any]]] = []
-    for it in items:
-        d_raw = str(it.get("date") or "")[:10]
-        if len(d_raw) != 10:
-            continue
-        normalized.append((d_raw, it))
-    normalized.sort(key=lambda x: x[0])
+    return _daily_rows(etf, items, days, source="sina")
 
-    rows: list[dict[str, Any]] = []
-    prev_close: float | None = None
-    for d_str, it in normalized:
+
+def _daily_rows(
+    etf: dict[str, Any], items: list[dict[str, Any]], days: int, *, source: str
+) -> list[dict[str, Any]]:
+    """四条日线采集路径共用未复权清洗、排序、去重和估算标记。"""
+    normalized: dict[str, dict[str, Any]] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        day = source_date(it.get("date"))
+        if not day:
+            continue
         o = _safe_float(it.get("open"))
         h = _safe_float(it.get("high"))
         l = _safe_float(it.get("low"))
@@ -263,35 +249,37 @@ def _parse_sina_real_items(etf: dict[str, Any], items: list[dict[str, Any]], day
         if o is None or h is None or l is None or c is None or c <= 0:
             continue
         vol = _safe_float(it.get("volume")) or 0.0
+        if source in ("eastmoney", "tencent"):
+            vol *= 100.0  # 手 -> 份
+        if vol < 0 or not math.isfinite(vol):
+            continue
         raw_amt = _safe_float(it.get("amount"))
         if raw_amt is not None and raw_amt > 0:
             amt = round(raw_amt, 2)
             is_est = 0
         else:
-            amt = round(vol * ((o + h + l + c) / 4.0), 2)
+            # 保持各原始路径加法顺序，防止舍入到分时出现漂移。
+            prices = (o + c + h + l) if source == "tencent" else (o + h + l + c)
+            amt = round(vol * (prices / 4.0), 2)
             is_est = 1
-        pct_chg = round((c - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-        prev_close = c
-        rows.append(
-            {
-                "trade_date": d_str,
-                "code": etf["code"],
-                "name": etf["name"],
-                "exchange": etf["exchange"],
-                "group_id": etf["group"],
-                "open": o,
-                "high": h,
-                "low": l,
-                "close": c,
-                "pct_chg": pct_chg,
-                "volume": vol,
-                "amount": amt,
-                "amount_is_estimated": is_est,
-            }
-        )
-    if days > 0 and len(rows) > days:
-        return rows[-days:]
-    return rows
+        if not math.isfinite(amt):
+            continue
+        if day in normalized and is_est and not normalized[day]["amount_is_estimated"]:
+            continue
+        normalized[day] = {
+            "trade_date": day, "code": etf["code"], "name": etf["name"],
+            "exchange": etf["exchange"], "group_id": etf["group"],
+            "open": o, "high": h, "low": l, "close": c,
+            "volume": vol, "amount": amt, "amount_is_estimated": is_est,
+        }
+    rows = []
+    prev = None
+    for _, row in sorted(normalized.items()):
+        close = row["close"]
+        row["pct_chg"] = round((close - prev) / prev * 100.0, 3) if prev else None
+        prev = close
+        rows.append(row)
+    return rows[-days:] if days > 0 else rows
 
 
 def _fetch_etf_daily_sina_real(etf: dict[str, Any], days: int = 320) -> list[dict[str, Any]]:
@@ -312,12 +300,17 @@ def _fetch_etf_daily_sina_real(etf: dict[str, Any], days: int = 320) -> list[dic
         rows = _parse_sina_real_items(etf, items, days=days)
         if rows:
             return rows
+    except RequestException:
+        # AKShare 内部也使用同一 URL。HTTP 限流、超时或证书错误时直接切换其他源。
+        raise
     except Exception as e:
         logger.debug("Direct klc_kl.js failed for %s: %s; trying lock-protected akshare", etf["code"], e)
 
     import akshare as ak
 
     with _SINA_KLC_LOCK:
+        if stopping():
+            return []
         df = ak.fund_etf_hist_sina(symbol=sym)
     if df is None or df.empty:
         return []
@@ -346,48 +339,17 @@ def _fetch_etf_daily_eastmoney_push2his(etf: dict[str, Any], days: int = 320) ->
         retries=1,
     )
     payload = resp.json()
-    klines = ((payload.get("data") or {}).get("klines")) or []
-    if not klines:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get("klines"), list):
         return []
-    rows: list[dict[str, Any]] = []
-    prev_close: float | None = None
-    for line in klines:
+    if data.get("code") and str(data["code"]) != etf["code"]:
+        return []
+    items = []
+    for line in data["klines"]:
         parts = str(line).split(",")
-        if len(parts) < 7:
-            continue
-        trade_date = parts[0][:10]
-        o, c, h, l = _safe_float(parts[1]), _safe_float(parts[2]), _safe_float(parts[3]), _safe_float(parts[4])
-        vol_lots = _safe_float(parts[5]) or 0.0
-        raw_amt = _safe_float(parts[6])
-        if o is None or c is None or h is None or l is None or c <= 0:
-            continue
-        vol = vol_lots * 100.0
-        if raw_amt is not None and raw_amt > 0:
-            amt = round(raw_amt, 2)
-            is_est = 0
-        else:
-            amt = round(vol * ((o + h + l + c) / 4.0), 2)
-            is_est = 1
-        pct_chg = round((c - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-        prev_close = c
-        rows.append(
-            {
-                "trade_date": trade_date,
-                "code": etf["code"],
-                "name": etf["name"],
-                "exchange": etf["exchange"],
-                "group_id": etf["group"],
-                "open": o,
-                "high": h,
-                "low": l,
-                "close": c,
-                "pct_chg": pct_chg,
-                "volume": vol,
-                "amount": amt,
-                "amount_is_estimated": is_est,
-            }
-        )
-    return rows[-days:] if (days > 0 and len(rows) > days) else rows
+        if len(parts) >= 7:
+            items.append(dict(zip(("date", "open", "close", "high", "low", "volume", "amount"), parts)))
+    return _daily_rows(etf, items, days, source="eastmoney")
 
 
 def _fetch_etf_daily_sina_json(etf: dict[str, Any], days: int = 320) -> list[dict[str, Any]]:
@@ -403,48 +365,8 @@ def _fetch_etf_daily_sina_json(etf: dict[str, Any], days: int = 320) -> list[dic
     items = resp.json()
     if not isinstance(items, list) or not items:
         return []
-    rows: list[dict[str, Any]] = []
-    prev_close: float | None = None
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        trade_date = str(it.get("day", ""))[:10]
-        if len(trade_date) != 10:
-            continue
-        o = _safe_float(it.get("open"))
-        h = _safe_float(it.get("high"))
-        l = _safe_float(it.get("low"))
-        c = _safe_float(it.get("close"))
-        if o is None or h is None or l is None or c is None or c <= 0:
-            continue
-        vol = _safe_float(it.get("volume")) or 0.0
-        raw_amt = _safe_float(it.get("amount"))
-        if raw_amt is not None and raw_amt > 0:
-            amt = raw_amt
-            is_est = 0
-        else:
-            amt = vol * ((o + h + l + c) / 4.0)
-            is_est = 1
-        pct_chg = round((c - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-        prev_close = c
-        rows.append(
-            {
-                "trade_date": trade_date,
-                "code": etf["code"],
-                "name": etf["name"],
-                "exchange": etf["exchange"],
-                "group_id": etf["group"],
-                "open": o,
-                "high": h,
-                "low": l,
-                "close": c,
-                "pct_chg": pct_chg,
-                "volume": vol,
-                "amount": round(amt, 2),
-                "amount_is_estimated": is_est,
-            }
-        )
-    return rows
+    records = [{**x, "date": x.get("day")} for x in items if isinstance(x, dict)]
+    return _daily_rows(etf, records, days, source="sina")
 
 
 def _fetch_etf_daily_tencent(etf: dict[str, Any], days: int = 320) -> list[dict[str, Any]]:
@@ -454,54 +376,9 @@ def _fetch_etf_daily_tencent(etf: dict[str, Any], days: int = 320) -> list[dict[
         f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{days},",
         timeout=12.0,
     )
-    payload = resp.json()
-    if not isinstance(payload, dict):
-        return []
-    data_map = payload.get("data")
-    if not isinstance(data_map, dict):
-        return []
-    node = data_map.get(sym)
-    if not isinstance(node, dict):
-        return []
-    klines = node.get("day") or []
-    rows: list[dict[str, Any]] = []
-    prev_close: float | None = None
-    for item in klines:
-        if not isinstance(item, (list, tuple)) or len(item) < 6:
-            continue
-        trade_date = str(item[0])[:10]
-        if len(trade_date) != 10:
-            continue
-        o = _safe_float(item[1])
-        c = _safe_float(item[2])
-        h = _safe_float(item[3])
-        l = _safe_float(item[4])
-        if o is None or c is None or h is None or l is None or c <= 0:
-            continue
-        vol_lots = _safe_float(item[5]) or 0.0  # 腾讯 ETF 成交量单位为手(100份)
-        vol_shares = vol_lots * 100.0
-        avg_p = (o + c + h + l) / 4.0
-        amount = vol_shares * avg_p
-        pct_chg = round((c - prev_close) / prev_close * 100.0, 3) if (prev_close and prev_close > 0) else None
-        prev_close = c
-        rows.append(
-            {
-                "trade_date": trade_date,
-                "code": etf["code"],
-                "name": etf["name"],
-                "exchange": etf["exchange"],
-                "group_id": etf["group"],
-                "open": o,
-                "high": h,
-                "low": l,
-                "close": c,
-                "pct_chg": pct_chg,
-                "volume": vol_shares,
-                "amount": round(amount, 2),
-                "amount_is_estimated": 1,
-            }
-        )
-    return rows
+    fields = ("date", "open", "close", "high", "low", "volume")
+    records = [dict(zip(fields, x)) for x in _tencent_days(resp.json(), sym)]
+    return _daily_rows(etf, records, days, source="tencent")
 
 
 def fetch_etf_daily_one(etf: dict[str, Any], days: int = 320) -> list[dict[str, Any]]:
@@ -549,9 +426,9 @@ def fetch_all_etf_daily(
     all_rows: list[dict[str, Any]] = []
     total = len(etfs)
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {pool.submit(fetch_etf_daily_one, etf, days): etf for etf in etfs}
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 rows = fut.result()
@@ -574,6 +451,7 @@ def _fetch_etf_nav_lsjz(
     """东财 f10/lsjz 净值备用接口（pingzhongdata 失败时分页拉全整个请求窗口，消除单页 60 行截断 B7）."""
     eff_page_size = max(20, min(200, int(page_size)))
     seen_dates: set[str] = set()
+    scanned: set[str] = set()
     out: list[dict[str, Any]] = []
 
     for page_idx in range(1, max(1, int(max_pages)) + 1):
@@ -591,20 +469,20 @@ def _fetch_etf_nav_lsjz(
             timeout=12.0,
         )
         payload = resp.json()
-        items = ((payload.get("Data") or {}).get("LSJZList")) or []
-        if not items:
+        data = payload.get("Data") if isinstance(payload, dict) else None
+        items = data.get("LSJZList") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
             break
         page_dates: list[str] = []
-        new_in_page = 0
         for it in items:
-            d_str = str(it.get("FSRQ") or "")[:10]
-            if len(d_str) != 10:
+            if not isinstance(it, dict):
+                continue
+            d_str = source_date(it.get("FSRQ"))
+            if not d_str:
                 continue
             page_dates.append(d_str)
             if d_str in seen_dates:
                 continue
-            seen_dates.add(d_str)
-            new_in_page += 1
             if start_date and d_str < start_date:
                 continue
             if end_date and d_str > end_date:
@@ -612,6 +490,7 @@ def _fetch_etf_nav_lsjz(
             nav_v = _safe_float(it.get("DWJZ"))
             if nav_v is None or nav_v <= 0:
                 continue
+            seen_dates.add(d_str)
             out.append(
                 {
                     "trade_date": d_str,
@@ -622,8 +501,9 @@ def _fetch_etf_nav_lsjz(
                     "fhsp": str(it.get("FHSP") or "").strip(),
                 }
             )
-        if not page_dates or new_in_page == 0 or len(items) < eff_page_size:
+        if not set(page_dates).difference(scanned) or len(items) < eff_page_size:
             break
+        scanned.update(page_dates)
         if start_date and min(page_dates) <= start_date:
             break
         if not start_date and page_idx >= 1:
@@ -632,6 +512,54 @@ def _fetch_etf_nav_lsjz(
 
     out.sort(key=lambda x: x["trade_date"])
     return out
+
+
+def _nav_date(raw: Any) -> str | None:
+    millis = _safe_float(raw)
+    if millis is None or millis < 1e11:
+        return None
+    try:
+        return datetime.fromtimestamp(millis / 1000.0, tz=TZ_CN).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_nav_trends(
+    text: str, code: str, start_date: str | None, end_date: str | None
+) -> list[dict[str, Any]]:
+    symbol = re.search(r"""\bfS_code\s*=\s*["']([0-9]+)["']""", text)
+    if symbol and symbol[1] != code:
+        return []
+    m_nw = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", text, re.S)
+    m_ac = re.search(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", text, re.S)
+    nw = json.loads(m_nw[1]) if m_nw else []
+    ac_raw = json.loads(m_ac[1]) if m_ac else []
+    ac_map: dict[str, float] = {}
+    for pair in ac_raw:
+        if isinstance(pair, list) and len(pair) >= 2:
+            day = _nav_date(pair[0])
+            val_ac = _safe_float(pair[1])
+            if day and val_ac is not None:
+                ac_map[day] = val_ac
+    out = {}
+    for it in nw:
+        if not isinstance(it, dict):
+            continue
+        day = _nav_date(it.get("x"))
+        if not day or (start_date and day < start_date) or (end_date and day > end_date):
+            continue
+        val = _safe_float(it.get("y"))
+        if val is None or val <= 0:
+            continue
+        out[day] = {
+            "trade_date": day,
+            "code": code,
+            "nav": val,
+            "acc_nav": ac_map.get(day),
+            "nav_pct_chg": _safe_float(it.get("equityReturn")),
+            "fhsp": str(it.get("unitMoney") or "").strip(),
+        }
+    return [out[d] for d in sorted(out)]
 
 
 def fetch_etf_nav_pingzhongdata(
@@ -643,54 +571,19 @@ def fetch_etf_nav_pingzhongdata(
     通过东财 pingzhongdata/{code}.js 单 GET 秒级拉取全历史官方日频单位净值、累计净值、复权日增长率与分红/折算标注；
     失败时自动降级至 api.fund.eastmoney.com/f10/lsjz 最近页。
     """
-    for attempt in range(3):
-        try:
-            resp = request_with_fallback(
-                "GET",
-                f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
-                headers={"Referer": f"https://fund.eastmoney.com/{code}.html"},
-                timeout=15.0,
-            )
-            txt = resp.text
-            m_nw = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", txt, re.S)
-            m_ac = re.search(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", txt, re.S)
-            nw = json.loads(m_nw.group(1)) if m_nw else []
-            ac_raw = json.loads(m_ac.group(1)) if m_ac else []
-            ac_map: dict[str, float] = {}
-            for pair in ac_raw:
-                if isinstance(pair, list) and len(pair) >= 2 and pair[1] is not None:
-                    val_ac = _safe_float(pair[1])
-                    if val_ac is not None:
-                        d_str = datetime.fromtimestamp(pair[0] / 1000.0, tz=TZ_CN).strftime("%Y-%m-%d")
-                        ac_map[d_str] = val_ac
-            out: list[dict[str, Any]] = []
-            for it in nw:
-                ts = it.get("x")
-                val = _safe_float(it.get("y"))
-                if ts is None or val is None or val <= 0:
-                    continue
-                d_str = datetime.fromtimestamp(ts / 1000.0, tz=TZ_CN).strftime("%Y-%m-%d")
-                if start_date and d_str < start_date:
-                    continue
-                if end_date and d_str > end_date:
-                    continue
-                out.append(
-                    {
-                        "trade_date": d_str,
-                        "code": code,
-                        "nav": val,
-                        "acc_nav": ac_map.get(d_str),
-                        "nav_pct_chg": _safe_float(it.get("equityReturn")),
-                        "fhsp": str(it.get("unitMoney") or "").strip(),
-                    }
-                )
-            if out:
-                return out
-        except Exception as e:
-            if attempt == 2:
-                logger.warning("NAV pingzhongdata failed for %s: %s; trying lsjz fallback", code, e)
-            else:
-                time.sleep(0.4 * (attempt + 1))
+    # 网络层已有有界重试，解析空回包、验证码页和结构变更时不重复请求同一地址。
+    try:
+        resp = request_with_fallback(
+            "GET",
+            f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
+            headers={"Referer": f"https://fund.eastmoney.com/{code}.html"},
+            timeout=15.0,
+        )
+        out = _parse_nav_trends(resp.text, code, start_date, end_date)
+        if out:
+            return out
+    except Exception as e:
+        logger.warning("NAV pingzhongdata failed for %s: %s; trying lsjz fallback", code, e)
 
     try:
         return _fetch_etf_nav_lsjz(code, page_size=100, start_date=start_date, end_date=end_date)
@@ -709,12 +602,12 @@ def fetch_all_etf_nav(
     all_rows: list[dict[str, Any]] = []
     total = len(etfs)
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {
             pool.submit(fetch_etf_nav_pingzhongdata, e["code"], start_date, end_date): e
             for e in etfs
         }
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 all_rows.extend(fut.result())
@@ -726,6 +619,11 @@ def fetch_all_etf_nav(
     return all_rows
 
 
+_TRADING_BARS = frozenset(
+    f"{m // 60:02d}{m % 60:02d}"
+    for start in (9 * 60 + 30, 13 * 60)
+    for m in range(start + 5, start + 121, 5)
+)
 _REQUIRED_TAIL_BARS = frozenset({"1435", "1440", "1445", "1450", "1455", "1500"})
 
 
@@ -740,13 +638,15 @@ def _parse_tail_metrics_from_klines(code: str, klines: list[Any]) -> list[dict[s
     """
     by_day: dict[str, dict[str, float]] = {}
     for bar in klines:
-        if len(bar) < 6:
+        if not isinstance(bar, (list, tuple)) or len(bar) < 6:
             continue
         ts = str(bar[0])  # YYYYMMDDHHMM
-        if len(ts) < 12:
+        if len(ts) < 12 or not ts[:12].isdigit():
             continue
         d_str = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
         hhmm = ts[8:12]
+        if not source_date(d_str) or hhmm not in _TRADING_BARS:
+            continue
         close = _safe_float(bar[2])
         vol_lots = _safe_float(bar[5])
         if close is None or vol_lots is None or close <= 0 or vol_lots < 0:
@@ -768,7 +668,7 @@ def _parse_tail_metrics_from_klines(code: str, klines: list[Any]) -> list[dict[s
         if "1500" not in hhmm_map or not _REQUIRED_TAIL_BARS.issubset(hhmm_map.keys()):
             continue
         total_amt = sum(hhmm_map.values())
-        if total_amt <= 0:
+        if total_amt <= 0 or not math.isfinite(total_amt):
             continue
         tail_amt = sum(hhmm_map[hh] for hh in _REQUIRED_TAIL_BARS)
         tail_share = tail_amt / total_amt
@@ -816,9 +716,9 @@ def fetch_all_tail_metrics(
     all_rows: list[dict[str, Any]] = []
     total = len(etfs)
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with FetchPool(max_workers=6) as pool:
         futures = {pool.submit(fetch_etf_tail_metrics_one, etf): etf for etf in etfs}
-        for fut in as_completed(futures):
+        for fut in completed_fetches(futures):
             etf = futures[fut]
             try:
                 all_rows.extend(fut.result())

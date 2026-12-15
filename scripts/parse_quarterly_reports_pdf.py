@@ -9,7 +9,7 @@
 硬纪律：
   - 兼容汉字年份（如「二0二六年」「二零二五年」「二〇二四年」）；
   - 强制「期初 + 申购 - 赎回 = 期末」精确守恒校验，不通过者明确标记 parse_status='PARSE_FAILED'（绝不静默写入脏数）；
-  - 仅写入 data/backtest_5y.db 独立辅表 etf_quarterly_large_holders，绝不修改原有 7 张核心表；
+  - 仅写入 data/backtest_work.db 独立辅表 etf_quarterly_large_holders，绝不修改原有 7 张核心表；
   - 严禁把 2026Q1+ 季报 >=20% 表或任何联接基金行当汇金正触发（2026Q1+ 及 is_feeder=1 一律置 validation_eligible=0）；
   - 生产主链路 src/ 保持零 PDF 依赖，本脚本仅离线/按需运行。
 """
@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import io
 import re
 import sqlite3
@@ -32,10 +33,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR, load_watchlist
 from src.fetchers.holdings_ann import dedup_feeder_notices_by_security
 
-BT_DB = DATA_DIR / "backtest_5y.db"
+BT_DB = DATA_DIR / "backtest_work.db"
 
 _CN_DIGIT_MAP = {
     "〇": "0",
@@ -164,11 +166,14 @@ def check_conservation(
     purchase: float | None,
     redemption: float | None,
     closing: float | None,
+    official_split_factor: float | None = None,
 ) -> tuple[bool, float]:
     """
     强制「期初 + 申购 - 赎回 = 期末」守恒校验：
       - 任一核心字段缺失或负值返回 (False, inf)；
-      - 公募季报份额精确至 0.01 份，严控容差 <= 10.0 份，杜绝占比(%)误入期末份额列引发假通过！
+      - 公募季报份额精确至 0.01 份，严控容差 <= 10.0 份，杜绝占比(%)误入期末份额列引发假通过；
+      - A5：仅当显式传入官方公告折算比例 official_split_factor 时，额外校验折算后守恒
+        |(opening + purchase - redemption) * factor - closing| <= 10.0（保留单账户上进位/四舍五入尾差，绝不自行猜比例）。
     """
     if any(x is None for x in (opening, purchase, redemption, closing)):
         return False, float("inf")
@@ -176,7 +181,14 @@ def check_conservation(
     if opening < -1e-6 or purchase < -1e-6 or redemption < -1e-6 or closing < -1e-6:
         return False, float("inf")
     diff = abs((opening + purchase - redemption) - closing)
-    return diff <= 10.0, diff
+    if diff <= 10.0:
+        return True, diff
+    if official_split_factor is not None and official_split_factor > 0 and abs(official_split_factor - 1.0) > 1e-4:
+        split_diff = abs((opening + purchase - redemption) * float(official_split_factor) - closing)
+        if split_diff <= 10.0:
+            return True, split_diff
+        return False, min(diff, split_diff)
+    return False, diff
 
 
 def _is_plausible_row(
@@ -185,9 +197,10 @@ def _is_plausible_row(
     re_v: float,
     cl: float,
     pct: float | None,
+    official_split_factor: float | None = None,
 ) -> bool:
     """过滤移位脏行（如把百分比 58.93 错当期末份额或把碎片 55.00 错当赎回）."""
-    ok, _ = check_conservation(op, pu, re_v, cl)
+    ok, _ = check_conservation(op, pu, re_v, cl, official_split_factor=official_split_factor)
     if not ok:
         return False
     if max(op, pu, re_v, cl) < 1000.0:
@@ -197,6 +210,36 @@ def _is_plausible_row(
     if pct is not None and (pct < -1e-6 or pct > 100.5):
         return False
     return True
+
+
+def _lookup_official_quarter_split_factor(code: str, report_date: str) -> float | None:
+    """从 config/watchlist.yaml 读取该 (code, quarter) 对应的官方公告折算比例（未配置返回 None）."""
+    if not code or not report_date or len(report_date) < 10:
+        return None
+    try:
+        from src.config import load_watchlist
+
+        cfg = load_watchlist()
+    except Exception:
+        return None
+    yr = report_date[:4]
+    mm = report_date[5:7]
+    q_bounds = {"03": ("01-01", "03-31"), "06": ("04-01", "06-30"), "09": ("07-01", "09-30"), "12": ("10-01", "12-31")}
+    if mm not in q_bounds:
+        return None
+    q_start = f"{yr}-{q_bounds[mm][0]}"
+    q_end = f"{yr}-{q_bounds[mm][1]}"
+    factor = 1.0
+    found = False
+    for item in cfg.get("official_split_factors", []):
+        if str(item.get("code") or "") != code:
+            continue
+        td = str(item.get("trade_date") or "")[:10]
+        sf = item.get("split_factor")
+        if td and q_start <= td <= q_end and sf is not None and float(sf) > 0:
+            factor *= float(sf)
+            found = True
+    return factor if found else None
 
 
 def _extract_pdf_tables_from_bytes(pdf_bytes: bytes) -> list[list[list[str]]]:
@@ -278,7 +321,11 @@ def _extract_pdf_tables_from_bytes(pdf_bytes: bytes) -> list[list[list[str]]]:
     return [merged_rows] if merged_rows else []
 
 
-def _parse_rows_from_pdf_tables(tables: list[list[list[str]]]) -> list[dict[str, Any]]:
+def _parse_rows_from_pdf_tables(
+    tables: list[list[list[str]]],
+    *,
+    official_split_factor: float | None = None,
+) -> list[dict[str, Any]]:
     """解析 pdfplumber 抽取出的 >=20% 单一投资者表（含跨页名称/数值续行拼接），跳过占位横杠行并强制守恒校验."""
     rows: list[dict[str, Any]] = []
     for tb in tables:
@@ -328,14 +375,14 @@ def _parse_rows_from_pdf_tables(tables: list[list[list[str]]]) -> list[dict[str,
             re_v = _parse_num_token(r[5])
             cl = _parse_num_token(r[6])
             pct = _parse_num_token(r[7]) if len(r) >= 8 else None
-            ok, diff = check_conservation(op, pu, re_v, cl)
+            ok, diff = check_conservation(op, pu, re_v, cl, official_split_factor=official_split_factor)
             plausible = (
                 ok
                 and op is not None
                 and pu is not None
                 and re_v is not None
                 and cl is not None
-                and _is_plausible_row(op, pu, re_v, cl, pct)
+                and _is_plausible_row(op, pu, re_v, cl, pct, official_split_factor=official_split_factor)
             )
             rows.append(
                 {
@@ -550,7 +597,11 @@ def _extract_left_text(block_lines: list[str], cutoff_x: int) -> str:
     return "".join(parts)
 
 
-def parse_large_holders_from_text(full_text: str) -> list[dict[str, Any]]:
+def parse_large_holders_from_text(
+    full_text: str,
+    *,
+    official_split_factor: float | None = None,
+) -> list[dict[str, Any]]:
     """
     从季报全文（已规范化汉字年份）解析「单一投资者持有基金份额比例达到或超过 20%」表格，
     强制执行「期初 + 申购 - 赎回 = 期末」精确守恒校验，不通过者明确标记 PARSE_FAILED。
@@ -703,8 +754,8 @@ def parse_large_holders_from_text(full_text: str) -> list[dict[str, Any]]:
         if len(cand_nums) >= 4:
             op, pu, re_v, cl = cand_nums[0], cand_nums[1], cand_nums[2], cand_nums[3]
             pct = cand_nums[4] if len(cand_nums) >= 5 else None
-            ok, diff = check_conservation(op, pu, re_v, cl)
-            valid = _is_plausible_row(op, pu, re_v, cl, pct)
+            ok, diff = check_conservation(op, pu, re_v, cl, official_split_factor=official_split_factor)
+            valid = _is_plausible_row(op, pu, re_v, cl, pct, official_split_factor=official_split_factor)
             candidates.append((op, pu, re_v, cl, pct, valid, diff, "text_inline"))
 
         # 方法 2：表头列坐标引导的垂直折行重组解析
@@ -712,8 +763,8 @@ def parse_large_holders_from_text(full_text: str) -> list[dict[str, Any]]:
         if len(col_nums) >= 4:
             op2, pu2, re2, cl2 = col_nums[0], col_nums[1], col_nums[2], col_nums[3]
             pct2 = col_nums[4] if len(col_nums) >= 5 else None
-            ok2, diff2 = check_conservation(op2, pu2, re2, cl2)
-            valid2 = _is_plausible_row(op2, pu2, re2, cl2, pct2)
+            ok2, diff2 = check_conservation(op2, pu2, re2, cl2, official_split_factor=official_split_factor)
+            valid2 = _is_plausible_row(op2, pu2, re2, cl2, pct2, official_split_factor=official_split_factor)
             candidates.append((op2, pu2, re2, cl2, pct2, valid2, diff2, "text_col_wrap"))
 
         best: tuple[float, float, float, float, float | None, bool, float, str] | None = None
@@ -989,7 +1040,8 @@ def fetch_and_parse_quarterly_for_code(
             if not pdf_bytes:
                 continue
             tbs = _extract_pdf_tables_from_bytes(pdf_bytes)
-            parsed = _parse_rows_from_pdf_tables(tbs) if tbs else []
+            off_sf = _lookup_official_quarter_split_factor(code, rd)
+            parsed = _parse_rows_from_pdf_tables(tbs, official_split_factor=off_sf) if tbs else []
             has_ok = any(row.get("parse_status") == "OK" for row in parsed)
             explicit_no_disclosure = False
             if not has_ok and not parsed:
@@ -1063,17 +1115,18 @@ def fetch_and_parse_quarterly_for_code(
                     break
 
         parsed = []
+        off_sf_2 = _lookup_official_quarter_split_factor(code, rd)
         if has_pdfplumber and attach_url:
             try:
                 rp = session.get(attach_url, timeout=15)
                 if rp.status_code == 200 and rp.content[:4] == b"%PDF":
                     tbs = _extract_pdf_tables_from_bytes(rp.content)
                     if tbs:
-                        parsed = _parse_rows_from_pdf_tables(tbs)
+                        parsed = _parse_rows_from_pdf_tables(tbs, official_split_factor=off_sf_2)
             except Exception:
                 pass
         if not parsed and tail_txt:
-            parsed = parse_large_holders_from_text(tail_txt)
+            parsed = parse_large_holders_from_text(tail_txt, official_split_factor=off_sf_2)
 
         for row in parsed:
             is_fdr = int(row.get("is_feeder") or 0)
@@ -1271,9 +1324,8 @@ def save_rows_to_db(
             continue
         by_period.setdefault((c, rd), []).append(r)
 
-    conn = sqlite3.connect(str(db_path))
-    init_aux_table(conn)
-    with conn:
+    with closing(sqlite3.connect(str(require_work_db(db_path)))) as conn, conn:
+        init_aux_table(conn)
         for (c, rd), p_rows in by_period.items():
             has_ok = any(x.get("parse_status") == "OK" for x in p_rows)
             existing_ok = conn.execute(
@@ -1306,7 +1358,6 @@ def save_rows_to_db(
                         r["validation_eligible"], now_str,
                     ),
                 )
-    conn.close()
 
 
 def main() -> None:
@@ -1318,6 +1369,7 @@ def main() -> None:
     parser.add_argument("--sync-feeder-to-prod", action="store_true", help="将守恒校验通过的精确联接季频持仓同步至生产库 etf_aux_events(FEEDER_QUARTERLY)")
     parser.add_argument("--sync-feeder-2026", action="store_true", help="额外解析重点目标 ETF 2026Q1–Q3 联接持仓（严格 validation_eligible=0）并辅以联接基金 np-cnotice 去重金额同步至生产库")
     args = parser.parse_args()
+    args.db = require_work_db(args.db)
 
     cfg = load_watchlist()
     if args.codes.strip():
@@ -1325,7 +1377,11 @@ def main() -> None:
     else:
         target_codes = [e["code"] for e in cfg["etfs"] if e.get("huijin_core")]
 
-    s = requests.Session()
+    with requests.Session() as s:
+        _parse_and_save(args, target_codes, s)
+
+
+def _parse_and_save(args: argparse.Namespace, target_codes: list[str], s: requests.Session) -> None:
     s.trust_env = False
     s.headers.update(
         {

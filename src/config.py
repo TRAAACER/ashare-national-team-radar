@@ -23,6 +23,15 @@ POLICY_EVENTS_SEED_PATH = (
     _EXTERNAL_EVENTS_SEED if _EXTERNAL_EVENTS_SEED.exists() else _BUNDLED_EVENTS_SEED
 )
 
+_EXTERNAL_HOLIDAYS = ROOT_DIR / "config" / "a_share_holidays.yaml"
+_BUNDLED_HOLIDAYS = BUNDLE_DIR / "config" / "a_share_holidays.yaml"
+A_SHARE_HOLIDAYS_PATH = (
+    _EXTERNAL_HOLIDAYS if _EXTERNAL_HOLIDAYS.exists() else _BUNDLED_HOLIDAYS
+)
+
+# v4.6.1 正式盲测时点分界日（早于此日且无真实首次到达时间的存量记录永不补造当前时间戳）
+PROVENANCE_CUTOVER_DATE = "2026-12-15"
+
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gjdjk.db"
 WEB_DIR = (ROOT_DIR / "web") if (ROOT_DIR / "web").exists() else (BUNDLE_DIR / "web")
@@ -34,6 +43,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_wave_daily_repeat": False,  # False=仅波段状态变化时弹窗（启动/10日确认/反转/1日急报），True=波段内每日大额继续弹窗
     "notify_announcements": True,       # 新官宣增持公告立刻高优推送
     "notify_health_alerts": True,       # 连续缺数/同步报错等数据源故障时自动弹出醒目预警
+    "notify_maintenance_reminders": True,  # 年度休市日历、半年度体检与突发非整数折算维护窗口自动弹窗提醒（每周期仅1次）
+    "maintenance_completed_cycles": {},    # 已完成的维护周期记录 {cycle_id: {completed_at, note}}
     # 飞书机器人 Webhook
     "feishu_enabled": False,
     "feishu_webhook": "",
