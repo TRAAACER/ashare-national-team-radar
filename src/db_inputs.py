@@ -17,6 +17,68 @@ def _vals_differ(old: Any, new: Any, eps: float = 1e-9) -> bool:
     return str(old).strip() != str(new).strip()
 
 
+_FHSP_SPLIT_KEYWORDS = ("拆分", "分拆", "折算", "合并")
+_FHSP_DIV_KEYWORDS = ("分红", "派现金", "派息", "现金红利", "派发红利")
+_FHSP_NONE_KEYWORDS = ("不分红", "暂不分红", "无分红", "不分配", "暂不分配")
+
+
+def _normalize_fhsp_semantic(val: Any) -> str:
+    """将跨源 fhsp 文本归一到稳定语义桶，消除 pingzhongdata/lsjz 措辞与金额格式差异造成的伪修订。"""
+    text = str(val or "").strip()
+    if not text:
+        return ""
+    if any(k in text for k in _FHSP_NONE_KEYWORDS):
+        return ""
+    lower = text.lower()
+    has_split = any(k in text for k in _FHSP_SPLIT_KEYWORDS) or "split" in lower
+    has_div = any(k in text for k in _FHSP_DIV_KEYWORDS)
+    if has_split and not has_div:
+        return "split"
+    if has_div and not has_split:
+        return "dividend"
+    return text
+
+
+def _normalize_fhsp_prefix(val: Any) -> str:
+    """为缺少前缀的跨源 FHSP 文本补齐规范前缀，并清除明确不分红/不分配字样，防止降级源丢失 detect_split_factor / B2 关键词."""
+    text = str(val or "").strip()
+    if not text:
+        return ""
+    bucket = _normalize_fhsp_semantic(text)
+    if bucket == "":
+        return ""
+    if bucket == "split":
+        return text if "拆分" in text else f"拆分：{text}"
+    if bucket == "dividend":
+        return text if "分红" in text else f"分红：{text}"
+    return text
+
+
+def _fhsp_differs(old: Any, new: Any) -> bool:
+    """比较两个非空 fhsp 文本是否发生语义级变化（忽略 None->val 首见与同语义桶跨源措辞差异）。"""
+    if old is None or new is None:
+        return False
+    return _normalize_fhsp_semantic(old) != _normalize_fhsp_semantic(new)
+
+
+def _merge_fhsp_value(old: Any, new: Any) -> str | None:
+    """合并同语义桶 fhsp 时保留含下游关键词（分红 / 拆分·折算）的规范前缀，防止未归一写入剥离关键词."""
+    if new is None:
+        return None
+    new_s = str(new).strip()
+    if old is None:
+        return new_s
+    old_s = str(old).strip()
+    if not old_s or _fhsp_differs(old_s, new_s):
+        return new_s
+    bucket = _normalize_fhsp_semantic(old_s)
+    if bucket == "dividend" and "分红" in old_s and "分红" not in new_s:
+        return old_s
+    if bucket == "split" and ("拆分" in old_s or "折算" in old_s) and ("拆分" not in new_s and "折算" not in new_s):
+        return old_s
+    return new_s
+
+
 def _val_to_log_str(val: Any) -> str | None:
     if val is None:
         return None
@@ -77,12 +139,16 @@ def merge_etf_input(
     merged = old.copy()
     source = "patch_etf_daily_rows" if patch else "upsert_etf_daily_rows"
     rec_key = f"{str(row['trade_date'])[:10]}:{row['code']}"
-    fields = ("nav", "nav_pct_chg", "total_shares", "share_source", "fhsp",
-              "tail_amount", "tail_share", "tail_ratio")
+    fields = ("nav", "nav_pct_chg", "total_shares", "share_source", "fhsp")
     if not patch:
-        fields += ("close", "pct_chg", "volume")
+        fields += ("close", "pct_chg")
     for field in fields:
-        value = resolve_share_source(old, row) if field == "share_source" else row.get(field)
+        if field == "share_source":
+            value = resolve_share_source(old, row)
+        elif field == "fhsp":
+            value = _merge_fhsp_value(old.get("fhsp"), row.get("fhsp"))
+        else:
+            value = row.get(field)
         if value is None:
             continue
         merged[field] = value
@@ -90,7 +156,8 @@ def merge_etf_input(
         # 有旧份额的未知来源升格为可核验来源时，也须在升格当刻重新检查可用性。
         if field == "share_source" and old.get("total_shares") is not None:
             before = before or ""
-        if _vals_differ(before, value):
+        differ = _fhsp_differs(before, value) if field == "fhsp" else _vals_differ(before, value)
+        if differ:
             revisions.append((
                 observed_at, "etf_daily", rec_key, field,
                 _val_to_log_str(old.get(field)), _val_to_log_str(value), source,

@@ -1041,7 +1041,8 @@ class SyncService:
                 )
                 latest_persisted = self.db.get_latest_daily_log()
                 latest_rev = str(((latest_persisted or {}).get("meta") or {}).get("engine_revision") or "")
-                needs_engine_recompute = bool(latest_persisted) and latest_rev != "v4.6.1"
+                needs_tail_rev_recompute = self.db.needs_tail_rev_recompute()
+                needs_engine_recompute = (bool(latest_persisted) and latest_rev != "v4.6.1") or needs_tail_rev_recompute
 
                 if not past_incomplete and not today_needed and not needs_ctl_upgrade_backfill:
                     new_anns_skip = self._sync_announcements(settings, is_initial=False)
@@ -1073,8 +1074,10 @@ class SyncService:
                     maint_reminded = self._dispatch_maintenance_reminders(settings, now)
                     msg = f"数据已是最新（核实至 {latest_market_date}），跳过重复抓取" + (
                         f"（自动更新至 {new_rd} 底牌并重算）" if new_rd_landed else (
-                            "（已自动升级至 v4.6.1 重算）" if needs_engine_recompute else (
-                                "（已例行检查底牌）" if did_h else ""
+                            "（已自动清理尾盘伪修订并重算）" if (needs_tail_rev_recompute and latest_rev == "v4.6.1") else (
+                                "（已自动升级至 v4.6.1 重算）" if needs_engine_recompute else (
+                                    "（已例行检查底牌）" if did_h else ""
+                                )
                             )
                         )
                     ) + (
@@ -1242,7 +1245,7 @@ class SyncService:
                                 "nav": nr.get("nav"),
                                 "acc_nav": nr.get("acc_nav"),
                                 "nav_pct_chg": nr.get("nav_pct_chg"),
-                                "fhsp": nr.get("fhsp", ""),
+                                "fhsp": nr.get("fhsp"),
                                 "share_source": r.get("share_source", ""),
                             }
                         )

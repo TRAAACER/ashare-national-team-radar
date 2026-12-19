@@ -441,6 +441,13 @@ def fetch_all_etf_daily(
     return all_rows
 
 
+def _normalize_lsjz_fhsp(raw: Any) -> str:
+    """为缺少前缀的跨源 FHSP 文本补齐规范前缀，防止降级源丢失 detect_split_factor / B2 关键词."""
+    from src.db_inputs import _normalize_fhsp_prefix
+
+    return _normalize_fhsp_prefix(raw)
+
+
 def _fetch_etf_nav_lsjz(
     code: str,
     page_size: int = 100,
@@ -498,7 +505,7 @@ def _fetch_etf_nav_lsjz(
                     "nav": nav_v,
                     "acc_nav": _safe_float(it.get("LJJZ")),
                     "nav_pct_chg": _safe_float(it.get("JZZZL")),
-                    "fhsp": str(it.get("FHSP") or "").strip(),
+                    "fhsp": _normalize_lsjz_fhsp(it.get("FHSP")),
                 }
             )
         if not set(page_dates).difference(scanned) or len(items) < eff_page_size:
@@ -557,7 +564,7 @@ def _parse_nav_trends(
             "nav": val,
             "acc_nav": ac_map.get(day),
             "nav_pct_chg": _safe_float(it.get("equityReturn")),
-            "fhsp": str(it.get("unitMoney") or "").strip(),
+            "fhsp": _normalize_lsjz_fhsp(it.get("unitMoney")),
         }
     return [out[d] for d in sorted(out)]
 
@@ -672,8 +679,8 @@ def _parse_tail_metrics_from_klines(code: str, klines: list[Any]) -> list[dict[s
             continue
         tail_amt = sum(hhmm_map[hh] for hh in _REQUIRED_TAIL_BARS)
         tail_share = tail_amt / total_amt
-        if tail_history:
-            base = sum(tail_history[-5:]) / len(tail_history[-5:])
+        if len(tail_history) >= 5:
+            base = sum(tail_history[-5:]) / 5.0
             tail_ratio = round(tail_amt / base, 3) if base > 0 else 1.0
         else:
             tail_ratio = None

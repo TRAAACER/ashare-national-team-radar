@@ -14,7 +14,7 @@ import yaml
 from bs4 import BeautifulSoup
 
 from src.config import POLICY_EVENTS_SEED_PATH
-from src.db import _statutory_published_at
+from src.db import _quarter_statutory_published_at, _statutory_published_at
 from src.fetchers._validation import source_date
 from src.fetchers.http_client import FetchPool, completed_fetches, request_with_fallback
 
@@ -117,22 +117,6 @@ def _parse_cninfo_pub_date(raw_ts: Any) -> str | None:
         except ValueError:
             return None
     return None
-
-
-def _quarter_statutory_published_at(report_date: str) -> str:
-    if not report_date or len(report_date) < 10:
-        return report_date or ""
-    yr = int(report_date[:4])
-    mmdd = report_date[5:10]
-    if mmdd == "03-31":
-        return f"{yr}-04-25"
-    if mmdd == "06-30":
-        return f"{yr}-08-31"
-    if mmdd == "09-30":
-        return f"{yr}-10-28"
-    if mmdd == "12-31":
-        return f"{yr + 1}-03-31"
-    return _statutory_published_at(report_date)
 
 
 def is_valid_periodic_pub_date(report_date: str, pub_date: str) -> bool:

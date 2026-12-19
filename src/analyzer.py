@@ -1471,10 +1471,15 @@ class NationalTeamAnalyzer(AnalysisInputs, AnalysisReporting):
                 )
             daily_logs_all[d] = log_obj
 
+        tail_rev_pending = (target_dates is None) and self.db.needs_tail_rev_recompute()
         if target_dates:
             dates_to_write = [d for d in dates_sorted if d in target_dates and d in daily_logs_all]
         elif min_log_date:
-            dates_to_write = [d for d in dates_sorted if d >= min_log_date and d in daily_logs_all]
+            preserved_noted = set(self.db.get_noted_log_dates_before(min_log_date)) if tail_rev_pending else set()
+            dates_to_write = [
+                d for d in dates_sorted
+                if (d >= min_log_date or d in preserved_noted) and d in daily_logs_all
+            ]
         else:
             dates_to_write = [d for d in dates_sorted if d in daily_logs_all]
 
@@ -1511,4 +1516,5 @@ class NationalTeamAnalyzer(AnalysisInputs, AnalysisReporting):
             min_log_date=min_log_date,
             inventory_rows=inventory_rows_to_write,
             lease_owner_id=lease_owner_id,
+            clear_tail_rev_flag=(target_dates is None),
         )

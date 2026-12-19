@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import sqlite3
 from typing import Callable
 
 from src.config import PROVENANCE_CUTOVER_DATE
+
+
+def _latest_observed_at(values: list[str]) -> str | None:
+    """按真实时间序取最新 observed_at（兼容不同时区偏移与微秒精度），非 ISO 时退回字典序."""
+    valid = [str(v) for v in values if v is not None and str(v).strip()]
+    if not valid:
+        return None
+    parsed: list[tuple[datetime, str]] = []
+    for raw in valid:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return max(valid)
+        if dt.tzinfo is None:
+            return max(valid)
+        parsed.append((dt, raw))
+    return max(parsed, key=lambda x: x[0])[1]
 
 
 def _execute_schema(conn: sqlite3.Connection, script: str) -> None:
@@ -511,6 +529,60 @@ def initialize_schema(
         END;
         """
     )
+
+    # v4.6.1 一次性幂等清理：仅针对 input_revision_log 中存在 tail_amount/tail_share/tail_ratio 伪修订记录的
+    # etf_daily 行，将其 last_revised_at 重算为非 tail_* 核心修订的 MAX(observed_at)（无则置 NULL）；
+    # 严禁触碰只追加表 shadow_evidence_ledger 与 input_revision_log。命中 >0 行时置待重算标记以刷新 daily_logs 缓存。
+    tail_rev_cleanup_row = conn.execute(
+        "SELECT value_json FROM app_settings WHERE key = '_v461_tail_rev_cleanup'"
+    ).fetchone()
+    if tail_rev_cleanup_row is None:
+        now_s = _now_str()
+        tail_keys = [
+            str(r["record_key"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT record_key
+                FROM input_revision_log
+                WHERE table_name = 'etf_daily'
+                  AND field_name IN ('tail_amount', 'tail_share', 'tail_ratio')
+                """
+            ).fetchall()
+        ]
+        cleaned_rows = 0
+        for rec_key in tail_keys:
+            if ":" not in rec_key:
+                continue
+            td, code = rec_key.split(":", 1)
+            obs_rows = conn.execute(
+                """
+                SELECT observed_at
+                FROM input_revision_log
+                WHERE table_name = 'etf_daily'
+                  AND record_key = ?
+                  AND field_name NOT IN ('tail_amount', 'tail_share', 'tail_ratio')
+                """,
+                (rec_key,),
+            ).fetchall()
+            true_rev = _latest_observed_at([r["observed_at"] for r in obs_rows])
+            cur = conn.execute(
+                """
+                UPDATE etf_daily
+                SET last_revised_at = ?
+                WHERE trade_date = ? AND code = ? AND last_revised_at IS NOT ?
+                """,
+                (true_rev, td, code, true_rev),
+            )
+            cleaned_rows += int(cur.rowcount or 0)
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('_v461_tail_rev_cleanup', 'true', ?)",
+            (now_s,),
+        )
+        if cleaned_rows > 0:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('_v461_tail_rev_needs_recompute', 'true', ?)",
+                (now_s,),
+            )
 
     # v4.6.0 一次性幂等迁移：将旧库已核验的 000300 新浪成交量回填至 volume/volume_unit='sina_shares'/data_source='sina_json'
     bm_mig_row = conn.execute(

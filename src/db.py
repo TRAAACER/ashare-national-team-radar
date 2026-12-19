@@ -14,7 +14,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from src.db_inputs import _val_to_log_str, _vals_differ, load_etf_snapshot, merge_etf_input, resolve_share_source
+from src.db_inputs import (
+    _fhsp_differs,
+    _merge_fhsp_value,
+    _val_to_log_str,
+    _vals_differ,
+    load_etf_snapshot,
+    merge_etf_input,
+    resolve_share_source,
+)
 from src.db_schema import ensure_column, initialize_schema
 from src.config import DB_PATH, DEFAULT_SETTINGS, PROVENANCE_CUTOVER_DATE
 
@@ -113,7 +121,10 @@ def _statutory_published_at(report_date: str) -> str:
     """若数据源未提供实际披露日，按基金信息披露法定最晚日期推算有效可用日，避免历史前视偏差."""
     if not report_date or len(report_date) < 10:
         return report_date or ""
-    year = int(report_date[:4])
+    try:
+        year = int(report_date[:4])
+    except ValueError:
+        return report_date
     mmdd = report_date[5:10]
     if mmdd == "12-31":
         # 年报法定披露截止次年 3 月 31 日
@@ -122,6 +133,26 @@ def _statutory_published_at(report_date: str) -> str:
         # 半年报法定披露截止当年 8 月 31 日
         return f"{year}-08-31"
     return report_date
+
+
+def _quarter_statutory_published_at(report_date: str) -> str:
+    """季度报告法定披露兜底截止日（供 eastmoney_gmbd 缺失 JJGG 精确公告日时使用）."""
+    if not report_date or len(report_date) < 10:
+        return report_date or ""
+    try:
+        yr = int(report_date[:4])
+    except ValueError:
+        return report_date
+    mmdd = report_date[5:10]
+    if mmdd == "03-31":
+        return f"{yr}-04-25"
+    if mmdd == "06-30":
+        return f"{yr}-08-31"
+    if mmdd == "09-30":
+        return f"{yr}-10-28"
+    if mmdd == "12-31":
+        return f"{yr + 1}-03-31"
+    return _statutory_published_at(report_date)
 
 
 class Database:
@@ -422,6 +453,35 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM input_revision_log").fetchone()
             return int(row["cnt"] or 0) if row else 0
+
+    def needs_tail_rev_recompute(self) -> bool:
+        """检查 _v461_tail_rev_cleanup 是否命中清理并待执行一次全量重算刷新 daily_logs 缓存."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = '_v461_tail_rev_needs_recompute'"
+            ).fetchone()
+            return row is not None and str(row["value_json"] or "").strip().lower() == "true"
+
+    def get_noted_log_dates_before(self, min_log_date: str) -> list[str]:
+        """返回早于 min_log_date 但因含个人备注/标签而在窗口裁剪后仍保留的 daily_logs 日期列表."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT trade_date FROM daily_logs
+                WHERE trade_date < ?
+                  AND (
+                      TRIM(COALESCE(user_note, '')) != ''
+                      OR TRIM(COALESCE(user_tags, '')) != ''
+                      OR trade_date IN (
+                          SELECT trade_date FROM user_notes
+                          WHERE TRIM(COALESCE(user_note, '')) != '' OR TRIM(COALESCE(user_tags, '')) != ''
+                      )
+                  )
+                ORDER BY trade_date ASC
+                """,
+                (min_log_date,),
+            ).fetchall()
+            return [str(r["trade_date"]) for r in rows]
 
     @staticmethod
     def _registered_baseline(conn: sqlite3.Connection, cutover: str) -> dict[str, Any] | None:
@@ -785,7 +845,7 @@ class Database:
                         r.get("nav"),
                         r.get("acc_nav"),
                         r.get("nav_pct_chg"),
-                        r.get("fhsp") if "fhsp" in r else None,
+                        merged.get("fhsp") if "fhsp" in r and r.get("fhsp") is not None else None,
                         r.get("total_shares"),
                         r.get("share_delta"),
                         r.get("net_flow_yi"),
@@ -903,7 +963,7 @@ class Database:
                         r.get("nav"),
                         r.get("acc_nav"),
                         r.get("nav_pct_chg"),
-                        r.get("fhsp"),
+                        merged.get("fhsp") if r.get("fhsp") is not None else None,
                         r.get("total_shares"),
                         r.get("tail_amount"),
                         r.get("tail_share"),
@@ -931,7 +991,7 @@ class Database:
                     total_shares = COALESCE(?, total_shares),
                     tail_amount = COALESCE(?, tail_amount),
                     tail_share = COALESCE(?, tail_share),
-                    tail_ratio = COALESCE(?, tail_ratio),
+                    tail_ratio = COALESCE(tail_ratio, ?),
                     share_source = COALESCE(?, share_source),
                     first_seen_at = ?,
                     shares_first_seen_at = ?,
@@ -1139,6 +1199,8 @@ class Database:
         min_log_date: str | None = None,
         inventory_rows: list[dict[str, Any]] | None = None,
         lease_owner_id: str | None = None,
+        *,
+        clear_tail_rev_flag: bool = False,
     ) -> int:
         """
         在单次原子短事务中统一发布派生资金流、逐日库存状态与每日日志，杜绝读到“新明细+旧日志”撕裂状态；
@@ -1177,6 +1239,8 @@ class Database:
                 )
             for log_obj in daily_logs:
                 self._upsert_daily_log_in_conn(conn, log_obj, now)
+            if clear_tail_rev_flag:
+                conn.execute("DELETE FROM app_settings WHERE key = '_v461_tail_rev_needs_recompute'")
         return len(daily_logs)
 
     def get_all_etf_daily(self, start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
@@ -2564,9 +2628,17 @@ class Database:
             for it in items:
                 code = str(it["code"])
                 rd = str(it["report_date"])
-                pub = str(it.get("published_at") or _statutory_published_at(rd))
+                stat_pub = _quarter_statutory_published_at(rd)
+                fallback_pubs = {stat_pub, _statutory_published_at(rd)}
+                raw_pub = str(it.get("published_at") or "").strip()
+                pub = raw_pub or stat_pub
                 exp_fs = str(it.get("first_seen_at") or "").strip() or None
                 ex = existing_map.get((code, rd))
+                if ex is not None:
+                    ex_pub = str(ex.get("published_at") or "").strip()
+                    # 零 Schema 改动保护：已有非兜底精确披露日不被法定截止日覆写（防 JJGG 限频降级刷伪修订并打断季末复核）
+                    if ex_pub and ex_pub not in fallback_pubs and (not raw_pub or raw_pub in fallback_pubs):
+                        pub = ex_pub
                 if ex is None:
                     can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
                     fs_val = exp_fs or (now_iso if can_stamp else None)
@@ -2705,6 +2777,8 @@ class Database:
                 code = str(r["code"])
                 ex = existing_map.get((td, code))
                 share_source = resolve_share_source(ex or {}, r)
+                inc_fhsp = r.get("fhsp") if "fhsp" in r else None
+                eff_fhsp = _merge_fhsp_value(ex.get("fhsp") if ex else None, inc_fhsp)
                 exp_fs = str(r.get("first_seen_at") or "").strip() or None
                 can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
                 if ex is None:
@@ -2717,9 +2791,10 @@ class Database:
                         ("nav", ex.get("nav"), r.get("nav")),
                         ("total_shares", ex.get("total_shares"), r.get("total_shares")),
                         ("share_source", ex.get("share_source"), share_source),
-                        ("fhsp", ex.get("fhsp"), r.get("fhsp")),
+                        ("fhsp", ex.get("fhsp"), eff_fhsp),
                     ):
-                        if new_v is not None and _vals_differ(old_v, new_v):
+                        differ = _fhsp_differs(old_v, new_v) if fname == "fhsp" else _vals_differ(old_v, new_v)
+                        if new_v is not None and differ:
                             revisions.append(
                                 (
                                     now_iso,
@@ -2741,7 +2816,7 @@ class Database:
                     "nav": r.get("nav") if r.get("nav") is not None else (ex.get("nav") if ex else None),
                     "total_shares": r.get("total_shares") if r.get("total_shares") is not None else (ex.get("total_shares") if ex else None),
                     "share_source": share_source,
-                    "fhsp": r.get("fhsp") if r.get("fhsp") is not None else (ex.get("fhsp") if ex else None),
+                    "fhsp": eff_fhsp if eff_fhsp is not None else (ex.get("fhsp") if ex else None),
                     "first_seen_at": fs_val,
                     "last_revised_at": rev_val,
                 }
@@ -2757,7 +2832,7 @@ class Database:
                         r.get("nav"),
                         r.get("acc_nav"),
                         r.get("nav_pct_chg"),
-                        r.get("fhsp") if "fhsp" in r else None,
+                        eff_fhsp,
                         r.get("total_shares"),
                         r.get("share_delta"),
                         r.get("net_flow_yi"),
@@ -2828,13 +2903,15 @@ class Database:
                 if ex is None:
                     continue
                 inc_fhsp = r.get("fhsp") if "fhsp" in r else None
+                eff_fhsp = _merge_fhsp_value(ex.get("fhsp"), inc_fhsp)
                 rec_key = f"{td}:{code}"
                 row_revised = False
                 for fname, old_v, new_v in (
                     ("nav", ex.get("nav"), r.get("nav")),
-                    ("fhsp", ex.get("fhsp"), inc_fhsp),
+                    ("fhsp", ex.get("fhsp"), eff_fhsp),
                 ):
-                    if new_v is not None and _vals_differ(old_v, new_v):
+                    differ = _fhsp_differs(old_v, new_v) if fname == "fhsp" else _vals_differ(old_v, new_v)
+                    if new_v is not None and differ:
                         revisions.append(
                             (
                                 now_iso,
@@ -2850,15 +2927,15 @@ class Database:
                 rev_val = now_iso if row_revised else ex.get("last_revised_at")
                 if r.get("nav") is not None:
                     ex["nav"] = r.get("nav")
-                if inc_fhsp is not None:
-                    ex["fhsp"] = inc_fhsp
+                if eff_fhsp is not None:
+                    ex["fhsp"] = eff_fhsp
                 ex["last_revised_at"] = rev_val
                 updates.append(
                     (
                         r.get("nav"),
                         r.get("acc_nav"),
                         r.get("nav_pct_chg"),
-                        inc_fhsp,
+                        eff_fhsp,
                         rev_val,
                         now,
                         td,
