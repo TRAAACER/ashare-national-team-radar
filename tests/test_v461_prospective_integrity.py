@@ -871,10 +871,43 @@ def test_p0_3_sync_post_commit_clock_avoids_self_lock_and_logs_errors(tmp_path: 
 @pytest.mark.skipif(not HAS_PROD_DB, reason="Local data/gjdjk.db not present")
 def test_p0_4_real_db_1125_clock_rollback_13_to_12_and_1214_settle_at_1215_1600(tmp_path: Path) -> None:
     """在本地库只读副本上复现 GPT ui_audit/ledger_audit：11-25 在 11-26 14:59:59 回滚候选 13->12 且各接口一致；12-14 在 12-15 16:00 不再卡 WAIT."""
-    import shutil
+    from contextlib import closing
 
     tmp_db = tmp_path / "gjdjk_copy.db"
-    shutil.copyfile(PROD_DB, tmp_db)
+    # 使用只读 SQLite 在线备份复制临时副本（WAL 安全且绝不触碰 data/gjdjk.db），
+    # 并裁剪到 2026-12-14 收盘快照边界（移除 >= 2026-12-15 未来行及事后修订时间戳），
+    # 防止实盘库随日常同步增长后破坏该时间边界回归用例。
+    with (
+        closing(sqlite3.connect(f"{PROD_DB.resolve().as_uri()}?mode=ro", uri=True)) as src_conn,
+        closing(sqlite3.connect(str(tmp_db))) as dst_conn,
+    ):
+        src_conn.backup(dst_conn)
+        for tbl in ("etf_daily", "benchmark_daily", "control_etf_daily", "daily_logs", "etf_inventory_daily", "user_notes"):
+            dst_conn.execute(f"DELETE FROM {tbl} WHERE trade_date > '2026-12-14'")
+        dst_conn.execute(
+            "UPDATE etf_daily SET first_seen_at = NULL, shares_first_seen_at = NULL, "
+            "nav_first_seen_at = NULL, last_revised_at = NULL"
+        )
+        dst_conn.execute("UPDATE benchmark_daily SET first_seen_at = NULL, last_revised_at = NULL")
+        dst_conn.execute("UPDATE control_etf_daily SET first_seen_at = NULL, last_revised_at = NULL")
+        dst_conn.execute(
+            "DELETE FROM etf_aux_events WHERE COALESCE(NULLIF(published_at, ''), event_date) > '2026-12-14'"
+        )
+        dst_conn.execute("UPDATE etf_aux_events SET first_seen_at = NULL, last_revised_at = NULL")
+        dst_conn.execute(
+            "DELETE FROM announcements WHERE COALESCE(NULLIF(publish_date, ''), substr(created_at, 1, 10)) > '2026-12-14'"
+        )
+        dst_conn.execute("UPDATE announcements SET first_seen_at = NULL, last_revised_at = NULL")
+        for tbl in ("etf_holdings", "etf_holdings_raw", "etf_gross_flows", "etf_holder_structure"):
+            dst_conn.execute(
+                f"DELETE FROM {tbl} WHERE COALESCE(NULLIF(published_at, ''), report_date) > '2026-12-14'"
+            )
+            cols = {r[1] for r in dst_conn.execute(f"PRAGMA table_info({tbl})")}
+            sets = [f"{c} = NULL" for c in ("first_seen_at", "last_revised_at") if c in cols]
+            if sets:
+                dst_conn.execute(f"UPDATE {tbl} SET {', '.join(sets)}")
+        dst_conn.commit()
+
     db = Database(tmp_db)
     svc = SyncService(db)
     svc.analyzer.recompute_all()

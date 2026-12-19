@@ -129,7 +129,25 @@ def test_maintenance_popup_dispatch_dedup_and_api(tmp_path: Path) -> None:
     assert r0.json()["due_count"] == 0
     assert r0.json()["runbook_path"] == RUNBOOK_REL_PATH
 
-    # 2026-12-22 命中 2027 休市日历维护窗口，首次派发弹窗 1 次，再次调用因 Outbox 去重不再弹出
+    # 2027 已转正移入 verified_years：整个 2026-12-20 ~ 2027-01-31 窗口自动消警（无需手工标记完成）
+    for as_of_qs in (
+        "2026-12-20T00:00:00%2B08:00",
+        "2026-12-22T10:00:00%2B08:00",
+        "2027-01-15T10:00:00%2B08:00",
+        "2027-01-31T23:59:59%2B08:00",
+    ):
+        r_cleared = client.get(f"/api/maintenance?as_of={as_of_qs}")
+        assert r_cleared.status_code == 200
+        body_cleared = r_cleared.json()
+        assert body_cleared["due_count"] == 0
+        assert body_cleared["due_tasks"] == []
+        assert body_cleared["completed_cycles"] == {}
+        upcoming_ids = [u["cycle_id"] for u in body_cleared["upcoming_schedule"]]
+        assert "holiday_calendar:2027" not in upcoming_ids
+        if as_of_qs.startswith(("2026-12-22", "2027-01-")):
+            assert "holiday_calendar:2028" in upcoming_ids
+
+    # 2027-12-22 命中 2028 暂定休市日历维护窗口，首次派发弹窗 1 次，再次调用因 Outbox 去重不再弹出
     sent_calls: list[dict] = []
 
     def _fake_dispatch(settings, title, body, launch_url="", extra=None, channels=None):
@@ -137,17 +155,24 @@ def test_maintenance_popup_dispatch_dedup_and_api(tmp_path: Path) -> None:
         return {ch: (True, "ok") for ch in (channels or [])}
 
     settings = db.get_settings()
-    dt_due = datetime(2026, 12, 22, 22, 30, tzinfo=BEIJING_TZ)
+    with patch("src.sync_service.dispatch_notification", side_effect=_fake_dispatch):
+        rem_cleared = svc._dispatch_maintenance_reminders(
+            settings, datetime(2026, 12, 22, 22, 30, tzinfo=BEIJING_TZ)
+        )
+    assert rem_cleared == []
+    assert sent_calls == []
+
+    dt_due = datetime(2027, 12, 22, 22, 30, tzinfo=BEIJING_TZ)
     with patch("src.sync_service.dispatch_notification", side_effect=_fake_dispatch):
         rem1 = svc._dispatch_maintenance_reminders(settings, dt_due)
         rem2 = svc._dispatch_maintenance_reminders(settings, dt_due)
 
-    assert rem1 == ["holiday_calendar:2027"]
+    assert rem1 == ["holiday_calendar:2028"]
     assert rem2 == []
     assert len(sent_calls) == 1
     assert sent_calls[0]["extra"]["verdict_code"] == "MAINTENANCE_REMINDER"
     assert RUNBOOK_REL_PATH in sent_calls[0]["body"]
-    assert "holiday_calendar:2027" in sent_calls[0]["body"]
+    assert "holiday_calendar:2028" in sent_calls[0]["body"]
 
     # 弹窗 HTML 渲染与主题色验证
     assert _theme_for_verdict("MAINTENANCE_REMINDER")[0] == "#4F46E5"
@@ -157,7 +182,7 @@ def test_maintenance_popup_dispatch_dedup_and_api(tmp_path: Path) -> None:
             "body": sent_calls[0]["body"],
             "verdict_code": "MAINTENANCE_REMINDER",
             "verdict_label": "定期维护提醒",
-            "trade_date": "2026-12-22",
+            "trade_date": "2027-12-22",
         }
     )
     assert "定期维护提醒" in html_out

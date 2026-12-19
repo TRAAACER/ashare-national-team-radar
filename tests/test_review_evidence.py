@@ -221,7 +221,7 @@ def test_production_cutoff_ignores_stale_floor_in_payload():
     ) == []
 
 
-@pytest.mark.parametrize("observation,year", [("2026-12-31", 2027), ("2027-01-04", 2027), ("2028-01-04", 2028)])
+@pytest.mark.parametrize("observation,year", [("2027-12-31", 2028), ("2028-01-04", 2028), ("2029-01-02", 2029)])
 def test_unverified_calendar_blocks_official_freeze_but_not_preview(observation, year):
     deadline = f"{next_trading_day(observation)}T15:00:00+08:00"
     rec = dict(strict_replay_state="WATCH", side=1, earliest_next_close=deadline,
@@ -234,6 +234,96 @@ def test_unverified_calendar_blocks_official_freeze_but_not_preview(observation,
     assert audit["payload"]["unverified_calendar_years"] == [year]
     assert not audit["timestamps_proven"] and audit["side"] is None
     assert audit["earliest_next_close"] == deadline and rec["side"] == 1 and rec["timestamps_proven"]
+
+
+def test_verified_2027_cross_year_freeze_and_provisional_audit_immutability(tmp_path):
+    import sqlite3
+    from unittest.mock import patch
+    from src.db import Database
+    from src.server import _apply_live_freeze_clock
+
+    holidays, meta = load_holiday_calendar()
+    verified = ev.verified_calendar_years(meta, holidays)
+    assert {"2026", "2027"} <= verified
+    assert 2027 not in meta["provisional_years"]
+    assert 2028 in meta["provisional_years"] and "2028" not in verified
+
+    # 2027 官方节假日关键跨日边界（含跨年）及 2028 端午（正五月初五 05-28 周日顺延 05-29，非闰五月 06-26/27）
+    for obs_d, next_d in (
+        ("2026-12-31", "2027-01-04"),
+        ("2027-02-04", "2027-02-15"),
+        ("2027-04-02", "2027-04-06"),
+        ("2027-04-30", "2027-05-06"),
+        ("2027-06-08", "2027-06-10"),
+        ("2027-09-14", "2027-09-16"),
+        ("2027-09-30", "2027-10-08"),
+        ("2027-12-31", "2028-01-04"),
+        ("2028-05-26", "2028-05-30"),
+    ):
+        assert next_trading_day(obs_d) == next_d
+    assert is_trading_day("2028-06-26") and is_trading_day("2028-06-27")
+
+    db = Database(tmp_path / "cross_year_cal.db")
+
+    # 2026-12-31 -> 2027-01-04 与 2027-01-04 -> 2027-01-05 两端均已核验，可正式定格落账且 API 升格为 ELIGIBLE
+    for obs, expected_next in (("2026-12-31", "2027-01-04"), ("2027-01-04", "2027-01-05")):
+        deadline = f"{expected_next}T15:00:00+08:00"
+        rec = dict(trade_date=obs, strict_replay_state="WATCH", side=1,
+                   earliest_next_close=deadline, data_ready_at=f"{obs}T16:00:00+08:00",
+                   timestamps_proven=True)
+        entry = ev.build_frozen_shadow_ledger_entries(
+            hs300_series={obs: rec}, reduction_series={}, asof=datetime.fromisoformat(deadline)
+        )[0]
+        assert entry["record_kind"] == "prospective_frozen" and entry["state"] == "WATCH"
+        assert entry["side"] == 1 and entry["timestamps_proven"] is True
+        assert db.append_shadow_ledger_entries([entry]) == 1
+        stored = db.get_shadow_ledger_entries(start_date=obs, end_date=obs)
+        assert len(stored) == 1 and stored[0]["record_kind"] == "prospective_frozen"
+        api = _apply_live_freeze_clock(
+            {"hs300_corroboration": rec}, datetime.fromisoformat(deadline),
+            cutover_date="2026-12-15", trade_date=obs,
+        )["hs300_corroboration"]
+        assert api["freeze_status"] == "ELIGIBLE" and api["strict_replay_state"] == "WATCH"
+
+    # 暂定年份 2028 只计审计；写入台账后即便后续核准也不改写/删除既有审计记录
+    obs_prov = "2027-12-31"
+    deadline_prov = "2028-01-04T15:00:00+08:00"
+    rec_prov = dict(strict_replay_state="WATCH", side=1, earliest_next_close=deadline_prov,
+                    data_ready_at=f"{obs_prov}T16:00:00+08:00", timestamps_proven=True)
+    prov_audit = ev.build_frozen_shadow_ledger_entries(
+        hs300_series={obs_prov: rec_prov}, reduction_series={}, asof=datetime.fromisoformat(deadline_prov)
+    )
+    assert len(prov_audit) == 1 and prov_audit[0]["record_kind"] == "prospective_audit"
+    assert db.append_shadow_ledger_entries(prov_audit) == 1
+    before_rows = db.get_shadow_ledger_entries(start_date=obs_prov, end_date=obs_prov)
+    assert len(before_rows) == 1 and before_rows[0]["state"] == "UNPROVEN_TIMESTAMP"
+    with pytest.raises(sqlite3.IntegrityError):
+        with db.connect() as conn:
+            conn.execute("UPDATE shadow_evidence_ledger SET state='WATCH' WHERE trade_date=?", (obs_prov,))
+    with pytest.raises(sqlite3.IntegrityError):
+        with db.connect() as conn:
+            conn.execute("DELETE FROM shadow_evidence_ledger WHERE trade_date=?", (obs_prov,))
+    assert db.get_shadow_ledger_entries(start_date=obs_prov, end_date=obs_prov) == before_rows
+
+    # 模拟后续 2028 转正后重跑追加：原 prospective_audit 既有记录保持完全不变（仅只追加、永不覆写）
+    approved_meta = {
+        **meta,
+        "verified_years": sorted(set(meta["verified_years"]) | {2028}),
+        "provisional_years": [y for y in meta["provisional_years"] if y != 2028],
+    }
+    with (
+        patch("src.sidecar_evidence.load_holiday_calendar", return_value=(holidays, approved_meta)),
+        patch("src.trading_calendar.load_holiday_calendar", return_value=(holidays, approved_meta)),
+    ):
+        after_entries = ev.build_frozen_shadow_ledger_entries(
+            hs300_series={obs_prov: rec_prov}, reduction_series={}, asof=datetime.fromisoformat(deadline_prov)
+        )
+        assert len(after_entries) == 1 and after_entries[0]["record_kind"] == "prospective_frozen"
+        db.append_shadow_ledger_entries(after_entries)
+    after_audit_rows = db.get_shadow_ledger_entries(
+        start_date=obs_prov, end_date=obs_prov, record_kind="prospective_audit"
+    )
+    assert after_audit_rows == before_rows
 
 
 @pytest.mark.parametrize("unit,volume,variant,expected", [
