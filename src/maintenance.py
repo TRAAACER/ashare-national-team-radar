@@ -1,9 +1,11 @@
 """
 GJDJK 定期维护提醒与 Agent 任务调度规则（离线确定性、零外部网络依赖）：
-  1. 每年 12 月下旬（12-20 ~ 次年 01-31）：若次年/当年 A 股休市日历尚未移入 verified_years -> 提醒校对 config/a_share_holidays.yaml；
-  2. 每年 4 月初（04-01 ~ 05-15）：上一年度年报披露季结束 -> 提醒做半年度体检、联接白名单复核与前瞻台账只读盲测对账；
-  3. 每年 9 月初（09-01 ~ 10-15）：当年中报披露季结束 -> 提醒做半年度体检、联接白名单复核与前瞻台账只读盲测对账；
-  4. 按需事件触发：近 30 日内若出现非整数折算/合份且未登记 official_split_factors -> 提醒补录精确公告比例。
+  1. 每年 12 月下旬（12-20 ~ 次年 01-31）：若次年/当年 A 股休市日历尚未移入 verified_years -> 提醒校对 config/a_share_holidays.yaml（并附带上年 Q4 季报 31 只 ETF 联接 PDF 离线解析指引）；
+  2. 每年 4 月初（04-01 ~ 05-15）：上一年度年报披露季结束 -> 提醒做半年度体检、联接白名单复核、Q4/Q1 31 只 ETF 联接 PDF 离线解析与前瞻台账只读盲测对账；
+  3. 每年 7 月底（07-25 ~ 08-15）：当年 Q2 季报披露季结束 -> 轻量提醒离线运行 31 只 ETF 联接 PDF 解析与北向季度持仓核对（每季最多弹窗 1 次）；
+  4. 每年 9 月初（09-01 ~ 10-15）：当年中报披露季结束 -> 提醒做半年度体检、联接白名单复核与前瞻台账只读盲测对账；
+  5. 每年 10 月底（10-30 ~ 11-20）：当年 Q3 季报披露季结束 -> 轻量提醒离线运行 31 只 ETF 联接 PDF 解析与北向季度持仓核对（每季最多弹窗 1 次）；
+  6. 按需事件触发：近 30 日内若出现非整数折算/合份且未登记 official_split_factors -> 提醒补录精确公告比例。
 
 设计原则：
   - 每个周期通过 SQLite Outbox（dedup_key = 'maint:{cycle_id}'）最多弹出 1 次大号置顶提醒卡片，绝不刷屏；
@@ -131,6 +133,7 @@ def evaluate_maintenance_tasks(
                         f"核对国务院与沪深交易所 {cal_target_year} 年休市公告（仅工作日休市日）",
                         f"更新 config/a_share_holidays.yaml 并将 {cal_target_year} 移入 verified_years",
                         f"顺手补录 {cal_target_year + 1} 年暂定休市日并运行测试验证",
+                        f"1 月下旬 {cal_target_year - 1}Q4 季报披露后，可离线执行 31 只 ETF 联接 PDF 解析（见手册任务 E）",
                     ],
                     "runbook_path": RUNBOOK_REL_PATH,
                     "runbook_section": "任务 A：holiday_calendar",
@@ -159,6 +162,7 @@ def evaluate_maintenance_tasks(
                     ),
                     "checklist": [
                         f"核查 {report_year}-12-31 年报是否恢复实名前十及 31 只 ETF feeder_verified / feeder_mode 口径",
+                        f"离线执行 31 只 ETF {report_year}Q4 及 4 月下旬 {today.year}Q1 季报联接 PDF 解析并核对北向季度持仓",
                         "检查全市场是否新出现国家队大额买入的大型宽基 ETF",
                         "读取 shadow_evidence_ledger 与 input_revision_log，按 PROSPECTIVE_EVAL_PROTOCOL 做只读盲测对账（不调参）",
                         "检查新浪/交易所/东财数据源健康并标记本周期完成",
@@ -168,6 +172,35 @@ def evaluate_maintenance_tasks(
                     "agent_prompt": (
                         f"请按 {RUNBOOK_REL_PATH} 中的【任务 B】执行 {report_year} 年报后的半年度体检与前瞻盲测只读对账"
                         f"（cycle_id: {cycle_id}），严格遵守防过拟合红线不调阈值，完成后标记该周期已完成。"
+                    ),
+                }
+            )
+
+    # 2.5 每年 7 月 25 日 ~ 8 月 15 日：Q2 季报 31 只 ETF 联接 PDF 离线解析与北向核对（轻量周期提醒）
+    if date(today.year, 7, 25) <= today <= date(today.year, 8, 15):
+        cycle_id = f"quarterly_feeder_pdf:{today.year}-Q2"
+        if cycle_id not in done_map:
+            tasks.append(
+                {
+                    "cycle_id": cycle_id,
+                    "task_type": "QUARTERLY_FEEDER_PDF_Q2",
+                    "severity": "info",
+                    "title": f"季度维护：{today.year} Q2 季报已披露，建议离线更新 31 只 ETF 联接份额",
+                    "window_desc": f"{today.year}-07-25 ~ {today.year}-08-15",
+                    "summary": (
+                        f"{today.year} 年二季报（{today.year}-06-30）披露窗口已结束，因生产主链路保持零 PDF 依赖，"
+                        "建议离线运行 31 只 ETF 联接 PDF 解析并核对北向季度持仓，以收紧披露后季末复核下界。"
+                    ),
+                    "checklist": [
+                        f"离线运行 scripts/parse_quarterly_reports_pdf.py --sync-feeder-only --skip-work-db --feeder-year {today.year}",
+                        f"核对 {today.year}-06-30 北向季度持仓（NORTHBOUND_QUARTERLY）与联接守恒/占比校验通过",
+                        "核验 /api/holdings 联接+北向收紧下界，完成后标记本周期已完成",
+                    ],
+                    "runbook_path": RUNBOOK_REL_PATH,
+                    "runbook_section": "任务 E：quarterly_feeder_pdf（Q2/Q3 季报联接离线解析）",
+                    "agent_prompt": (
+                        f"请按 {RUNBOOK_REL_PATH} 中的【任务 E】离线执行 {today.year} Q2 31 只 ETF 季报联接 PDF 解析与北向季度持仓核对"
+                        f"（cycle_id: {cycle_id}），保持 src/ 零 PDF 依赖，完成后标记该周期已完成。"
                     ),
                 }
             )
@@ -198,6 +231,35 @@ def evaluate_maintenance_tasks(
                     "agent_prompt": (
                         f"请按 {RUNBOOK_REL_PATH} 中的【任务 C】执行 {today.year} 中报后的半年度体检与前瞻盲测只读对账"
                         f"（cycle_id: {cycle_id}），严格遵守防过拟合红线不调阈值，完成后标记该周期已完成。"
+                    ),
+                }
+            )
+
+    # 3.5 每年 10 月 30 日 ~ 11 月 20 日：Q3 季报 31 只 ETF 联接 PDF 离线解析与北向核对（轻量周期提醒）
+    if date(today.year, 10, 30) <= today <= date(today.year, 11, 20):
+        cycle_id = f"quarterly_feeder_pdf:{today.year}-Q3"
+        if cycle_id not in done_map:
+            tasks.append(
+                {
+                    "cycle_id": cycle_id,
+                    "task_type": "QUARTERLY_FEEDER_PDF_Q3",
+                    "severity": "info",
+                    "title": f"季度维护：{today.year} Q3 季报已披露，建议离线更新 31 只 ETF 联接份额",
+                    "window_desc": f"{today.year}-10-30 ~ {today.year}-11-20",
+                    "summary": (
+                        f"{today.year} 年三季报（{today.year}-09-30）披露窗口已结束，因生产主链路保持零 PDF 依赖，"
+                        "建议离线运行 31 只 ETF 联接 PDF 解析并核对北向季度持仓，以收紧披露后季末复核下界。"
+                    ),
+                    "checklist": [
+                        f"离线运行 scripts/parse_quarterly_reports_pdf.py --sync-feeder-only --skip-work-db --feeder-year {today.year}",
+                        f"核对 {today.year}-09-30 北向季度持仓（NORTHBOUND_QUARTERLY）与联接守恒/占比校验通过",
+                        "核验 /api/holdings 联接+北向收紧下界，完成后标记本周期已完成",
+                    ],
+                    "runbook_path": RUNBOOK_REL_PATH,
+                    "runbook_section": "任务 E：quarterly_feeder_pdf（Q2/Q3 季报联接离线解析）",
+                    "agent_prompt": (
+                        f"请按 {RUNBOOK_REL_PATH} 中的【任务 E】离线执行 {today.year} Q3 31 只 ETF 季报联接 PDF 解析与北向季度持仓核对"
+                        f"（cycle_id: {cycle_id}），保持 src/ 零 PDF 依赖，完成后标记该周期已完成。"
                     ),
                 }
             )
@@ -263,7 +325,7 @@ def build_upcoming_maintenance_schedule(
     holidays_meta: dict[str, Any] | None,
     completed_cycles: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """返回接下来 12 个月内的 3 个固定例行维护节点预告（便于 API/前端或人工查阅）."""
+    """返回接下来 12 个月内的 5 个固定例行维护节点预告（年度休市日历、年报/中报半年度体检与 Q2/Q3 季报联接离线解析）."""
     today = _as_date(now_bj)
     done_map = completed_cycles if isinstance(completed_cycles, dict) else {}
     verified_years = _to_int_year_set((holidays_meta or {}).get("verified_years"))
@@ -305,6 +367,21 @@ def build_upcoming_maintenance_schedule(
                     },
                 )
             )
+        # 07-25 Q2 季报 31 只 ETF 联接 PDF 离线解析
+        d_q2 = date(y, 7, 25)
+        cid_q2 = f"quarterly_feeder_pdf:{y}-Q2"
+        if today <= d_q2 < until and cid_q2 not in done_map:
+            candidates.append(
+                (
+                    d_q2,
+                    {
+                        "cycle_id": cid_q2,
+                        "task_type": "QUARTERLY_FEEDER_PDF_Q2",
+                        "next_date": d_q2.isoformat(),
+                        "title": f"{y} Q2 季报 31 只 ETF 联接份额离线解析与北向核对",
+                    },
+                )
+            )
         # 09-01 中报半年度体检
         d_int = date(y, 9, 1)
         cid_int = f"semiannual_review:{y}-interim"
@@ -317,6 +394,21 @@ def build_upcoming_maintenance_schedule(
                         "task_type": "SEMIANNUAL_INTERIM_REPORT",
                         "next_date": d_int.isoformat(),
                         "title": f"{y} 中报季后半年度体检与前瞻盲测对账",
+                    },
+                )
+            )
+        # 10-30 Q3 季报 31 只 ETF 联接 PDF 离线解析
+        d_q3 = date(y, 10, 30)
+        cid_q3 = f"quarterly_feeder_pdf:{y}-Q3"
+        if today <= d_q3 < until and cid_q3 not in done_map:
+            candidates.append(
+                (
+                    d_q3,
+                    {
+                        "cycle_id": cid_q3,
+                        "task_type": "QUARTERLY_FEEDER_PDF_Q3",
+                        "next_date": d_q3.isoformat(),
+                        "title": f"{y} Q3 季报 31 只 ETF 联接份额离线解析与北向核对",
                     },
                 )
             )

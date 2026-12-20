@@ -467,6 +467,7 @@ def test_p0_4_long_offline_sync_window_and_accurate_counts(tmp_path: Path) -> No
         patch("src.sync_service.fetch_sse_shares_for_dates", return_value=[]),
         patch("src.sync_service.fetch_szse_shares_range", return_value=[]),
         patch("src.sync_service.fetch_szse_latest_snapshot", return_value=[]),
+        patch("src.sync_service.fetch_northbound_quarterly_events", return_value=[]),
         patch("src.sync_service.fetch_all_etf_top_holders", return_value=[]),
         patch("src.sync_service.fetch_all_etf_holder_structure", return_value=[]),
         patch("src.sync_service.fetch_cninfo_announcements", return_value=[]),

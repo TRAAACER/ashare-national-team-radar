@@ -111,13 +111,15 @@ function renderSidecarEvidence(sidecar, latestReady, latestLog) {
   const rbBox = $("sidecar-bounds-box");
   if (!card || !hsBox || !rbBox) return;
 
-  const hs = sidecar?.hs300_corroboration || null;
+  // 只投影当前日志同日的结果。异日数据必须走下方单独标注日期的既往结果。
+  const sameDay = mod => !latestLog?.trade_date || mod?.trade_date === latestLog.trade_date ? mod : null;
+  const hs = sameDay(sidecar?.hs300_corroboration);
   const hsRob = sidecar?.hs300_corroboration_rob || null;
-  const rb = sidecar?.reduction_lower_bound || null;
+  const rb = sameDay(sidecar?.reduction_lower_bound);
   // fallback 也必须服从当前交易日的截止边界，不把达标待入账等同于已定格。
   function prior(mod, current, allowed) {
     const cutoff = current?.trade_date || latestLog?.trade_date;
-    if (!mod?.trade_date || !cutoff || mod.trade_date >= cutoff) return null;
+    if (!getWeekday(mod?.trade_date) || !getWeekday(cutoff) || mod.trade_date >= cutoff) return null;
     if (!allowed.includes(mod.strict_replay_state)) return null;
     const meta = _sidecarFreezeStateMeta(mod, allowed);
     return ["FROZEN", "ELIGIBLE"].includes(meta.code) ? mod : null;
@@ -266,6 +268,7 @@ function renderSidecarEvidence(sidecar, latestReady, latestLog) {
     if (obj.strict_replay_state === "WAIT" && !obj.provisional_ready) return { label: "资料尚未就绪", cls: "neutral" };
     if (obj.strict_replay_state === "UNPROVEN_TIMESTAMP") return { label: "时间戳未获证", cls: "warn" };
     if (obj === rb && !rbSettled && !rbIsProvisional) return { label: "资料待补齐，暂不判断", cls: "neutral" };
+    if (obj.pool_reduction_confirmed_10 && !isFiniteNum(obj.net_lb_10_yi)) return { label: "下界金额缺失", cls: "warn" };
     if (obj.pool_reduction_confirmed_10) return { label: `${obj === rb && rbIsProvisional ? "预览" : "证实"}全池净减 ≥ ${Number(obj.net_lb_10_yi).toFixed(1)}亿`, cls: "sell" };
     if ((obj.breach_count_10 || 0) > 0) return { label: `单品越界 ${obj.breach_count_10} 只（全池未证净减）`, cls: "warn" };
     return { label: "无跨期越界证据", cls: "neutral" };
@@ -280,7 +283,7 @@ function renderSidecarEvidence(sidecar, latestReady, latestLog) {
   if (rb && (rbSettled || rbIsProvisional)) {
     const chips = (rb.breach_etfs_10 || [])
       .slice(0, 4)
-      .map((b) => `<span class="sidecar-etf-chip" title="实名锚 ${escapeHtml(b.h_yi)}亿份 vs 挂牌 ${escapeHtml(b.s_yi)}亿份">${escapeHtml(b.code)} ≥${Number(b.min_reduction_10_yi).toFixed(0)}亿</span>`)
+      .map((b) => `<span class="sidecar-etf-chip" title="实名锚 ${escapeHtml(b.h_yi)}亿份 vs 挂牌 ${escapeHtml(b.s_yi)}亿份">${escapeHtml(b.code)} ${isFiniteNum(b.min_reduction_10_yi) ? `≥${Number(b.min_reduction_10_yi).toFixed(0)}亿` : "--"}</span>`)
       .join("");
     rbMetricsHtml = `
       <div class="sidecar-kv-row">

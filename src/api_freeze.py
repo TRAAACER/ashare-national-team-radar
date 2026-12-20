@@ -28,7 +28,16 @@ def _parse_iso_bj(val: Any) -> datetime | None:
 
 
 def seen_by(row: dict[str, Any], now_bj: datetime) -> bool:
-    """未登记时间的旧历史行保留回放资格。有时间的行不得提前显示修订值。"""
+    """显式历史查询保留旧历史行。切换日后缺少首次到达证明的输入不提前展示。"""
+    source_day = str(row.get("trade_date") or row.get("publish_date") or row.get("published_at") or "")[:10]
+    if source_day >= PROVENANCE_CUTOVER_DATE:
+        if not row.get("first_seen_at"):
+            return False
+        # 日行情的首次出现不代表份额和净值也在同一时刻披露。
+        if row.get("trade_date"):
+            for field, clock in (("total_shares", "shares_first_seen_at"), ("nav", "nav_first_seen_at")):
+                if row.get(field) is not None and not row.get(clock):
+                    return False
     for key in ("first_seen_at", "last_revised_at", "shares_first_seen_at", "nav_first_seen_at"):
         value = row.get(key)
         if value:
@@ -66,6 +75,9 @@ def _index_official_frozen_ledger(
         if rec_dt is None or (as_of_ref is not None and rec_dt > as_of_ref):
             continue
         k = (str(ent.get("trade_date") or ""), str(ent.get("module_name") or ""))
+        payload = ent.get("payload")
+        if isinstance(payload, dict) and payload.get("trade_date", k[0]) != k[0]:
+            continue
         rank = (-prio, rec_dt)
         if k not in first or rank < first[k]:
             first[k] = rank

@@ -11,10 +11,19 @@ on:
       tag_name:
         description: 'Existing tag pointing at the selected commit'
         required: true
-        default: 'v4.6.2'
+        default: 'v5.0.0'
 
 permissions:
   contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+# Reruns for one tag must never publish two different ZIP/checksum pairs in parallel.
+concurrency:
+  group: release-${{ github.workflow }}-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -33,15 +42,48 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements-lock.txt
+      - run: python -m pip check
+      - name: Verify release inputs, resource references and offline desktop startup
+        shell: pwsh
+        run: |
+          python -m compileall -q app.py src scripts tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build_release.py --preflight
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python app.py --self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check browser assets
         shell: pwsh
         run: |
-          Get-ChildItem -Path web -Filter '*.js' | ForEach-Object {
+          Get-ChildItem -Path web -Filter '*.js' -Recurse -File | ForEach-Object {
             node --check $_.FullName
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - run: python -m pytest --ignore=tests/e2e -q
-      - run: python -m pytest tests/e2e -q -rs
+      - name: Snapshot the frozen CI fixture
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash tests/fixtures/backtest_fixture.db -Algorithm SHA256).Hash
+          "FIXTURE_SHA256=$hash" >> $env:GITHUB_ENV
+      - run: python -m pytest --ignore=tests/e2e -q --junitxml=test-results/offline.xml
+      - run: python -m pytest tests/e2e -q -rs --junitxml=test-results/browser.xml
+      - name: Verify immutable fixture and a real browser run
+        shell: pwsh
+        run: |
+          if ((Get-FileHash tests/fixtures/backtest_fixture.db -Algorithm SHA256).Hash -ne $env:FIXTURE_SHA256) {
+            throw 'Frozen fixture changed'
+          }
+          [xml]$report = Get-Content -Raw test-results/browser.xml
+          if ($report.SelectNodes("//testcase[contains(@classname, 'test_review_web') and not(skipped) and not(failure) and not(error)]").Count -eq 0) {
+            throw 'Browser suite did not execute'
+          }
+      - name: Preserve test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-results
+          path: test-results/*.xml
+          if-no-files-found: warn
+          retention-days: 7
 
   build-win64-release:
     needs: test
@@ -72,10 +114,31 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-lock.txt
       - run: python -m pip install -r requirements-lock.txt
+      - run: python -m pip check
       - name: Build and smoke test offline
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: python scripts/build_release.py --version "$env:RELEASE_TAG"
+      - name: Verify the EXE from the extracted archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "ashare-national-team-radar-$env:RELEASE_TAG-win64"
+          $dir = Join-Path $env:RUNNER_TEMP "审阅 空格"
+          Expand-Archive -LiteralPath "dist/$name.zip" -DestinationPath $dir
+          $root = Join-Path $dir $name
+          $marker = Join-Path $dir 'verified.txt'
+          $process = Start-Process -FilePath (Join-Path $root 'GJDJK.exe') -WorkingDirectory $dir -ArgumentList '--self-test --self-test-out verified.txt' -PassThru
+          if (-not $process.WaitForExit(90000)) {
+            $process.Kill()
+            throw 'Portable self-test timed out'
+          }
+          if ($process.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $marker) -notmatch '^SELF_TEST_OK\b') {
+            throw 'Portable archive smoke test failed'
+          }
+          if (Test-Path -LiteralPath (Join-Path $root 'data/gjdjk.db')) { throw 'Self-test touched live path' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-portable
@@ -102,7 +165,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check SHA256SUMS.txt
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]
+          archive="ashare-national-team-radar-$RELEASE_TAG-win64.zip"
+          test -s "$archive"
+          test "$(sha256sum --text -- "$archive")" = "$(cat SHA256SUMS.txt)"
+          sha256sum --check --strict SHA256SUMS.txt
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \

@@ -18,6 +18,10 @@ async function loadJournal(append = false) {
   const more = $("btn-journal-load-more");
   more.disabled = true;
   const query = buildJournalQueryParams();
+  const start = query.get("start_date"), end = query.get("end_date");
+  const reversed = start && end && start > end;
+  for (const id of ["btn-export-md", "btn-export-csv"]) $(id).disabled = Boolean(reversed);
+  $("journal-list").setAttribute("aria-busy", "true");
   query.set("compact", "true");
   const key = query.toString();
   const isAppend = append === true && key === journalQuery;
@@ -25,9 +29,12 @@ async function loadJournal(append = false) {
   query.set("limit", String(state.journalPageSize));
   query.set("offset", String(reqOffset));
   try {
+    if (reversed) throw new Error("起始日期不能晚于结束日期");
     const res = await apiGet(`/api/logs?${query}`, request.options);
     if (!request.current()) return;
-    const batch = res.items || [];
+    if (!Array.isArray(res?.items)) throw new Error("日志数据不完整");
+    const batch = res.items;
+    if (batch.some(item => !getWeekday(item?.trade_date))) throw new Error("日志日期格式错误");
     const previous = isAppend ? state.journalItems : [];
     const seen = new Set(previous.map((x) => x.trade_date));
     const added = batch.filter(({ trade_date }) => {
@@ -42,6 +49,7 @@ async function loadJournal(append = false) {
     state.journalOffset = reqOffset + batch.length;
     const hasMore = batch.length > 0 && res.has_more && state.journalOffset < state.journalTotal;
     renderJournalList(state.journalItems, state.journalTotal, hasMore, previous.length);
+    readError("journal");
   } catch (e) {
     if (!request.current()) return;
     if (key !== journalQuery) {
@@ -49,17 +57,21 @@ async function loadJournal(append = false) {
       state.journalItems = [];
       state.journalOffset = state.journalTotal = 0;
       $("journal-pagination").classList.add("hidden");
-      $("journal-list").textContent = "当前筛选结果加载失败，请重试";
+      $("journal-list").replaceChildren();
       $("journal-summary-bar").replaceChildren();
     }
-    showToast("加载历史日志失败：" + e.message);
+    readError("journal", reversed ? e.message : "加载历史日志失败：" + e.message,
+      reversed ? null : () => loadJournal(isAppend));
   } finally {
-    if (request.current()) more.disabled = false;
+    if (request.current()) {
+      more.disabled = false;
+      $("journal-list").setAttribute("aria-busy", "false");
+    }
   }
 }
 
 function fmtJournalNtMetric(it) {
-  if (it.nt_est_mid_yi !== null && it.nt_est_mid_yi !== undefined && it.nt_est_low_yi !== null && it.nt_est_high_yi !== null) {
+  if ([it.nt_est_mid_yi, it.nt_est_low_yi, it.nt_est_high_yi].every(isFiniteNum)) {
     const lo = `${it.nt_est_low_yi >= 0 ? "+" : ""}${Number(it.nt_est_low_yi).toFixed(0)}`;
     const hi = `${it.nt_est_high_yi >= 0 ? "+" : ""}${Number(it.nt_est_high_yi).toFixed(0)}`;
     return `${fmtSignedYi(it.nt_est_mid_yi, 1)} [${lo}~${hi}]`;
@@ -69,7 +81,9 @@ function fmtJournalNtMetric(it) {
 
 function renderJournalList(items, totalCount = items.length, hasMore = false, start = 0) {
   const sumBar = $("journal-summary-bar");
-  const totalNet = items.reduce((acc, x) => acc + (x.total_net_flow_yi || 0), 0);
+  const known = items.filter(x => isFiniteNum(x.total_net_flow_yi));
+  const totalNet = known.length ? known.reduce((acc, x) => acc + Number(x.total_net_flow_yi), 0) : null;
+  const missing = items.length - known.length;
   const buyCnt = items.filter((x) => ["STRONG_BUY", "MODERATE_BUY"].includes(x.verdict_code)).length;
   const sellCnt = items.filter((x) => ["STRONG_SELL", "MODERATE_SELL"].includes(x.verdict_code)).length;
   const rotCnt = items.filter((x) => x.verdict_code === "ROTATION" || (x.rotation_desc || "").trim()).length;
@@ -81,8 +95,8 @@ function renderJournalList(items, totalCount = items.length, hasMore = false, st
   const scopePrefix = totalCount > items.length ? "已加载" : "";
 
   sumBar.innerHTML = `
-    <span>筛选命中 <b>${totalCount}</b> 个交易日${partialTag}</span>
-    <span>${scopePrefix}合计净申赎：<b class="${flowColorClass(totalNet)}">${fmtSignedYi(totalNet, 1)}</b></span>
+    <span>筛选命中 <b>${escapeHtml(totalCount)}</b> 个交易日${partialTag}</span>
+    <span>${scopePrefix}合计净申赎：<b class="${flowColorClass(totalNet)}">${fmtSignedYi(totalNet, 1)}</b>${missing ? `（${missing} 天待披露）` : ""}</span>
     <span>疑似买入 <b class="text-red">${buyCnt}</b> 天 · 疑似卖出 <b class="text-green">${sellCnt}</b> 天 · 含调仓 <b class="text-blue">${rotCnt}</b> 天${pullbackCnt ? ` · 波段回吐/反抽 <b>${pullbackCnt}</b> 天` : ""}${conflictCnt ? ` · 冲突/分歧 <b>${conflictCnt}</b> 天` : ""}${candCnt ? ` · 新通道候选 <b>${candCnt}</b> 天` : ""}</span>
     <span>含个人批注 <b>${noteCnt}</b> 条</span>
   `;
@@ -195,7 +209,7 @@ async function openLogDrawer(tradeDate) {
       request.options
     );
     if (!request.current()) return;
-    state.drawerDate = log?.trade_date || tradeDate;
+    if (log?.trade_date !== tradeDate || !getWeekday(tradeDate)) throw new Error("详情日期不符，请重新载入");
     $("drawer-date-title").textContent = `${log.trade_date} (${getWeekday(log.trade_date)})`;
     const tailTxt = log.meta?.tail_badge?.active ? ` · ${cleanCopy(log.meta.tail_badge.label)}` : "";
     const wrDrawer = log.meta?.wave_regime || log.meta?.direction_layer?.wave_regime || null;
@@ -241,7 +255,7 @@ async function openLogDrawer(tradeDate) {
         ? `${fmtSignedYi(log.nt_est_mid_yi, 1)}`
         : fmtNtRange(log.nt_est_low_yi, log.nt_est_high_yi);
     const drawerNtSub =
-      log.nt_est_low_yi !== null && log.nt_est_high_yi !== null
+      isFiniteNum(log.nt_est_low_yi) && isFiniteNum(log.nt_est_high_yi)
         ? `区间 ${log.nt_est_low_yi >= 0 ? "+" : ""}${Number(log.nt_est_low_yi).toFixed(1)} ~ ${log.nt_est_high_yi >= 0 ? "+" : ""}${Number(log.nt_est_high_yi).toFixed(1)}亿`
         : "";
     $("drawer-metrics").innerHTML = `
@@ -301,8 +315,10 @@ async function openLogDrawer(tradeDate) {
       })
       .join("");
 
+    state.drawerDate = tradeDate;
     $("drawer-backdrop").classList.remove("hidden");
-    $("log-drawer").classList.remove("hidden");
+    $("log-drawer").querySelector(".drawer-body").scrollTop = 0;
+    showDialog("log-drawer", "btn-close-drawer");
   } catch (e) {
     if (e?.name === "AbortError" || !request.current()) return;
     showToast("加载单日详情失败：" + e.message);
@@ -313,7 +329,7 @@ function closeLogDrawer() {
   drawerRequests.cancel();
   state.drawerDate = null;
   $("drawer-backdrop").classList.add("hidden");
-  $("log-drawer").classList.add("hidden");
+  hideDialog("log-drawer");
 }
 
 async function saveDrawerNote() {
@@ -327,7 +343,7 @@ async function saveDrawerNote() {
       user_tags: $("drawer-tags-input").value,
     });
     showToast(`已保存 ${date} 个人复盘笔记`);
-    loadJournal(false);
+    if (state.currentView === "journal") loadJournal(false);
   } catch (e) {
     showToast("保存失败：" + e.message);
   } finally {

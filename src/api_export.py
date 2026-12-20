@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import html
 import io
+import math
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from fastapi.responses import Response
@@ -27,17 +29,43 @@ def _csv_safe_text(val: Any) -> str:
     if val is None:
         return ""
     s = str(val)
-    if re.match(r"^[\t\r\n]|^[\s\u0000-\u001f\ufeff]*[=+@-]", s):
+    if re.match(r"^[\t\r\n]|^[\s\u0000-\u001f\ufeff\u200b-\u200f\u2060]*[=+@＝＋＠－-]", s):
         return "'" + s
     return s
 
 
 def _markdown_text(value: Any) -> str:
     text = html.escape(str(value or ""), quote=False)
+    text = re.sub(r"[\r\n\u2028\u2029]+", "<br>", text)
+    text = text.replace("\\", "&#92;").replace("`", "&#96;")
     return text.replace("[", "&#91;").replace("]", "&#93;")
 
 
-def export_logs(fmt: str, items: list[dict[str, Any]]) -> Response:
+def _mapping(raw: Any) -> dict[str, Any]:
+    return raw if isinstance(raw, dict) else {}
+
+
+def _finite(raw: Any) -> float | None:
+    """损坏的数值单元格显示为缺失，不能使整份 Markdown 中途失败。"""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _wave_and_evidence(meta: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    tier = str(meta.get("evidence_tier") or "")
+    badge = _mapping(meta.get("evidence_badge"))
+    return _mapping(meta.get("wave_regime")), str(badge.get("label") or EVIDENCE_LABELS.get(tier, tier))
+
+
+def _write_record(writer: Any, fields: list[Any]) -> None:
+    # SQLite 数值列也可能含文本，按实际类型判断，保留真正的负数。
+    writer.writerow(_csv_safe_text(x) if isinstance(x, str) else x for x in fields)
+
+
+def export_logs(fmt: str, items: Iterable[dict[str, Any]]) -> Response:
     if fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -67,38 +95,37 @@ def export_logs(fmt: str, items: list[dict[str, Any]]) -> Response:
             ]
         )
         for it in items:
-            it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
-            raw_ev_tier = str(it_meta.get("evidence_tier") or "")
-            ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or EVIDENCE_LABELS.get(raw_ev_tier, raw_ev_tier)
-            wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
+            it_meta = _mapping(it.get("meta"))
+            wr_obj, ev_lbl = _wave_and_evidence(it_meta)
             wr_lbl = wr_obj.get("regime_label") or ""
             tp_lbl = wr_obj.get("trend_phase_label") or it_meta.get("trend_phase_label") or ""
-            de_obj = it_meta.get("daily_event") if isinstance(it_meta.get("daily_event"), dict) else (wr_obj.get("daily_event") or {})
+            de_obj = _mapping(it_meta.get("daily_event")) or _mapping(wr_obj.get("daily_event"))
             de_lbl = (de_obj.get("label") or "") if de_obj.get("active") else ""
             acc_v = it_meta.get("accounting_verdict") or it.get("verdict_code") or ""
-            writer.writerow(
+            _write_record(
+                writer,
                 [
                     it["trade_date"],
                     it["data_stage"],
                     it.get("sh_index_pct", ""),
                     it.get("hs300_pct", ""),
-                    _csv_safe_text(it.get("verdict_label", "")),
-                    _csv_safe_text(wr_lbl),
+                    it.get("verdict_label", ""),
+                    wr_lbl,
                     wr_obj.get("cum5_yi", ""),
                     wr_obj.get("cum10_yi", ""),
-                    _csv_safe_text(tp_lbl),
-                    _csv_safe_text(de_lbl),
-                    _csv_safe_text(ev_lbl),
-                    _csv_safe_text(acc_v),
+                    tp_lbl,
+                    de_lbl,
+                    ev_lbl,
+                    acc_v,
                     it.get("nt_confidence", ""),
                     it.get("total_net_flow_yi", ""),
                     it.get("nt_est_mid_yi", ""),
                     it.get("nt_est_low_yi", ""),
                     it.get("nt_est_high_yi", ""),
-                    _csv_safe_text(it.get("rotation_desc", "")),
-                    _csv_safe_text(it.get("auto_summary", "")),
-                    _csv_safe_text(it.get("user_tags", "")),
-                    _csv_safe_text(it.get("user_note", "")),
+                    it.get("rotation_desc", ""),
+                    it.get("auto_summary", ""),
+                    it.get("user_tags", ""),
+                    it.get("user_note", ""),
                 ]
             )
         content = ("\ufeff" + buf.getvalue()).encode("utf-8")
@@ -112,7 +139,7 @@ def export_logs(fmt: str, items: list[dict[str, Any]]) -> Response:
     lines = [
         "# A股国家队动向每日监控日志 (v4.6.1)",
         "",
-        f"> 导出条数：{len(items)} 条",
+        "",  # 流式迭代完成后填入条数
         "",
     ]
     stage_label_map = {
@@ -120,52 +147,46 @@ def export_logs(fmt: str, items: list[dict[str, Any]]) -> Response:
         "SHARES_PARTIAL": "部分份额待补全",
         "MARKET_PRELIM": "盘面初判",
     }
-    for it in items:
-        it_meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
-        raw_ev_tier = str(it_meta.get("evidence_tier") or "")
-        ev_lbl = (it_meta.get("evidence_badge") or {}).get("label") or EVIDENCE_LABELS.get(raw_ev_tier, raw_ev_tier)
-        ev_tag = f" ｜ **证据等级**：{ev_lbl}" if ev_lbl else ""
-        wr_obj = it_meta.get("wave_regime") if isinstance(it_meta.get("wave_regime"), dict) else {}
+    count = 0
+    for count, it in enumerate(items, 1):
+        it_meta = _mapping(it.get("meta"))
+        wr_obj, ev_lbl = _wave_and_evidence(it_meta)
+        ev_tag = f" ｜ **证据等级**：{_markdown_text(ev_lbl)}" if ev_lbl else ""
         wr_lbl = wr_obj.get("regime_label") or ""
-        wr_tag = f" ｜ **波段**：{wr_lbl}" if wr_lbl else ""
+        wr_tag = f" ｜ **波段**：{_markdown_text(wr_lbl)}" if wr_lbl else ""
         tp_lbl = wr_obj.get("trend_phase_label") or it_meta.get("trend_phase_label") or ""
-        c5_val = wr_obj.get("cum5_yi")
-        c10_val = wr_obj.get("cum10_yi")
+        c5_val = _finite(wr_obj.get("cum5_yi"))
+        c10_val = _finite(wr_obj.get("cum10_yi"))
         tri_tag = (
             f" ｜ **5日/10日**：{c5_val:+.1f}亿 / {c10_val:+.1f}亿"
-            + (f"（{tp_lbl}）" if tp_lbl else "")
+            + (f"（{_markdown_text(tp_lbl)}）" if tp_lbl else "")
             if (c5_val is not None and c10_val is not None)
             else ""
         )
-        nf = f"{it['total_net_flow_yi']:+.1f} 亿" if it.get("total_net_flow_yi") is not None else "待披露"
+        flow = _finite(it.get("total_net_flow_yi"))
+        nf = f"{flow:+.1f} 亿" if flow is not None else "待披露"
+        mid, low, high = (_finite(it.get(key)) for key in ("nt_est_mid_yi", "nt_est_low_yi", "nt_est_high_yi"))
         nt_rng = (
-            f"{it['nt_est_mid_yi']:+.1f} 亿（区间 {it['nt_est_low_yi']:+.1f} ~ {it['nt_est_high_yi']:+.1f}）"
-            if (
-                it.get("nt_est_mid_yi") is not None
-                and it.get("nt_est_low_yi") is not None
-                and it.get("nt_est_high_yi") is not None
-            )
-            else "待披露"
+            f"{mid:+.1f} 亿（区间 {low:+.1f} ~ {high:+.1f}）"
+            if mid is not None and low is not None and high is not None else "待披露"
         )
-        hs_pct = f"{it['hs300_pct']:+.2f}%" if it.get("hs300_pct") is not None else "-"
+        pct = _finite(it.get("hs300_pct"))
+        hs_pct = f"{pct:+.2f}%" if pct is not None else "-"
         stage_lbl = stage_label_map.get(str(it.get("data_stage") or ""), str(it.get("data_stage") or ""))
         verdict_lbl = it.get("verdict_label") or ""
-        raw_conf = it.get("nt_confidence")
-        try:
-            conf_val = float(raw_conf) if raw_conf is not None else 0.0
-        except (TypeError, ValueError):
-            conf_val = 0.0
+        conf_val = _finite(it.get("nt_confidence")) or 0.0
         auto_sum = _markdown_text(it.get("auto_summary"))
         user_tags = _markdown_text(it.get("user_tags"))
         user_note = _markdown_text(it.get("user_note"))
-        lines.append(f"## {it['trade_date']} · {verdict_lbl}（信号强度 {conf_val:.0f}）")
-        lines.append(f"- **状态**：{stage_lbl}{wr_tag}{tri_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
+        lines.append(f"## {_markdown_text(it['trade_date'])} · {_markdown_text(verdict_lbl)}（信号强度 {conf_val:.0f}）")
+        lines.append(f"- **状态**：{_markdown_text(stage_lbl)}{wr_tag}{tri_tag}{ev_tag} ｜ **沪深300**：{hs_pct} ｜ **全池净申赎**：{nf} ｜ **国家队估算**：{nt_rng}")
         if it.get("rotation_desc"):
-            lines.append(f"- **调仓路径**：{it['rotation_desc']}")
+            lines.append(f"- **调仓路径**：{_markdown_text(it['rotation_desc'])}")
         lines.append(f"- **自动摘要**：{auto_sum}")
         if user_tags or user_note:
-            lines.append(f"- **个人批注**：{('[' + user_tags + '] ') if user_tags else ''}{user_note}")
+            lines.append(f"- **个人批注**：{('&#91;' + user_tags + '&#93; ') if user_tags else ''}{user_note}")
         lines.append("")
+    lines[2] = f"> 导出条数：{count} 条"
     md_bytes = "\n".join(lines).encode("utf-8")
     return Response(
         content=md_bytes,

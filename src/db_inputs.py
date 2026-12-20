@@ -169,7 +169,7 @@ def merge_etf_input(
         if old.get(stamp) is not None or merged.get(field) is None:
             continue
         explicit = str(row.get(stamp) or "").strip()
-        if explicit:
+        if explicit and can_stamp:
             merged[stamp] = explicit
         elif old.get(field) is None and can_stamp:
             merged[stamp] = observed_at

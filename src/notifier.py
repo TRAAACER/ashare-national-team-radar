@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import time
 from typing import Any
@@ -61,8 +62,20 @@ def _send_win_toast(
             group_blocks=ex.get("group_blocks"),
         )
     except Exception as e:
-        logger.warning("Win11 alert dialog failed: %s", e)
-        return False, str(e)
+        logger.warning("Win11 alert dialog failed: %s", type(e).__name__)
+        return False, f"桌面提醒失败（{type(e).__name__}）"
+
+
+def _notification_response(response: requests.Response) -> Any:
+    """只接收小型业务回执，按解压后的字节数限流。"""
+    if not hasattr(response, "iter_content"):
+        return response.json()
+    data = bytearray()
+    for chunk in response.iter_content(chunk_size=4096):
+        if len(data) + len(chunk) > 65536:
+            raise ValueError("推送服务响应过大")
+        data.extend(chunk)
+    return json.loads(data)
 
 
 def _post_notification(
@@ -77,24 +90,33 @@ def _post_notification(
 
     错误会写入通知历史，故只输出状态码、业务码或异常类型，绝不回显网址/响应原文。
     """
+    response = None
     try:
         kwargs = {"data" if form else "json": payload}
-        response = requests.post(url, **kwargs, timeout=10, allow_redirects=False)
+        response = requests.post(url, **kwargs, timeout=(5, 10), allow_redirects=False, stream=True)
         status = response.status_code
         if not 200 <= status < 300 or (codes and status != 200):
             return False, f"HTTP {status}"
         if codes:
-            obj = response.json()
+            obj = _notification_response(response)
             if not isinstance(obj, dict):
                 return False, "推送服务响应格式异常"
-            code = next((obj[k] for k in codes if k in obj), None)
-            if type(code) is not int:
+            values = [obj[k] for k in codes if k in obj]
+            if not values or any(type(code) is not int for code in values):
                 return False, "推送服务未返回有效业务码"
-            if code != expected:
-                return False, f"推送服务拒绝请求（业务码 {code}）"
+            for code in values:
+                if code != expected:
+                    return False, f"推送服务拒绝请求（业务码 {code}）"
         return True, "ok"
     except Exception as exc:
         return False, f"推送失败（{type(exc).__name__}）"
+    finally:
+        if response is not None and hasattr(response, "close"):
+            try:
+                response.close()
+            except Exception:
+                # 服务已确认成功时，清理失败不能触发重复投递。
+                logger.warning("关闭推送响应失败")
 
 
 def _send_feishu(webhook: str, secret: str, title: str, body: str) -> tuple[bool, str]:
@@ -226,8 +248,12 @@ def dispatch_notification(
     """根据当前配置（或指定的待发通道子集）分发通知."""
     target_channels = channels if channels is not None else get_enabled_channels(settings)
     results: dict[str, tuple[bool, str]] = {}
-    for ch in target_channels:
-        results[ch] = send_single_channel(ch, settings, title, body, launch_url=launch_url, extra=extra)
+    for ch in dict.fromkeys(target_channels):
+        try:
+            results[ch] = send_single_channel(ch, settings, title, body, launch_url=launch_url, extra=extra)
+        except Exception as exc:
+            # 单通道异常不丢失前面通道的成功回执，后续通道继续。
+            results[ch] = False, f"推送失败（{type(exc).__name__}）"
     return results
 
 

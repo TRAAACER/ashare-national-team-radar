@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 import yaml
@@ -34,7 +36,8 @@ PROVENANCE_CUTOVER_DATE = "2026-12-15"
 
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gjdjk.db"
-WEB_DIR = (ROOT_DIR / "web") if (ROOT_DIR / "web").exists() else (BUNDLE_DIR / "web")
+# 便携版只加载同一次构建的 Web 资源；配置文件仍允许由安装目录覆盖。
+WEB_DIR = BUNDLE_DIR / "web"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     # 通知开关
@@ -89,15 +92,24 @@ def extract_etf_issuer(name: str, fallback: str = "") -> str:
     return nm[:2] if len(nm) >= 2 else nm
 
 
+@lru_cache(maxsize=2)
+def _parse_watchlist(raw: bytes) -> dict[str, Any]:
+    """按内容缓存解析结果。覆盖文件时即使大小和修改时间相同也会失效。"""
+    cfg = yaml.safe_load(raw.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("监控池配置必须为映射")
+    return cfg
+
+
 def load_watchlist() -> dict[str, Any]:
     """读取 config/watchlist.yaml（便携版优先读取 .exe 旁的外部配置，便于用户增补新宽基）."""
     path = _EXTERNAL_CONFIG if _EXTERNAL_CONFIG.exists() else _BUNDLED_CONFIG
-    with path.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    # 每位调用者获得独立对象，运行时补充字段不会污染下一次读取。
+    return deepcopy(_parse_watchlist(path.read_bytes()))
 
 
-def get_etf_map() -> dict[str, dict[str, Any]]:
-    cfg = load_watchlist()
+def get_etf_map(cfg: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    cfg = cfg if cfg is not None else load_watchlist()
     out: dict[str, dict[str, Any]] = {}
     for item in cfg.get("etfs", []):
         enriched = dict(item)

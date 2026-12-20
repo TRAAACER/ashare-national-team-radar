@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import io
+import json
 import re
 import sqlite3
 import sys
@@ -35,6 +36,12 @@ if str(ROOT) not in sys.path:
 
 from scripts.offline_paths import require_work_db
 from src.config import DATA_DIR, load_watchlist
+from src.disclosure_checks import (
+    check_conservation,
+    official_quarter_split_factor as _lookup_official_quarter_split_factor,
+    share_number as _share_number,
+    valid_quarter as _valid_quarter,
+)
 from src.fetchers.holdings_ann import dedup_feeder_notices_by_security
 
 BT_DB = DATA_DIR / "backtest_work.db"
@@ -57,17 +64,31 @@ _CN_DIGIT_MAP = {
 
 _QUARTER_END_MAP = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
 
-# 2026Q1-Q3 自身季报中常披露联接基金（>=20%）的重点目标 ETF 列表
-DEFAULT_FEEDER_TARGET_ETFS = [
-    "510310",
-    "510330",
-    "159919",
-    "510500",
-    "512500",
-    "560010",
-    "159915",
-    "588080",
-]
+def get_default_feeder_target_etfs() -> list[str]:
+    """从 config/watchlist.yaml 动态加载全池 31 只宽基 ETF 代码，供离线季报精确联接份额解析使用."""
+    try:
+        cfg = load_watchlist()
+        codes = [str(e["code"]).strip() for e in cfg.get("etfs", []) if e.get("code")]
+        if codes:
+            return codes
+    except Exception:
+        pass
+    return [
+        "510300", "510310", "510330", "159919", "510360",
+        "510050", "510180", "510100", "510850",
+        "510500", "512500", "159922", "510510",
+        "512100", "159845", "560010", "159629", "159633",
+        "159915", "159977", "159952",
+        "588000", "588080", "588050",
+        "563360", "159352", "159361", "159338", "512050",
+        "560070", "560170",
+    ]
+
+
+# 覆盖 config/watchlist.yaml 全池 31 只宽基 ETF（离线 pdfplumber 精确抽取自身季报联接份额）
+DEFAULT_FEEDER_TARGET_ETFS: list[str] = get_default_feeder_target_etfs()
+
+_REPORT_END_SHARES_RE = re.compile(r"报告期期末基金份额总额(?:\(份\)|（份）)?([\d,]+(?:\.\d{2})?)")
 
 # 目标 ETF 自身季报未达到 20% 门槛时，辅以对应核心联接基金 np-cnotice 单行「基金投资」金额 + security[].stock 去重
 CORE_FEEDER_SUPPLEMENT_MAP: dict[str, list[str]] = {
@@ -131,15 +152,11 @@ def parse_quarter_report_date(title: str) -> str | None:
 
 def _parse_num_token(tok: str) -> float | None:
     s = (tok or "").strip().replace(",", "").replace(" ", "")
-    if s in ("-", "--", "—", "－", "无", ""):
+    if s in ("-", "--", "—", "－", "无"):
         return 0.0
-    s = s.rstrip("%")
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
+    # 空白是缺失，不能和明确的横杠零值混淆。拒收 NaN/Inf、指数及多余符号。
+    s = s.removesuffix("%")
+    return float(s) if re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]+)?", s) else None
 
 
 def _disp_col_map(line: str) -> list[int]:
@@ -161,36 +178,6 @@ def _find_disp_x(line: str, substr: str) -> int | None:
     return cmap[idx]
 
 
-def check_conservation(
-    opening: float | None,
-    purchase: float | None,
-    redemption: float | None,
-    closing: float | None,
-    official_split_factor: float | None = None,
-) -> tuple[bool, float]:
-    """
-    强制「期初 + 申购 - 赎回 = 期末」守恒校验：
-      - 任一核心字段缺失或负值返回 (False, inf)；
-      - 公募季报份额精确至 0.01 份，严控容差 <= 10.0 份，杜绝占比(%)误入期末份额列引发假通过；
-      - A5：仅当显式传入官方公告折算比例 official_split_factor 时，额外校验折算后守恒
-        |(opening + purchase - redemption) * factor - closing| <= 10.0（保留单账户上进位/四舍五入尾差，绝不自行猜比例）。
-    """
-    if any(x is None for x in (opening, purchase, redemption, closing)):
-        return False, float("inf")
-    assert opening is not None and purchase is not None and redemption is not None and closing is not None
-    if opening < -1e-6 or purchase < -1e-6 or redemption < -1e-6 or closing < -1e-6:
-        return False, float("inf")
-    diff = abs((opening + purchase - redemption) - closing)
-    if diff <= 10.0:
-        return True, diff
-    if official_split_factor is not None and official_split_factor > 0 and abs(official_split_factor - 1.0) > 1e-4:
-        split_diff = abs((opening + purchase - redemption) * float(official_split_factor) - closing)
-        if split_diff <= 10.0:
-            return True, split_diff
-        return False, min(diff, split_diff)
-    return False, diff
-
-
 def _is_plausible_row(
     op: float,
     pu: float,
@@ -207,65 +194,51 @@ def _is_plausible_row(
         return False
     if cl > 0 and cl < 100.0 and pct is None:
         return False
-    if pct is not None and (pct < -1e-6 or pct > 100.5):
+    if pct is not None and (not _share_number(pct) or pct > 100):
         return False
     return True
 
 
-def _lookup_official_quarter_split_factor(code: str, report_date: str) -> float | None:
-    """从 config/watchlist.yaml 读取该 (code, quarter) 对应的官方公告折算比例（未配置返回 None）."""
-    if not code or not report_date or len(report_date) < 10:
+def _report_total_from_page(text: str) -> float | None:
+    # 先隔开末行独立的页码，再去空白。否则 510330 的 2026Q1 季报
+    # 会把 19,437,549,828 和页码 13 拼成 1,943,754,982,813。
+    body = re.sub(r"(?<=\d)\s*\n[ \t]*[0-9]{1,4}\s*\Z", "", text)
+    match = _REPORT_END_SHARES_RE.search(re.sub(r"\s+", "", body))
+    if not match:
         return None
-    try:
-        from src.config import load_watchlist
-
-        cfg = load_watchlist()
-    except Exception:
+    token = match.group(1)
+    if "," in token and not re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{2})?", token):
         return None
-    yr = report_date[:4]
-    mm = report_date[5:7]
-    q_bounds = {"03": ("01-01", "03-31"), "06": ("04-01", "06-30"), "09": ("07-01", "09-30"), "12": ("10-01", "12-31")}
-    if mm not in q_bounds:
-        return None
-    q_start = f"{yr}-{q_bounds[mm][0]}"
-    q_end = f"{yr}-{q_bounds[mm][1]}"
-    factor = 1.0
-    found = False
-    for item in cfg.get("official_split_factors", []):
-        if str(item.get("code") or "") != code:
-            continue
-        td = str(item.get("trade_date") or "")[:10]
-        sf = item.get("split_factor")
-        if td and q_start <= td <= q_end and sf is not None and float(sf) > 0:
-            factor *= float(sf)
-            found = True
-    return factor if found else None
+    total = _parse_num_token(token)
+    return total if _share_number(total) and total else None
 
 
-def _extract_pdf_tables_from_bytes(pdf_bytes: bytes) -> list[list[list[str]]]:
+def _extract_pdf_tables_and_end_shares(pdf_bytes: bytes) -> tuple[list[list[list[str]]], float | None]:
     """
-    从官方季报 PDF 抽取 §8.1/§9.1「单一投资者>=20%」表格：
-      - 文本去空白后再匹配关键字，并同时纳入前/后邻页，避免表头与正文/产品特有风险跨页分离（如 510050 2024Q1）；
-      - 完整支持跨页续表拼接（如华泰柏瑞 2024Q1、华夏 510330 联接名称跨页、广发 560010 多行跨页）；
-      - 见到「产品特有风险」/「总计」/「合计」或页末「备查文件目录」立即停止收集，杜绝混入后续无关表格。
+    单次遍历官方季报 PDF，同时抽取：
+      1. §8.1/§9.1「单一投资者>=20%」单元格表格（含跨页续表拼接）；
+      2. §7/§8「报告期期末基金份额总额」精确总份额 S（供联接占比兼容核验 |100*closing_shares/S - pct| <= 0.01）。
     """
     try:
         import pdfplumber  # type: ignore
     except ImportError:
-        return []
+        return [], None
     merged_rows: list[list[str]] = []
     collecting = False
     done = False
+    report_end_shares: float | None = None
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             n_pages = len(pdf.pages)
             target_indices: set[int] = set()
             page_texts: dict[int, str] = {}
-            # §8.1/§9.1 位于报告后半部分，倒序去空白定位命中页及其前后邻页
+            # §8.1/§9.1 位于报告后半部分，倒序去空白定位命中页及其前后邻页，同时抽取期末总份额 S
             for idx in range(n_pages - 1, -1, -1):
                 raw_txt = pdf.pages[idx].extract_text() or ""
                 compact = re.sub(r"\s+", "", raw_txt)
                 page_texts[idx] = compact
+                if report_end_shares is None and "报告期期末基金份额总额" in compact:
+                    report_end_shares = _report_total_from_page(raw_txt)
                 if (
                     "单一投资者" in compact
                     or "超过20%" in compact
@@ -317,8 +290,14 @@ def _extract_pdf_tables_from_bytes(pdf_bytes: bytes) -> list[list[list[str]]]:
                     if "产品特有风险" in compact_p or "备查文件目录" in compact_p:
                         done = True
     except Exception:
-        return []
-    return [merged_rows] if merged_rows else []
+        return [], report_end_shares
+    return ([merged_rows] if merged_rows else []), report_end_shares
+
+
+def _extract_pdf_tables_from_bytes(pdf_bytes: bytes) -> list[list[list[str]]]:
+    """兼容旧调用：返回官方季报 PDF 抽取出的 §8.1/§9.1 表格列表."""
+    tables, _ = _extract_pdf_tables_and_end_shares(pdf_bytes)
+    return tables
 
 
 def _parse_rows_from_pdf_tables(
@@ -370,6 +349,12 @@ def _parse_rows_from_pdf_tables(
             if inv_type:
                 last_type = inv_type
             period_str = r[2]
+            # 跨页时 pdfplumber 会把表边框误分为空列。仅在余下恰为连续五列
+            # 时移除两侧空列，不填补任何内部缺失，不猜测列顺序。
+            if len(r) > 8:
+                filled = [idx for idx in range(3, len(r)) if r[idx]]
+                if len(filled) == 5 and filled[-1] - filled[0] == 4:
+                    r = r[:3] + r[filled[0]:filled[-1] + 1]
             op = _parse_num_token(r[3])
             pu = _parse_num_token(r[4])
             re_v = _parse_num_token(r[5])
@@ -394,7 +379,7 @@ def _parse_rows_from_pdf_tables(
                     "redemption_shares": re_v,
                     "closing_shares": cl,
                     "closing_ratio_pct": pct,
-                    "is_feeder": 1 if ("联接" in (inv_type or "")) else 0,
+                    "is_feeder": 1 if ("联接" in (inv_type or "") or "联结" in (inv_type or "")) else 0,
                     "parse_status": "OK" if plausible else "PARSE_FAILED",
                     "conservation_diff": round(diff, 4) if diff != float("inf") else None,
                     "parse_method": "pdfplumber",
@@ -925,8 +910,6 @@ def _fetch_csrc_eid_quarter_reports(
     从中国证监会基金电子披露官网（eid.csrc.gov.cn）查询指定 ETF 的全部官方季度报告列表：
       - 法定官方源，支持 2021Q1–2026Q3 全量稳定分页与官方 PDF 直下，彻底规避东财历史冷门公告 HTTP 567 限频。
     """
-    import json
-
     q_reports: dict[str, dict[str, Any]] = {}
     headers = {"Referer": "http://eid.csrc.gov.cn/fund/disclose/advanced_search.html"}
     for start in range(0, 100, 20):
@@ -999,6 +982,7 @@ def fetch_and_parse_quarterly_for_code(
     min_year: int = 2021,
     max_year: int = 2025,
     try_pdf: bool = True,
+    reviewed: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     拉取并解析单只 ETF 在 [min_year, max_year] 间的季报 >=20% 大额持有人表：
@@ -1018,6 +1002,16 @@ def fetch_and_parse_quarterly_for_code(
 
     out_rows: list[dict[str, Any]] = []
     covered_rds: set[str] = set()
+
+    def mark_reviewed(rd: str, pub: str, rows: list[dict[str, Any]], *, explicit_empty: bool = False) -> None:
+        # 清理旧序号必须有明确的 PDF 依据。网络空包、解析不完整或纯文本回退不代表持有消失。
+        if reviewed is None or not _valid_quarter(rd, pub):
+            return
+        if explicit_empty or (rows and all(
+            row.get("parse_method") == "pdfplumber" and row.get("parse_status") == "OK"
+            and _share_number(row.get("report_end_shares")) and row["report_end_shares"] > 0 for row in rows
+        )):
+            reviewed[code, rd] = pub
 
     # 通道 1：中国证监会基金电子披露官网官方 PDF（零限频、精准单元格提取）
     if has_pdfplumber:
@@ -1039,9 +1033,12 @@ def fetch_and_parse_quarterly_for_code(
                 time.sleep(0.5 * (attempt + 1))
             if not pdf_bytes:
                 continue
-            tbs = _extract_pdf_tables_from_bytes(pdf_bytes)
+            tbs, report_end_shares = _extract_pdf_tables_and_end_shares(pdf_bytes)
             off_sf = _lookup_official_quarter_split_factor(code, rd)
             parsed = _parse_rows_from_pdf_tables(tbs, official_split_factor=off_sf) if tbs else []
+            if report_end_shares is not None:
+                for row in parsed:
+                    row["report_end_shares"] = report_end_shares
             has_ok = any(row.get("parse_status") == "OK" for row in parsed)
             explicit_no_disclosure = False
             if not has_ok and not parsed:
@@ -1050,12 +1047,14 @@ def fetch_and_parse_quarterly_for_code(
                     import pdfplumber as _pdfp
                     with _pdfp.open(io.BytesIO(pdf_bytes)) as _pdf:
                         tail_pdf_txt = "\n".join((p.extract_text() or "") for p in _pdf.pages[-4:])
-                    if "单一投资者" in tail_pdf_txt and any(
-                        kw in tail_pdf_txt for kw in ("无需要披露", "不存在单一投资者", "无。", "不适用", "本基金本报告期内无")
-                    ):
-                        explicit_no_disclosure = True
+                    explicit_no_disclosure = bool(re.search(
+                        r"(?:不存在|未出现|无)单一投资者持有(?:本基金|基金)?份额[^。]{0,28}20[%％]"
+                        r"|单一投资者持有(?:本基金|基金)?份额[^。]{0,28}20[%％]的情况(?:无[。.]|不适用)",
+                        re.sub(r"\s+", "", tail_pdf_txt),
+                    ))
                 except Exception:
                     pass
+            mark_reviewed(rd, info["published_at"], parsed, explicit_empty=explicit_no_disclosure)
             if has_ok or explicit_no_disclosure:
                 covered_rds.add(rd)
             if not has_ok:
@@ -1096,7 +1095,12 @@ def fetch_and_parse_quarterly_for_code(
         if len(nd) == 10:
             pub_d = nd
         attach_url = str(d1.get("attach_url") or "")
-        page_size = int(d1.get("page_size") or 1)
+        try:
+            page_size = int(d1.get("page_size") or 1)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not 1 <= page_size <= 200:
+            continue
         page_cache: dict[int, str] = {1: str(d1.get("notice_content") or "")}
 
         tail_pages = list(range(max(1, page_size - 1), page_size + 1))
@@ -1116,15 +1120,21 @@ def fetch_and_parse_quarterly_for_code(
 
         parsed = []
         off_sf_2 = _lookup_official_quarter_split_factor(code, rd)
-        if has_pdfplumber and attach_url:
+        # 从公告编号构造固定来源，避免跟随响应里的任意下载地址。
+        pdf_url_fallback = f"https://pdf.dfcfw.com/pdf/H2_{art_code}_1.pdf" if re.fullmatch(r"AN[0-9]+", art_code) else ""
+        if has_pdfplumber and pdf_url_fallback:
             try:
-                rp = session.get(attach_url, timeout=15)
+                rp = session.get(pdf_url_fallback, headers={"Referer": "https://fund.eastmoney.com/"}, timeout=20)
                 if rp.status_code == 200 and rp.content[:4] == b"%PDF":
-                    tbs = _extract_pdf_tables_from_bytes(rp.content)
+                    tbs, report_end_shares_2 = _extract_pdf_tables_and_end_shares(rp.content)
                     if tbs:
                         parsed = _parse_rows_from_pdf_tables(tbs, official_split_factor=off_sf_2)
+                        if report_end_shares_2 is not None:
+                            for row in parsed:
+                                row["report_end_shares"] = report_end_shares_2
             except Exception:
                 pass
+        mark_reviewed(rd, pub_d, parsed)
         if not parsed and tail_txt:
             parsed = parse_large_holders_from_text(tail_txt, official_split_factor=off_sf_2)
 
@@ -1182,7 +1192,14 @@ def fetch_feeder_supplement_events(
                         if isinstance(sec, dict) and str(sec.get("stock") or "").strip()
                     }
                 )
-                ps = int(d1.get("page_size") or 1)
+                if not _valid_quarter(rd, pub_d):
+                    continue
+                try:
+                    ps = int(d1.get("page_size") or 1)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not 1 <= ps <= 200:
+                    continue
                 full_txt = str(d1.get("notice_content") or "")
                 inv_yuan = parse_feeder_fund_investment_amount(full_txt)
                 for pi in range(2, min(ps + 1, 8)):
@@ -1213,6 +1230,8 @@ def fetch_feeder_supplement_events(
                 continue
             inv_yi = round(float(inv_y) / 1e8, 2)
             rd = str(dn["report_date"])
+            if not _valid_quarter(rd, dn.get("published_at")):
+                continue
             art = str(dn["art_code"])
             stocks = list(dn.get("stocks") or [])
             events.append(
@@ -1221,7 +1240,7 @@ def fetch_feeder_supplement_events(
                     "event_type": "FEEDER_QUARTERLY",
                     "code": target_etf,
                     "event_date": rd,
-                    "published_at": str(dn.get("published_at") or rd),
+                    "published_at": dn["published_at"],
                     "title": f"{target_etf} 联接基金季报「基金投资」{inv_yi:.2f}亿元（已去重 {len(stocks) or 1} 类份额）",
                     "source": "feeder_cnotice_dedup",
                     "payload": {
@@ -1237,33 +1256,117 @@ def fetch_feeder_supplement_events(
     return events
 
 
-def build_feeder_events_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """从守恒校验通过的 ETF 自身季报联接行构建生产库 FEEDER_QUARTERLY 辅助事件."""
+def _to_exact_share_number(val: Any) -> int | float | None:
+    if val is None:
+        return None
+    f = float(val)
+    if abs(f - round(f)) < 1e-4:
+        return int(round(f))
+    return round(f, 2)
+
+
+def build_feeder_events_from_rows(
+    rows: list[dict[str, Any]],
+    *,
+    quarter_end_shares: dict[tuple[str, str], float] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    从守恒校验通过的 ETF 自身季报联接行构建生产库 FEEDER_QUARTERLY 辅助事件：
+      - 强制校验「期初 + 申购 - 赎回 = 期末」守恒（conservation_ok=True）；
+      - 在 payload_json 中写入精确整数 closing_shares（保留 closing_shares_yi 兼容展示）；
+      - 若具备当期精确总份额 S（优先来自同份季报 PDF 的 report_end_shares，其次 quarter_end_shares）与 closing_ratio_pct，
+        强制校验 |100 * closing_shares / S - closing_ratio_pct| <= 0.01，不通过者拒绝写入；
+      - 严格保持 source='target_etf_quarterly' 且 validation_eligible=0。
+    """
     events: list[dict[str, Any]] = []
+    seen_base_ids: dict[str, int] = {}
+    seen_rows: set[tuple[Any, ...]] = set()
     for r in rows:
-        if r.get("parse_status") == "OK" and int(r.get("is_feeder") or 0) == 1 and r.get("closing_shares"):
-            pct = r.get("closing_ratio_pct")
-            pct_s = f"{pct:.2f}%" if isinstance(pct, (int, float)) else "--%"
-            events.append(
-                {
-                    "event_id": f"feeder_qtr:{r['code']}:{r['report_date']}:{r['seq']}",
-                    "event_type": "FEEDER_QUARTERLY",
-                    "code": r["code"],
-                    "event_date": r["report_date"],
-                    "published_at": r.get("published_at") or r["report_date"],
-                    "title": f"{r['code']} 季报精确联接份额 {float(r['closing_shares'])/1e8:.2f}亿份 ({pct_s})",
-                    "source": "target_etf_quarterly",
-                    "payload": {
-                        "investor_type": r["investor_type"],
-                        "opening_shares_yi": round(float(r["opening_shares"]) / 1e8, 4) if r.get("opening_shares") is not None else None,
-                        "purchase_shares_yi": round(float(r["purchase_shares"]) / 1e8, 4) if r.get("purchase_shares") is not None else None,
-                        "redemption_shares_yi": round(float(r["redemption_shares"]) / 1e8, 4) if r.get("redemption_shares") is not None else None,
-                        "closing_shares_yi": round(float(r["closing_shares"]) / 1e8, 4),
-                        "closing_ratio_pct": pct,
-                        "validation_eligible": 0,
-                    },
-                }
-            )
+        name = str(r.get("investor_type") or "")
+        if (r.get("parse_status") != "OK" or r.get("is_feeder") != 1 or not r.get("seq")
+                or not any(label in name for label in ("联接", "联结"))
+                or not re.fullmatch(r"[0-9]{6}", str(r.get("code") or ""))
+                or not _valid_quarter(r.get("report_date"), r.get("published_at"))
+                or r.get("parse_method", "pdfplumber") != "pdfplumber"):
+            continue
+        if not _share_number(r.get("closing_shares")):
+            continue
+        op = r.get("opening_shares")
+        pu = r.get("purchase_shares")
+        re_v = r.get("redemption_shares")
+        cl = float(r["closing_shares"])
+        if cl <= 0:
+            continue
+        if op is None or pu is None or re_v is None:
+            continue
+        off_sf = _lookup_official_quarter_split_factor(str(r["code"]), str(r["report_date"]))
+        ok_cons, _ = check_conservation(op, pu, re_v, cl, official_split_factor=off_sf)
+        if not ok_cons:
+            continue
+
+        pct = r.get("closing_ratio_pct")
+        s_total = r.get("report_end_shares")
+        if s_total is None and quarter_end_shares is not None:
+            s_total = quarter_end_shares.get((str(r["code"]), str(r["report_date"])))
+        # 文本回退仅供工作库研究。来自 PDF 的直读必须有同季总份额和有效占比。
+        if not _share_number(pct) or pct > 100 or ("parse_method" in r and s_total is None):
+            continue
+        if s_total is not None and (not _share_number(s_total) or s_total < cl):
+            continue
+        ratio_check_ok: bool | None = None
+        ratio_diff_pct: float | None = None
+        if s_total is not None:
+            ratio_diff = abs(100.0 * cl / float(s_total) - float(pct))
+            if ratio_diff > 0.01 + 1e-12:
+                print(
+                    f"  [SKIP ratio mismatch] {r['code']} {r['report_date']}: "
+                    f"closing={cl:.0f}, S={float(s_total):.0f}, calc={100.0 * cl / float(s_total):.4f}% vs pct={pct:.2f}% (diff={ratio_diff:.4f}%)"
+                )
+                continue
+            ratio_check_ok = True
+            ratio_diff_pct = round(ratio_diff, 6)
+
+        pct_s = f"{pct:.2f}%" if isinstance(pct, (int, float)) else "--%"
+        payload: dict[str, Any] = {
+            "investor_type": r["investor_type"],
+            "opening_shares": _to_exact_share_number(op),
+            "purchase_shares": _to_exact_share_number(pu),
+            "redemption_shares": _to_exact_share_number(re_v),
+            "closing_shares": _to_exact_share_number(cl),
+            "opening_shares_yi": round(float(op) / 1e8, 4) if op is not None else None,
+            "purchase_shares_yi": round(float(pu) / 1e8, 4) if pu is not None else None,
+            "redemption_shares_yi": round(float(re_v) / 1e8, 4) if re_v is not None else None,
+            "closing_shares_yi": round(cl / 1e8, 4),
+            "closing_ratio_pct": pct,
+            "conservation_ok": True,
+            "validation_eligible": 0,
+        }
+        if s_total is not None and float(s_total) > 0:
+            payload["report_end_shares"] = _to_exact_share_number(s_total)
+        if ratio_check_ok is not None:
+            payload["ratio_check_ok"] = ratio_check_ok
+            payload["ratio_diff_pct"] = ratio_diff_pct
+
+        identity = (r["code"], r["report_date"], name, op, pu, re_v, cl, pct, s_total)
+        if identity in seen_rows:
+            continue
+        seen_rows.add(identity)
+        base_eid = f"feeder_qtr:{r['code']}:{r['report_date']}:{r['seq']}"
+        dup_cnt = seen_base_ids.get(base_eid, 0) + 1
+        seen_base_ids[base_eid] = dup_cnt
+        eid = base_eid if dup_cnt == 1 else f"{base_eid}:{dup_cnt}"
+        events.append(
+            {
+                "event_id": eid,
+                "event_type": "FEEDER_QUARTERLY",
+                "code": r["code"],
+                "event_date": r["report_date"],
+                "published_at": r["published_at"],
+                "title": f"{r['code']} 季报精确联接份额 {cl/1e8:.2f}亿份 ({pct_s})",
+                "source": "target_etf_quarterly",
+                "payload": payload,
+            }
+        )
     return events
 
 
@@ -1360,16 +1463,112 @@ def save_rows_to_db(
                 )
 
 
+def _stored_payload(event: dict[str, Any]) -> dict[str, Any]:
+    try:
+        payload = json.loads(event["payload_json"])
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _is_exact_enrichment(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """仅允许原有金额、占比和所有既有字段一致的历史精度补足。"""
+    raw = new.get("closing_shares")
+    if not (_share_number(raw) and raw and _share_number(old.get("closing_shares_yi"))
+            and old["closing_shares_yi"] == round(raw / 1e8, 4)
+            and _share_number(old.get("closing_ratio_pct")) and new.get("conservation_ok") is True
+            and new.get("ratio_check_ok") is True):
+        return False
+    allowed = {
+        "opening_shares", "purchase_shares", "redemption_shares", "closing_shares",
+        "conservation_ok", "report_end_shares", "ratio_check_ok", "ratio_diff_pct",
+    }
+    added = {k for k, v in new.items() if old.get(k) is None and v is not None}
+    return bool(added) and added <= allowed and all(
+        k in new and (v is None or (v == new[k] and isinstance(v, bool) == isinstance(new[k], bool)))
+        for k, v in old.items()
+    )
+
+
+def _sync_feeder_events_to_prod_db(
+    prod_db: Any,
+    feeder_events: list[dict[str, Any]],
+    *,
+    reviewed: dict[tuple[str, str], str] | None = None,
+) -> tuple[int, int]:
+    """同一写事务读取快照、补精度、撤销失效旧序号、记录内容修订。返回（常规写入数，历史补精度数）。"""
+    if not feeder_events and not reviewed:
+        return 0, 0
+    # 按份额行 ID 消除重复抓取。不能让重叠年份的不同版本取决于遍历顺序。
+    events: dict[str, dict[str, Any]] = {}
+    for event in feeder_events:
+        eid = str(event["event_id"])
+        if events.setdefault(eid, event) != event:
+            raise ValueError(f"同批次联接事件冲突：{eid}")
+    with prod_db.connect(immediate=True) as conn:
+        cutover = prod_db._get_provenance_cutover_in_conn(conn)
+        existing = {row["event_id"]: dict(row) for row in conn.execute(
+            "SELECT * FROM etf_aux_events WHERE source='target_etf_quarterly' AND event_type='FEEDER_QUARTERLY'"
+        )}
+        for eid, old in existing.items():
+            pub = (reviewed or {}).get((old["code"], old["event_date"]))
+            if not pub or not _valid_quarter(old["event_date"], pub):
+                continue
+            if pub < old["published_at"]:
+                raise ValueError(f"拒绝用旧版公告覆盖更新披露：{eid}")
+            if eid in events:
+                continue
+            payload = _stored_payload(old)
+            if payload.get("invalidated") is True:
+                continue
+            # 不删除旧记录。以标准修订留下撤销依据，保留旧份额便于复核。
+            events[eid] = {
+                **{k: old[k] for k in ("event_id", "event_type", "code", "event_date", "source", "title")},
+                "published_at": pub,
+                "payload": {**payload, "invalidated": True, "conservation_ok": False, "validation_eligible": 0},
+            }
+
+        writes = []
+        enrich = []
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for eid, ev in events.items():
+            ex = existing.get(eid)
+            pub = str(ev.get("published_at") or "")
+            if (ex and pub < cutover and _valid_quarter(ex["event_date"], pub)
+                    and ex["first_seen_at"] is None and ex["last_revised_at"] is None
+                    and all(ex[k] == ev.get(k) for k in ("code", "source", "event_type", "event_date", "published_at"))):
+                new = ev["payload"]
+                encoded = json.dumps(new, ensure_ascii=False, allow_nan=False)
+                if encoded == ex["payload_json"]:
+                    continue
+                if _is_exact_enrichment(_stored_payload(ex), new):
+                    enrich.append((encoded, now, eid))
+                    continue
+            writes.append(ev)
+        if enrich:
+            conn.executemany(
+                "UPDATE etf_aux_events SET payload_json=?, updated_at=? WHERE event_id=? "
+                "AND first_seen_at IS NULL AND last_revised_at IS NULL", enrich,
+            )
+        if writes:
+            prod_db.upsert_aux_events(writes, connection=conn)
+    return len(writes), len(enrich)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="离线解析 2021Q1–2025Q4 ETF 季报 >=20% 大额持有人表与 2026Q1–Q3 联接季频持仓")
+    parser = argparse.ArgumentParser(description="离线解析 2021Q1–2025Q4 ETF 季报 >=20% 大额持有人表与全池 31 只 ETF 联接季频持仓")
     parser.add_argument("--db", type=str, default=str(BT_DB), help="目标离线回测库路径")
     parser.add_argument("--codes", type=str, default="", help="逗号分隔 ETF 代码（默认 12 只汇金核心池）")
     parser.add_argument("--min-year", type=int, default=2021)
     parser.add_argument("--max-year", type=int, default=2025, help="严格默认 <=2025（严禁把2026Q1+当汇金正触发）")
+    parser.add_argument("--feeder-year", type=int, default=2026, help="--sync-feeder-2026 / --sync-feeder-only 解析年份（默认 2026）")
     parser.add_argument("--sync-feeder-to-prod", action="store_true", help="将守恒校验通过的精确联接季频持仓同步至生产库 etf_aux_events(FEEDER_QUARTERLY)")
-    parser.add_argument("--sync-feeder-2026", action="store_true", help="额外解析重点目标 ETF 2026Q1–Q3 联接持仓（严格 validation_eligible=0）并辅以联接基金 np-cnotice 去重金额同步至生产库")
+    parser.add_argument("--sync-feeder-2026", action="store_true", help="额外解析全池 31 只目标 ETF 对应年份季报联接持仓（严格 validation_eligible=0）并辅以联接基金 np-cnotice 去重金额同步至生产库")
+    parser.add_argument("--sync-feeder-only", action="store_true", help="仅执行全池 31 只 ETF 联接季报解析并同步至生产库（跳过 2021–2025 大额持有人回溯）")
+    parser.add_argument("--skip-work-db", action="store_true", help="跳过写入 data/backtest_work.db（仅同步生产库 etf_aux_events）")
     args = parser.parse_args()
-    args.db = require_work_db(args.db)
+    if not args.skip_work_db:
+        args.db = require_work_db(args.db)
 
     cfg = load_watchlist()
     if args.codes.strip():
@@ -1390,52 +1589,70 @@ def _parse_and_save(args: argparse.Namespace, target_codes: list[str], s: reques
     )
 
     all_rows: list[dict[str, Any]] = []
-    for idx, code in enumerate(target_codes, 1):
-        print(f"[{idx}/{len(target_codes)}] Parsing quarterly >=20% tables for {code} ({args.min_year}~{args.max_year})...")
-        rows = fetch_and_parse_quarterly_for_code(
-            code, session=s, min_year=args.min_year, max_year=args.max_year, try_pdf=True
-        )
-        ok_n = sum(1 for r in rows if r["parse_status"] == "OK")
-        fail_n = sum(1 for r in rows if r["parse_status"] != "OK")
-        fdr_n = sum(1 for r in rows if int(r.get("is_feeder") or 0) == 1)
-        print(f"    -> {len(rows)} rows (OK={ok_n}, PARSE_FAILED={fail_n}, feeder={fdr_n})")
-        all_rows.extend(rows)
+    reviewed: dict[tuple[str, str], str] = {}
+    if not args.sync_feeder_only:
+        for idx, code in enumerate(target_codes, 1):
+            print(f"[{idx}/{len(target_codes)}] Parsing quarterly >=20% tables for {code} ({args.min_year}~{args.max_year})...")
+            rows = fetch_and_parse_quarterly_for_code(
+                code, session=s, min_year=args.min_year, max_year=args.max_year, try_pdf=True,
+                reviewed=reviewed if args.sync_feeder_to_prod else None,
+            )
+            ok_n = sum(1 for r in rows if r["parse_status"] == "OK")
+            fail_n = sum(1 for r in rows if r["parse_status"] != "OK")
+            fdr_n = sum(1 for r in rows if int(r.get("is_feeder") or 0) == 1)
+            print(f"    -> {len(rows)} rows (OK={ok_n}, PARSE_FAILED={fail_n}, feeder={fdr_n})")
+            all_rows.extend(rows)
 
-    save_rows_to_db(args.db, target_codes, all_rows, args.min_year, args.max_year)
-    tot_ok = sum(1 for r in all_rows if r["parse_status"] == "OK")
-    tot_fail = sum(1 for r in all_rows if r["parse_status"] != "OK")
-    print(f"DONE: Saved {len(all_rows)} quarterly large-holder rows to {args.db} (OK={tot_ok}, PARSE_FAILED={tot_fail})")
+        if not args.skip_work_db:
+            save_rows_to_db(args.db, target_codes, all_rows, args.min_year, args.max_year)
+        tot_ok = sum(1 for r in all_rows if r["parse_status"] == "OK")
+        tot_fail = sum(1 for r in all_rows if r["parse_status"] != "OK")
+        print(f"DONE: Parsed {len(all_rows)} quarterly large-holder rows (OK={tot_ok}, PARSE_FAILED={tot_fail})")
 
     feeder_events: list[dict[str, Any]] = []
-    if args.sync_feeder_to_prod:
+    if args.sync_feeder_to_prod and all_rows:
         feeder_events.extend(build_feeder_events_from_rows(all_rows))
 
-    if args.sync_feeder_2026:
-        print(f"\n[Feeder 2026Q1-Q3] Parsing exact feeder rows from {len(DEFAULT_FEEDER_TARGET_ETFS)} target ETFs (strict validation_eligible=0)...")
-        fdr_rows_2026: list[dict[str, Any]] = []
-        for idx, code in enumerate(DEFAULT_FEEDER_TARGET_ETFS, 1):
-            rows26 = fetch_and_parse_quarterly_for_code(code, session=s, min_year=2026, max_year=2026, try_pdf=True)
+    if args.sync_feeder_2026 or args.sync_feeder_only:
+        f_year = int(getattr(args, "feeder_year", 2026))
+        feeder_pool = (
+            [c.strip() for c in args.codes.split(",") if c.strip()]
+            if (args.sync_feeder_only and args.codes.strip())
+            else get_default_feeder_target_etfs()
+        )
+        print(f"\n[Feeder {f_year}] Parsing exact feeder rows from {len(feeder_pool)} target ETFs (pdfplumber primary, strict validation_eligible=0)...")
+        fdr_rows_yr: list[dict[str, Any]] = []
+        for idx, code in enumerate(feeder_pool, 1):
+            rows_yr = fetch_and_parse_quarterly_for_code(code, session=s, min_year=f_year, max_year=f_year, try_pdf=True, reviewed=reviewed)
             # 强制校验：2026Q1+ 全部行 validation_eligible 必须为 0
-            for r in rows26:
-                r["validation_eligible"] = 0
-            ok_f = sum(1 for r in rows26 if r["parse_status"] == "OK" and int(r.get("is_feeder") or 0) == 1)
-            print(f"  [{idx}/{len(DEFAULT_FEEDER_TARGET_ETFS)}] {code} 2026: total={len(rows26)}, verified_feeder={ok_f}")
-            fdr_rows_2026.extend(rows26)
-        save_rows_to_db(args.db, DEFAULT_FEEDER_TARGET_ETFS, fdr_rows_2026, 2026, 2026)
-        feeder_events.extend(build_feeder_events_from_rows(fdr_rows_2026))
+            for r in rows_yr:
+                if str(r.get("report_date") or "") >= "2026-01-01":
+                    r["validation_eligible"] = 0
+            ok_f = sum(1 for r in rows_yr if r["parse_status"] == "OK" and int(r.get("is_feeder") or 0) == 1)
+            print(f"  [{idx}/{len(feeder_pool)}] {code} {f_year}: total={len(rows_yr)}, verified_feeder={ok_f}")
+            fdr_rows_yr.extend(rows_yr)
+        if not args.skip_work_db:
+            save_rows_to_db(args.db, feeder_pool, fdr_rows_yr, f_year, f_year)
+        feeder_events.extend(build_feeder_events_from_rows(fdr_rows_yr))
 
-        print("[Feeder 2026Q1-Q3] Fetching core feeder np-cnotice single-line fund investment (security[].stock dedup)...")
-        supp_events = fetch_feeder_supplement_events(s, CORE_FEEDER_SUPPLEMENT_MAP, min_year=2026, max_year=2026)
-        print(f"  -> Extracted {len(supp_events)} deduplicated feeder supplement events.")
-        feeder_events.extend(supp_events)
+        supp_map = (
+            {k: v for k, v in CORE_FEEDER_SUPPLEMENT_MAP.items() if k in set(feeder_pool)}
+            if (args.sync_feeder_only and args.codes.strip())
+            else CORE_FEEDER_SUPPLEMENT_MAP
+        )
+        if supp_map:
+            print(f"[Feeder {f_year}] Fetching core feeder np-cnotice single-line fund investment (security[].stock dedup)...")
+            supp_events = fetch_feeder_supplement_events(s, supp_map, min_year=f_year, max_year=f_year)
+            print(f"  -> Extracted {len(supp_events)} deduplicated feeder supplement events.")
+            feeder_events.extend(supp_events)
 
-    if (args.sync_feeder_to_prod or args.sync_feeder_2026) and feeder_events:
+    if (args.sync_feeder_to_prod or args.sync_feeder_2026 or args.sync_feeder_only) and (feeder_events or reviewed):
         from src.config import DB_PATH
         from src.db import Database
 
         prod_db = Database(DB_PATH)
-        prod_db.upsert_aux_events(feeder_events)
-        print(f"Synced {len(feeder_events)} verified FEEDER_QUARTERLY events to {DB_PATH}.")
+        n_up, n_enr = _sync_feeder_events_to_prod_db(prod_db, feeder_events, reviewed=reviewed)
+        print(f"Synced verified FEEDER_QUARTERLY events to {DB_PATH}: upserted={n_up}, pre_cutover_enriched={n_enr}.")
 
 
 if __name__ == "__main__":

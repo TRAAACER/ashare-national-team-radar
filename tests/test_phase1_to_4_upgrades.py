@@ -203,6 +203,7 @@ def test_phase1_b2_holdings_per_etf_hash_and_12core_coverage_and_partial_discard
         }
     ]
     with (
+        patch("src.sync_service.fetch_northbound_quarterly_events", return_value=[]),
         patch("src.sync_service.fetch_all_etf_top_holders", return_value=revised_top10),
         patch("src.sync_service.fetch_all_etf_holder_structure", return_value=[]),
         patch("src.sync_service.fetch_all_etf_jjgg_metadata", return_value=({}, [])),
@@ -689,6 +690,7 @@ def test_review_radar_sink_end_to_end_sync_and_api_dashboard(tmp_path):
         patch("src.sync_service.fetch_sse_shares_for_dates", side_effect=fake_sse_batch),
         patch("src.sync_service.fetch_szse_shares_range", return_value=[]),
         patch("src.sync_service.fetch_szse_latest_snapshot", return_value=[]),
+        patch("src.sync_service.fetch_northbound_quarterly_events", return_value=[]),
         patch("src.sync_service.fetch_all_etf_top_holders", return_value=[]),
         patch("src.sync_service.fetch_all_etf_holder_structure", return_value=[]),
         patch("src.sync_service.fetch_csrc_events", return_value=[]),

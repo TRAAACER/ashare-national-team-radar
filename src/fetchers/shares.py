@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import akshare as ak
 
+from src.fetchers._ak_runtime import call_ak
 from src.fetchers._validation import source_date
 from src.fetchers.http_client import FetchPool, completed_fetches, request_with_fallback, stopping
 
@@ -185,7 +186,7 @@ def fetch_szse_shares_range(
     通过深交所官方日频接口抓取区间内全部深市 ETF 份额。
     自动按 <= 45 天分段拉取（规避深交所导出行数截断上限），单位为【份】。
     """
-    if not target_codes:
+    if not target_codes or stopping():
         return []
     dt_start = datetime.strptime(start_date, "%Y-%m-%d")
     dt_end = datetime.strptime(end_date, "%Y-%m-%d")
@@ -202,16 +203,20 @@ def fetch_szse_shares_range(
     excl = radar_exclude_codes if radar_exclude_codes is not None else target_codes
     radar_cutoff = (dt_end - timedelta(days=14)).strftime("%Y-%m-%d")
     all_rows: list[dict[str, Any]] = []
+    radar_rows: list[dict[str, Any]] = []
     for idx, (s_str, e_str) in enumerate(chunks, start=1):
         if stopping():
             return []
         try:
-            df = ak.fund_scale_daily_szse(start_date=s_str, end_date=e_str, symbol="ETF")
+            df = call_ak(ak, ak.fund_scale_daily_szse, start_date=s_str, end_date=e_str, symbol="ETF")
             if df is not None and not df.empty:
                 # 对主池和池外雷达执行同一个分片界限。旧缓存页、越界行不得写入。
                 name_col = next((c for c in ("基金简称", "证券简称", "基金名称") if c in df.columns), None)
-                include_radar = radar_sink is not None and idx == len(chunks)
+                # 最后一个分片可能仅有一天，雷达仍需跨分片保留 14 天窗口内的比较基准。
+                include_radar = radar_sink is not None and e_str >= radar_cutoff.replace("-", "")
                 for row in df.to_dict("records"):
+                    if stopping():
+                        return []
                     code = str(row.get("基金代码", "")).strip()
                     if code not in target_codes and (not include_radar or code in excl):
                         continue
@@ -228,11 +233,17 @@ def fetch_szse_shares_range(
                           and name_col and re.fullmatch(r"[0-9]{6}", code)):
                         name = str(row.get(name_col, "")).strip()
                         if is_broad_base_etf_name(name):
-                            radar_sink.append({**record, "name": name, "exchange": "SZ"})
+                            radar_rows.append({**record, "name": name, "exchange": "SZ"})
         except Exception as e:
             logger.warning("SZSE range %s~%s failed: %s", s_str, e_str, e)
+        if stopping():
+            return []
         if progress_cb:
             progress_cb(idx, len(chunks), f"深交所历史份额 {s_str}~{e_str} ({idx}/{len(chunks)})")
+    if stopping():
+        return []
+    if radar_sink is not None:
+        radar_sink.extend(radar_rows)
     return all_rows
 
 
@@ -322,10 +333,10 @@ def fetch_szse_latest_snapshot(target_codes: set[str], trade_date: str) -> list[
     深交所快照安全守卫：仅当返回表中自带明确有效日期列且与目标 trade_date 一致时才采纳。
     绝不把没有日期证明的旧快照伪造成目标日写入正式份额表，彻底杜绝日期污染。
     """
-    if stopping():
+    if stopping() or not target_codes or source_date(trade_date) != trade_date:
         return []
     try:
-        df = ak.fund_etf_scale_szse()
+        df = call_ak(ak, ak.fund_etf_scale_szse)
         if df is None or df.empty:
             return []
         date_col = next((c for c in ("日期", "统计日期", "更新日期", "交易日期") if c in df.columns), None)

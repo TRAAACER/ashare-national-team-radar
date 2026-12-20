@@ -656,6 +656,7 @@ def test_t09_v40_to_v41_upgrade_migration_does_not_skip_control_backfill(tmp_pat
         patch("src.sync_service.fetch_sse_shares_for_dates", side_effect=_fake_sse),
         patch("src.sync_service.fetch_szse_shares_range", return_value=[]),
         patch("src.sync_service.fetch_szse_latest_snapshot", return_value=[]),
+        patch("src.sync_service.fetch_northbound_quarterly_events", return_value=[]),
         patch("src.sync_service.fetch_all_etf_top_holders", return_value=[]),
         patch("src.sync_service.fetch_all_etf_holder_structure", return_value=[]),
         patch("src.sync_service.fetch_csrc_events", return_value=[]),

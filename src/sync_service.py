@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import threading
-import uuid
 from concurrent.futures import CancelledError
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -23,6 +21,9 @@ from src.analyzer import NationalTeamAnalyzer
 from src.revision_evidence import build_revision_diff as _build_revision_diff
 from src.config import get_control_etf_map, load_watchlist
 from src.db import Database
+from src.sync_jobs import SyncJobs
+from src.sync_health import HealthSnapshot
+from src.northbound_sync import complete, merge_batch
 from src.sync_runtime import SyncInterrupted, SyncLease, benchmark_windows
 from src.fetchers.http_client import cancel_pending_on
 from src.fetchers.holdings_ann import (
@@ -43,6 +44,10 @@ from src.fetchers.market import (
     fetch_all_tail_metrics,
     fetch_benchmark_daily,
 )
+from src.fetchers.northbound import (
+    expected_latest_northbound_quarter,
+    fetch_northbound_quarterly_events,
+)
 from src.fetchers.shares import (
     extract_out_of_pool_broad_base_movers,
     fetch_sse_shares_for_dates,
@@ -52,11 +57,9 @@ from src.fetchers.shares import (
 from src.notifier import dispatch_notification, get_enabled_channels
 from src.maintenance import (
     RUNBOOK_REL_PATH,
-    build_upcoming_maintenance_schedule,
-    evaluate_maintenance_tasks,
     format_maintenance_popup_message,
 )
-from src.trading_calendar import load_holiday_calendar, on_or_before_trading_day, prev_trading_day
+from src.trading_calendar import on_or_before_trading_day, prev_trading_day
 from src.sidecar_evidence import (
     build_frozen_shadow_ledger_entries,
     build_main_verdict_series,
@@ -80,20 +83,6 @@ def _beijing_now(now: datetime | None = None) -> datetime:
     return now.replace(tzinfo=BEIJING_TZ)
 
 
-def _count_weekdays_after(start_date_str: str, end_date: date) -> int:
-    """计算严格晚于 start_date_str 且不晚于 end_date 的周一~周五工作日天数."""
-    try:
-        cur = datetime.strptime(start_date_str[:10], "%Y-%m-%d").date() + timedelta(days=1)
-    except Exception:
-        return 0
-    cnt = 0
-    while cur <= end_date:
-        if cur.weekday() < 5:
-            cnt += 1
-        cur += timedelta(days=1)
-    return cnt
-
-
 def expected_latest_report_date(now: datetime | None = None) -> str:
     """
     按中国公募基金法定披露截止日推算当前应已公开的最新定期报告期：
@@ -108,19 +97,13 @@ def expected_latest_report_date(now: datetime | None = None) -> str:
     return f"{dt.year - 1}-06-30"
 
 
-class SyncService:
+class SyncService(SyncJobs):
     def __init__(self, db: Database) -> None:
         self.db = db
         self.cfg = load_watchlist()
         self.analyzer = NationalTeamAnalyzer(db)
-        self._lock = threading.Lock()
-        self._bg_lock = threading.Lock()
-        self._bg_thread: threading.Thread | None = None
-        self._lease: SyncLease | None = None
-        self._idle_event = threading.Event()
-        self._idle_event.set()
-        self._stop_requested = threading.Event()
-        self._owner_id = f"sync-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._init_jobs()
+        self._northbound_retry: tuple[str, datetime] | None = None
         self.state: dict[str, Any] = {
             "is_running": False,
             "trigger": "",
@@ -131,241 +114,26 @@ class SyncService:
             "last_error": None,
         }
 
-    def is_busy(self) -> bool:
-        """检查本进程或跨进程同步/重算任务是否正在占用锁（供 PUT /api/settings B4 并发防护）."""
-        if self.state.get("is_running") or self._bg_thread is not None or self._lock.locked():
-            return True
-        try:
-            return self.db.is_sync_lease_held_by_other(self._owner_id)
-        except Exception:
-            logger.exception("无法核对跨进程同步租约")
-            return True
-
-    def request_stop(self) -> None:
-        self._stop_requested.set()
-        with self._bg_lock:
-            lease = self._lease
-        if lease is not None:
-            lease.stop_heartbeat()
-
-    def release_lease_on_shutdown_timeout(self) -> None:
-        """关停等待超时兜底：停掉续约心跳并主动释放跨进程租约，防止卡死网络调用阻塞下次启动。"""
-        with self._bg_lock:
-            lease = self._lease
-        if lease is not None:
-            lease.stop_heartbeat(join_timeout=1.0)
-        try:
-            self.db.release_sync_lease(self._owner_id)
-        except Exception:
-            logger.exception("关停超时释放同步租约失败")
-
-    def wait_idle(self, timeout: float = 3.0) -> bool:
-        return self._idle_event.wait(timeout=timeout)
+    def _new_lease(self, ttl: int) -> SyncLease:
+        return SyncLease(self.db, self._owner_id, ttl=ttl, stop_event=self._job_cancel)
 
     def _set_progress(self, phase: str, progress: int, message: str) -> None:
-        self.state["phase"] = phase
-        self.state["progress"] = max(0, min(100, progress))
-        self.state["message"] = message
+        self.state.update(phase=phase, progress=max(0, min(100, progress)), message=message)
 
     def get_status(self) -> dict[str, Any]:
-        latest = self.db.get_latest_daily_log()
-        stages = self.db.get_log_stages()
-        verified_cnt = sum(1 for v in stages.values() if v == "VERIFIED")
-        partial_cnt = sum(1 for v in stages.values() if v == "SHARES_PARTIAL")
-        health = self.evaluate_system_health()
-        return {
-            **self.state,
-            "total_logs": len(stages),
-            "verified_logs": verified_cnt,
-            "partial_logs": partial_cnt,
-            "latest_trade_date": latest["trade_date"] if latest else None,
-            "latest_stage": latest["data_stage"] if latest else None,
-            "health": health,
-        }
+        now = _beijing_now()
+        with self.db.read_snapshot() as view:
+            status = HealthSnapshot(view, self.cfg, now).status(expected_latest_report_date(now))
+        return {**self.state, **status}
 
     def evaluate_system_health(self, now: datetime | None = None) -> dict[str, Any]:
-        """
-        自动健康巡检（统一按 Asia/Shanghai 北京时间）：
-          1. 连续同步报错；
-          2. 连续多日份额待补全/核心池缺数；
-          3. 12 核定期报告双锚点滞后（要求 12 核全覆盖）；
-          4. 北京时间 + 工作日陈旧预警（DATA_STALE_WARNING）。
-        """
         dt = _beijing_now(now)
-        today_str = dt.strftime("%Y-%m-%d")
-        issues: list[dict[str, Any]] = []
-
-        # 1. 检查最近 sync_runs 是否连续报错（跳过窗口关闭产生的 interrupted）
-        runs = [r for r in self.db.get_recent_sync_runs(limit=8) if r.get("status") in ("ok", "error")]
-        consec_errors = 0
-        latest_err_msg = ""
-        for r in runs:
-            if r["status"] == "error":
-                if consec_errors == 0:
-                    latest_err_msg = str(r.get("message") or "")
-                consec_errors += 1
-            else:
-                break
-        if consec_errors >= 2:
-            issues.append(
-                {
-                    "code": "SYNC_CONSECUTIVE_ERROR",
-                    "severity": "error",
-                    "title": f"数据同步已连续失败 {consec_errors} 次",
-                    "detail": f"最近一次报错：{latest_err_msg or '未知错误'}",
-                    "action_hint": "请检查本机网络/代理，或升级 akshare 与排查行情/交易所抓取接口。",
-                }
-            )
-
-        # 2. 检查最近已完成交易日是否连续 >=2 天未核实（SHARES_PARTIAL / MARKET_PRELIM）
-        recent_logs = self.db.get_daily_logs(limit=10)
-        completed_logs = [
-            lg for lg in recent_logs
-            if (lg["trade_date"] < today_str) or (lg["trade_date"] == today_str and dt.hour >= 21)
-        ]
-        incomplete_streak: list[dict[str, Any]] = []
-        for lg in completed_logs[:5]:
-            if lg["data_stage"] != "VERIFIED":
-                incomplete_streak.append(lg)
-            else:
-                break
-
-        if len(incomplete_streak) >= 2:
-            bad_dates = [lg["trade_date"] for lg in reversed(incomplete_streak)]
-            sh_miss = sum(1 for lg in incomplete_streak if not lg.get("sh_shares_ready"))
-            sz_miss = sum(1 for lg in incomplete_streak if not lg.get("sz_shares_ready"))
-            ex_parts = []
-            if sh_miss:
-                ex_parts.append("上交所")
-            if sz_miss:
-                ex_parts.append("深交所")
-            ex_txt = "、".join(ex_parts) if ex_parts else "部分核心宽基"
-            latest_meta = incomplete_streak[0].get("meta") or {}
-            miss_core = latest_meta.get("missing_core_codes") or []
-            core_txt = f"（核心缺数代码：{', '.join(miss_core[:5])}）" if miss_core else ""
-            issues.append(
-                {
-                    "code": "CONSECUTIVE_INCOMPLETE_SHARES",
-                    "severity": "error",
-                    "title": f"连续 {len(incomplete_streak)} 个交易日 ETF 份额未核实",
-                    "detail": f"日期：{', '.join(bad_dates)} 持续处于待补全/未核实状态，主要缺口在 {ex_txt}{core_txt}。",
-                    "action_hint": "很可能是交易所份额接口改版或 akshare 版本过期，建议点“强制全量重刷”确认，若仍异常请升级 akshare 或检修抓取脚本。",
-                }
-            )
-
-        # 3. 检查 12 核双锚点定期报告底牌（实名 Top-10 与 cyrjg）是否全部覆盖当前法定报告期
-        # A7: 2026H1 起公开定期报告未列示实名前十（仅披露机构持仓结构），当 12 核机构结构已全覆盖且实名为 0 时切为制度变更信息提示，不再误报抓取滞后
-        exp_rd = expected_latest_report_date(dt)
-        core_codes = {e["code"] for e in self.cfg.get("etfs", []) if e.get("huijin_core")}
-        raw_sigs = self.db.get_holdings_raw_signatures()
-        struct_sigs = self.db.get_holder_structure_signatures()
-        core_raw_ok = sum(1 for cc in core_codes if any(rd >= exp_rd for (c, rd) in raw_sigs if c == cc))
-        core_struct_ok = sum(1 for cc in core_codes if any(rd >= exp_rd for (c, rd) in struct_sigs if c == cc))
-        top10_max_rd = max((rd for (_, rd) in raw_sigs), default="")
-        struct_max_rd = max((rd for (_, rd) in struct_sigs), default="")
-        db_max_rd = max(top10_max_rd, struct_max_rd)
-        disclosure_regime_changed = bool(
-            exp_rd >= "2026-06-30"
-            and core_codes
-            and core_struct_ok == len(core_codes)
-            and core_raw_ok == 0
-        )
-        if disclosure_regime_changed:
-            issues.append(
-                {
-                    "code": "NAMED_TOP10_DISCLOSURE_REGIME",
-                    "severity": "info",
-                    "title": f"{exp_rd} 期公开定期报告未披露实名前十大（已自动衔接双锚守恒口径）",
-                    "detail": (
-                        f"核心宽基 {core_struct_ok}/{len(core_codes)} 只已完整同步 {exp_rd} 机构持仓结构，"
-                        f"实名持仓沿用 {top10_max_rd or '2025-12-31'} 实名锚，并叠加 {exp_rd} 机构结构上界与跨期减持下界共同约束，不将未披露前十解释为零持仓。"
-                    ),
-                    "action_hint": "属 2026 年中报起公开披露制度变化，非本机抓取滞后，无需重复强刷。",
-                }
-            )
-        elif db_max_rd and (core_raw_ok < len(core_codes) or core_struct_ok < len(core_codes)):
-            issues.append(
-                {
-                    "code": "HOLDINGS_SOURCE_LAG",
-                    "severity": "info",
-                    "title": f"最新定期报告（{exp_rd}）持仓底牌尚在同步中（实名 {core_raw_ok}/{len(core_codes)}，机构结构 {core_struct_ok}/{len(core_codes)}）",
-                    "detail": f"当前库内最高报告期为 {db_max_rd}（核心宽基全部覆盖 {exp_rd} 前，系统每 3 天会自动重试拉取）。",
-                    "action_hint": "数据中心同步齐备新报告后，程序将在下次巡检自动补齐并重算。",
-                }
-            )
-
-        # 4. 北京时间 + 工作日陈旧预警（B1：防长期拉数静默失败误导用户以为“已是最新”）
-        if recent_logs:
-            latest_td = recent_logs[0]["trade_date"]
-            check_end = dt.date() if dt.hour >= 16 else (dt.date() - timedelta(days=1))
-            stale_wdays = _count_weekdays_after(latest_td, check_end)
-            if stale_wdays >= 3:
-                issues.append(
-                    {
-                        "code": "DATA_STALE_WARNING",
-                        "severity": "warning",
-                        "title": f"最新交易日志停留在 {latest_td}（已滞后 {stale_wdays} 个工作日）",
-                        "detail": f"按北京时间推算已超过 {stale_wdays} 个工作日无新日志入库（若非长假，可能存在行情源异常）。",
-                        "action_hint": "如非法定长假，请点击“立即同步检查”确认行情接口连通性。",
-                    }
-                )
-
-        if any(i["severity"] == "error" for i in issues):
-            status = "error"
-        elif any(i["severity"] == "warning" for i in issues):
-            status = "warning"
-        else:
-            status = "ok"
-
-        err_titles = [i["title"] for i in issues if i["severity"] in ("error", "warning")]
-        summary = "；".join(err_titles) if err_titles else "数据源与份额核实健康"
-        maint = self.get_maintenance_status(now=dt)
-        return {
-            "status": status,
-            "summary": summary,
-            "issues": issues,
-            "expected_report_date": exp_rd,
-            "maintenance_due": maint["due_tasks"],
-        }
+        with self.db.read_snapshot() as view:
+            return HealthSnapshot(view, self.cfg, dt).evaluate(expected_latest_report_date(dt))
 
     def get_maintenance_status(self, now: datetime | None = None) -> dict[str, Any]:
-        """评估当前到期维护任务与未来 12 个月例行维护节点（离线确定性，不发外部请求）."""
-        dt = _beijing_now(now)
-        settings = self.db.get_settings()
-        completed_raw = settings.get("maintenance_completed_cycles")
-        completed_cycles = completed_raw if isinstance(completed_raw, dict) else {}
-        _, holidays_meta = load_holiday_calendar()
-        try:
-            wl_cfg = load_watchlist()
-        except Exception:
-            wl_cfg = self.cfg
-        since_30d = (dt.date() - timedelta(days=29)).isoformat()
-        try:
-            recent_splits = self.db.get_recent_split_events(since_30d)
-        except Exception:
-            logger.exception("无法读取拆合份维护事件")
-            recent_splits = []
-        due_tasks = evaluate_maintenance_tasks(
-            now_bj=dt,
-            holidays_meta=holidays_meta,
-            completed_cycles=completed_cycles,
-            watchlist_cfg=wl_cfg,
-            recent_split_rows=recent_splits,
-        )
-        upcoming = build_upcoming_maintenance_schedule(
-            now_bj=dt,
-            holidays_meta=holidays_meta,
-            completed_cycles=completed_cycles,
-        )
-        return {
-            "as_of": dt.isoformat(timespec="seconds"),
-            "runbook_path": RUNBOOK_REL_PATH,
-            "notify_enabled": bool(settings.get("notify_maintenance_reminders", True)),
-            "due_count": len(due_tasks),
-            "due_tasks": due_tasks,
-            "upcoming_schedule": upcoming,
-            "completed_cycles": completed_cycles,
-        }
+        with self.db.read_snapshot() as view:
+            return HealthSnapshot(view, self.cfg, _beijing_now(now)).maintenance()
 
     def mark_maintenance_completed(self, cycle_id: str, note: str = "", now: datetime | None = None) -> dict[str, Any]:
         """将指定维护周期标记为已完成（写入 app_settings.maintenance_completed_cycles，防止同周期重复提醒）."""
@@ -382,6 +150,37 @@ class SyncService:
     def _apply_jjgg_exact_pub_dates(self, exact_pub_by_code: dict[str, dict[str, str]]) -> int:
         """用 JJGG 年报/中期报告精确公告日替换 etf_holdings_raw / etf_holder_structure 的法定截止代理日（严格拒绝季报提前泄露）."""
         return self.db.apply_exact_pub_dates(exact_pub_by_code)
+
+    def _sync_northbound_quarterly(
+        self,
+        etfs: list[dict[str, Any]],
+        *,
+        now: datetime,
+        force: bool = False,
+    ) -> int:
+        """周期性增量拉取最新已公布的北向季度名义持有（SSE + HKEX 双源去重、零 PDF、错误隔离）."""
+        dt_bj = _beijing_now(now)
+        try:
+            exp_q = expected_latest_northbound_quarter(dt_bj)
+            existing = self.db.get_aux_events("NORTHBOUND_QUARTERLY", since_date=exp_q, until_date=exp_q, limit=100)
+            if not force:
+                if complete(existing, etfs):
+                    return 0
+                if self._northbound_retry is not None:
+                    q, last = self._northbound_retry
+                    if q == exp_q and timedelta(0) <= dt_bj - last < timedelta(hours=3):
+                        return 0
+            self._checkpoint()
+            self._northbound_retry = exp_q, dt_bj
+            events = fetch_northbound_quarterly_events(etfs, exp_q, allow_historical_post=True)
+            self._checkpoint()
+            edits = merge_batch(existing, events, exp_q)
+            return self.db.upsert_aux_events(edits) if edits else 0
+        except SyncInterrupted:
+            raise
+        except Exception as e:
+            logger.warning("Northbound quarterly sync skipped: %s", e)
+            return 0
 
     def _sync_holdings_if_needed(
         self,
@@ -443,6 +242,8 @@ class SyncService:
             or (need_new_report and days_since_check >= 3)
             or (days_since_check >= 7)
         )
+        # 北向独立于半年报周期。即使常规持仓仍在冷却期，也要补抓本季缺页。
+        self._sync_northbound_quarterly(etfs, now=dt_bj, force=force)
         if not should_fetch:
             return False, False, old_max_rd
 
@@ -515,6 +316,9 @@ class SyncService:
                 logger.warning("Gross flows sync skipped: %s", e)
 
         self._checkpoint()
+        if not (holders or struct_rows):
+            logger.warning("本轮定期持仓两源均为空，不推进上次成功检查时间")
+            return True, False, old_max_rd
         self.db.update_settings({"holdings_last_check_at": dt_bj.strftime("%Y-%m-%d %H:%M:%S")})
         new_raw_sigs = self.db.get_holdings_raw_signatures()
         new_struct_sigs = self.db.get_holder_structure_signatures()
@@ -780,86 +584,6 @@ class SyncService:
                 sent.update(ids)
         return [t["cycle_id"] for t in due_tasks if t["cycle_id"] in sent]
 
-    def _checkpoint(self) -> None:
-        if self._stop_requested.is_set():
-            raise SyncInterrupted("用户关闭窗口，已中止同步")
-        if self._lease is not None:
-            self._lease.check()
-
-    def _reserve_job(self, trigger: str, worker: threading.Thread | None = None) -> bool:
-        # 先预留本地名额。SQLite 获取租约可能等锁，不能占着 _bg_lock 等待。
-        with self._bg_lock:
-            if self._stop_requested.is_set():
-                return False
-            if self._bg_thread is threading.current_thread():
-                return self._lock.acquire(blocking=False)
-            if self._bg_thread is not None or self._lock.locked():
-                return False
-            if worker is None:
-                if not self._lock.acquire(blocking=False):
-                    return False
-            self._bg_thread = worker
-            self._idle_event.clear()
-        try:
-            lease = SyncLease(
-                self.db,
-                self._owner_id,
-                ttl=600 if trigger == "recompute" else 900,
-                stop_event=self._stop_requested,
-            )
-            if not lease.acquire():
-                self._finish_job()
-                return False
-            with self._bg_lock:
-                self._lease = lease
-                stopped = self._stop_requested.is_set()
-            if stopped:
-                lease.stop_heartbeat()
-                self._finish_job()
-                return False
-            self.state.update(is_running=True, trigger=trigger, last_error=None)
-            return True
-        except BaseException:
-            self._finish_job()
-            raise
-
-    def _finish_job(self) -> None:
-        # wait_idle 为真时，租约、心跳线程与本地名额必须都已释放。
-        try:
-            if self._lease is not None:
-                self._lease.close()
-        finally:
-            with self._bg_lock:
-                self._lease = None
-                if self._bg_thread is None:
-                    self._lock.release()
-                self._bg_thread = None
-                self.state["is_running"] = False
-                self._idle_event.set()
-
-    def _run_background_target(self, trigger: str = "manual", force: bool = False) -> None:
-        try:
-            self.run_smart_sync(trigger=trigger, force=force)
-        finally:
-            self._finish_job()
-
-    def run_in_background(self, trigger: str = "manual", force: bool = False) -> bool:
-        worker = threading.Thread(
-            target=self._run_background_target,
-            kwargs={"trigger": trigger, "force": force},
-            name="gjdjk-sync",
-            daemon=True,
-        )
-        # 在向 HTTP 调用方返回 started=True 之前真正取得租约，防两个进程都报告启动成功。
-        if not self._reserve_job(trigger, worker):
-            return False
-        try:
-            worker.start()
-        except BaseException:
-            self._finish_job()
-            raise
-        return True
-
     def recompute_with_lock(
         self,
         min_log_date: str | None = None,
@@ -869,45 +593,27 @@ class SyncService:
         """在统一作业互斥锁（进程内 + SQLite 跨进程租约）保护下执行原地历史重算（可选原子保存标尺设置，失败自动回滚）."""
         if not self._reserve_job("recompute"):
             return {"status": "busy", "message": "正在退出或已有同步/重算任务占用租约"}
-        prev_settings_snapshot: dict[str, Any] | None = None
-        patched_applied = False
         try:
-            saved_settings: dict[str, Any] | None = None
-            changed_keys: list[str] = []
-            if settings_patch:
-                prev_settings_snapshot = self.db.get_settings()
-                saved_settings = self.db.update_settings(settings_patch)
-                changed_keys = [
-                    k
-                    for k in settings_patch
-                    if k in prev_settings_snapshot and saved_settings.get(k) != prev_settings_snapshot.get(k)
-                ]
-                patched_applied = True
-            eff_min_date = min_log_date
-            if eff_min_date is None and settings_patch is not None:
-                dates = sorted(self.db.get_log_stages().keys())
-                eff_min_date = dates[0] if dates else None
-            if settings_patch is None or eff_min_date is not None:
-                self._set_progress("analyze", 60, "正在按新标尺重算历史日志...")
-                n = self.analyzer.recompute_all(min_log_date=eff_min_date, lease_owner_id=self._owner_id)
-                msg = f"标尺重算完成：更新 {n} 个交易日"
-            else:
-                n = 0
-                msg = ""
+            with self.db.stage_settings(settings_patch or {}, self._owner_id):
+                self._checkpoint()
+                eff_min_date = min_log_date
+                if eff_min_date is None and settings_patch is not None:
+                    dates = sorted(self.db.get_log_stages().keys())
+                    eff_min_date = dates[0] if dates else None
+                if settings_patch is None or eff_min_date is not None:
+                    self._set_progress("analyze", 60, "正在按新标尺重算历史日志...")
+                    n = self.analyzer.recompute_all(min_log_date=eff_min_date, lease_owner_id=self._owner_id)
+                    msg = f"标尺重算完成：更新 {n} 个交易日"
+                else:
+                    n = 0
+                    msg = ""
             self._set_progress("done", 100, msg or "标尺设置已保存")
             self.state["last_run_at"] = _beijing_now().strftime("%Y-%m-%d %H:%M:%S")
             out: dict[str, Any] = {"status": "ok", "recomputed_days": n, "message": msg}
-            if saved_settings is not None:
-                out["settings"] = saved_settings
+            if settings_patch:
+                out["settings"] = self.db.get_settings()
             return out
         except Exception as e:
-            if patched_applied and prev_settings_snapshot is not None and changed_keys:
-                rollback_payload = {k: prev_settings_snapshot[k] for k in changed_keys}
-                if rollback_payload:
-                    try:
-                        self.db.update_settings(rollback_payload)
-                    except Exception:
-                        logger.exception("Failed to rollback settings after recompute error")
             logger.exception("Recompute failed: %s", e)
             self.state["last_error"] = str(e)
             self._set_progress("error", 100, f"重算失败：{e}")
@@ -926,7 +632,7 @@ class SyncService:
         if not self._reserve_job(trigger):
             return {"status": "busy", "message": "正在退出或已有同步/重算任务占用租约"}
         try:
-            with cancel_pending_on(self._stop_requested):
+            with cancel_pending_on(self._job_cancel), self.db.guard_sync_writes(self._owner_id):
                 return self._sync_under_lease(trigger, force)
         finally:
             if self._bg_thread is threading.current_thread():
@@ -1393,6 +1099,7 @@ class SyncService:
         if not claimed_by_channel:
             return []
 
+        self._checkpoint()
         channels_to_send = list(claimed_by_channel.keys())
         try:
             res = dispatch_notification(
@@ -1505,10 +1212,12 @@ class SyncService:
 
         # 按 dedup_key 分组（保留原始 title/body/trade_date），交由 _deliver_via_outbox 按未送达通道幂等重发
         by_dk: dict[str, dict[str, Any]] = {}
+        retry_channels: dict[str, set[str]] = {}
         for row in failed_rows:
             if row["channel"] not in enabled_channels:
                 continue
             dk = row["dedup_key"]
+            retry_channels.setdefault(dk, set()).add(row["channel"])
             if dk not in by_dk:
                 by_dk[dk] = row
         if not by_dk:
@@ -1520,6 +1229,7 @@ class SyncService:
         for dk, row in by_dk.items():
             ok_ch = self._deliver_via_outbox(
                 dedup_keys=[(dk, row["trade_date"], "ANNOUNCEMENT")],
+                channels=[c for c in enabled_channels if c in retry_channels[dk]],
                 title=row.get("title") or "【官宣公告】国家队相关公告重试提醒",
                 body=row.get("body") or "",
                 settings=settings,

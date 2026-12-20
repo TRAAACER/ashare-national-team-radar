@@ -7,6 +7,8 @@ import html
 import json
 import logging
 import os
+import stat
+import threading
 import re
 import subprocess
 import sys
@@ -19,6 +21,9 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.config import DATA_DIR, ROOT_DIR
+
+
+_MAX_PAYLOAD = 512 * 1024
 
 
 def show_large_alert_dialog(
@@ -55,9 +60,12 @@ def show_large_alert_dialog(
     tmp_path = None
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(raw) > _MAX_PAYLOAD:
+            raise ValueError("提醒过长，未启动弹窗")
         fd, tmp_path = tempfile.mkstemp(prefix="alert_", suffix=".json", dir=str(DATA_DIR))
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
         creationflags = 0x08000000 if sys.platform == "win32" else 0
         env = os.environ.copy()
         if getattr(sys, "frozen", False):
@@ -95,11 +103,20 @@ def _consume_payload(payload_path: str) -> dict[str, Any]:
         or not path.is_file()
     ):
         raise ValueError("无效的临时通知路径")
-    with path.open(encoding="utf-8") as f:
-        payload = json.load(f)
-    if not isinstance(payload, dict) or not {"title", "body", "verdict_code"}.issubset(payload):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_PAYLOAD:
+            raise ValueError("无效的临时通知文件")
+        payload = json.loads(f.read(_MAX_PAYLOAD + 1))
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(k), str) for k in ("title", "body", "verdict_code")
+    ):
         raise ValueError("无效的通知内容")
-    path.unlink(missing_ok=True)
+    if not os.path.samestat(info, path.lstat()):
+        raise ValueError("临时通知文件已更换")
+    # 两个进程若同时读取，仅删除成功的一方可以展示。
+    path.unlink()
     return payload
 
 
@@ -243,6 +260,8 @@ def _render_alert_html(p: dict[str, Any]) -> str:
   .top-stripe {{ height: 6px; background: {accent}; flex-shrink: 0; }}
   .wrap {{
     flex: 1;
+    min-height: 0;
+    overflow-wrap: anywhere;
     padding: 18px 22px 14px;
     overflow-y: auto;
     display: flex;
@@ -329,6 +348,13 @@ def _render_alert_html(p: dict[str, Any]) -> str:
     cursor: pointer;
     font-family: inherit;
   }}
+  button:disabled {{ opacity: 0.65; cursor: wait; }}
+  button:focus-visible {{ outline: 2px solid #1D4ED8; outline-offset: 2px; }}
+  @media (max-width: 530px) {{
+    .footer {{ flex-wrap: wrap; gap: 8px; }}
+    .blocks-grid {{ grid-template-columns: repeat(2, 1fr); }}
+    .kpi-row {{ grid-template-columns: 1fr; }}
+  }}
   .btn-open {{ background: #2563EB; color: #FFFFFF; }}
   .btn-open:hover {{ background: #1D4ED8; }}
   .btn-ok {{ background: #F1F5F9; color: #0F172A; border-color: #CBD5E1; }}
@@ -351,10 +377,25 @@ def _render_alert_html(p: dict[str, Any]) -> str:
   <div class="footer">
     <span class="sticky-hint">此提醒不会自动关闭，需您手动确认</span>
     <div class="btns">
-      <button class="btn-open" onclick="window.pywebview.api.open_dashboard()">打开完整看板</button>
-      <button class="btn-ok" onclick="window.pywebview.api.dismiss()">我知道了</button>
+      <button class="btn-open" disabled data-action="open_dashboard">打开完整看板</button>
+      <button class="btn-ok" disabled data-action="dismiss">我知道了</button>
     </div>
   </div>
+  <script>
+    const buttons = document.querySelectorAll("button[data-action]");
+    const setBusy = flag => buttons.forEach(button => {{button.disabled = flag;}});
+    window.addEventListener("pywebviewready", () => setBusy(false), {{once: true}});
+    if (window.pywebview?.api) setBusy(false);
+    buttons.forEach(button => button.addEventListener("click", async () => {{
+      setBusy(true);
+      try {{
+        const ok = await window.pywebview.api[button.dataset.action]();
+        if (ok) return;
+      }} catch (_) {{}}
+      document.querySelector(".sticky-hint").textContent = "操作未完成，请重试或点右上角关闭";
+      setBusy(false);
+    }}));
+  </script>
 </body>
 </html>"""
 
@@ -363,6 +404,57 @@ def _fallback_win32_box(title: str, body: str) -> None:
     if sys.platform == "win32":
         # MB_OK (0) | MB_ICONINFORMATION (0x40) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
         ctypes.windll.user32.MessageBoxW(0, body, title, 0x00050040)
+
+
+def _open_dashboard_process() -> None:
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable]
+    else:
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        cmd = [str(pyw) if pyw.exists() else sys.executable, str(ROOT_DIR / "app.py")]
+    subprocess.Popen(
+        cmd, cwd=str(ROOT_DIR),
+        creationflags=0x08000000 if sys.platform == "win32" else 0,
+        env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+    )
+
+
+class _AlertActions:
+    """PyWebView 可并发调用 JS 桥。一次只允许一个动作，窗口关闭后不再重复启动。"""
+    def __init__(self):
+        self._gate = threading.Lock()
+        self._closed = threading.Event()
+        self._opened = False
+        self._window = None
+
+    def _bind(self, win) -> None:
+        self._window = win
+        win.events.closed += self._closed.set
+
+    def _finish(self, open_dashboard: bool) -> bool:
+        if not self._gate.acquire(blocking=False):
+            return False
+        try:
+            if self._closed.is_set() or self._window is None:
+                return False
+            if open_dashboard and not self._opened:
+                _open_dashboard_process()
+                self._opened = True
+            if not self._closed.is_set():
+                self._window.destroy()
+                self._closed.set()
+            return True
+        except Exception:
+            logging.exception("提醒卡片操作未完成")
+            return False
+        finally:
+            self._gate.release()
+
+    def dismiss(self) -> bool:
+        return self._finish(False)
+
+    def open_dashboard(self) -> bool:
+        return self._finish(True)
 
 
 def _run_alert_main(payload_path: str) -> None:
@@ -379,43 +471,22 @@ def _run_alert_main(payload_path: str) -> None:
     try:
         import webview
 
-        win_ref: dict[str, Any] = {"win": None}
-
-        class AlertApi:
-            def dismiss(self) -> None:
-                if win_ref["win"]:
-                    win_ref["win"].destroy()
-
-            def open_dashboard(self) -> None:
-                creationflags = 0x08000000 if sys.platform == "win32" else 0
-                if getattr(sys, "frozen", False):
-                    cmd = [sys.executable]
-                else:
-                    exe = Path(sys.executable)
-                    pyw = exe.with_name("pythonw.exe")
-                    runner = str(pyw if pyw.exists() else exe)
-                    cmd = [runner, str(ROOT_DIR / "app.py")]
-                subprocess.Popen(
-                    cmd,
-                    cwd=str(ROOT_DIR),
-                    creationflags=creationflags,
-                    env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
-                )
-                if win_ref["win"]:
-                    win_ref["win"].destroy()
-
+        actions = _AlertActions()
         is_health = p.get("verdict_code") == "HEALTH_ALERT"
         win_title = "数据源异常预警 · GJDJK" if is_health else "国家队动向异动提醒 · GJDJK"
         maintenance = p.get("verdict_code") == "MAINTENANCE_REMINDER"
         if maintenance:
             win_title = "定期维护提醒 · GJDJK"
-        has_blocks = bool([b for b in (p.get("group_blocks") or []) if b.get("net_flow_yi") is not None and abs(b["net_flow_yi"]) >= 3.0])
+        has_blocks = any(
+            abs(b.get("net_flow_yi") or 0) >= 3.0 or abs(b.get("nt_est_mid_yi") or 0) >= 2.0
+            for b in p.get("group_blocks") or []
+        )
         height = 490 if has_blocks or maintenance else (400 if is_health else 360)
 
         win = webview.create_window(
             title=win_title,
             html=_render_alert_html(p),
-            js_api=AlertApi(),
+            js_api=actions,
             width=600,
             height=height,
             resizable=maintenance,
@@ -423,7 +494,7 @@ def _run_alert_main(payload_path: str) -> None:
             on_top=True,
             background_color="#F6F8FB",
         )
-        win_ref["win"] = win
+        actions._bind(win)
         webview.start(gui="edgechromium", debug=False)
     except Exception as e:
         logging.basicConfig(filename=str(log_dir / "alert.log"), level=logging.INFO)

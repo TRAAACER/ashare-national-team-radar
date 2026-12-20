@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from PIL import Image, ImageDraw
 
 from src.config import DATA_DIR
@@ -38,7 +39,15 @@ def create_app_image(size: int = 128) -> Image.Image:
 def ensure_ico_file() -> Path:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ico_path = DATA_DIR / "gjdjk.ico"
-    if not ico_path.exists():
-        img = create_app_image(128)
-        img.save(str(ico_path), format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128)])
+    if ico_path.exists() and ico_path.stat().st_size:
+        return ico_path
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=DATA_DIR, prefix=".gjdjk-", suffix=".ico", delete=False) as f:
+            tmp = Path(f.name)
+            create_app_image(128).save(f, format="ICO", sizes=[(n, n) for n in (16, 32, 48, 64, 128)])
+        tmp.replace(ico_path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return ico_path

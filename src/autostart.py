@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import logging
 import re
 import subprocess
@@ -20,7 +22,7 @@ TASK_NAME = "GJDJK_DailyCheck"
 REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 LEGACY_REG_NAME = "GJDJK_NationalTeamMonitor"
 
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$", re.ASCII)
 
 
 def normalize_schedule_time(raw: str | None, default: str = "22:30") -> str:
@@ -52,8 +54,13 @@ def get_startup_command() -> str:
 
 def _run_ps(script: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
     creationflags = 0x08000000 if sys.platform == "win32" else 0
+    ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    # Windows PowerShell 的原生命令行二次解析会丢掉带空格脚本路径的内层引号。
+    text = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" + script
+    encoded = base64.b64encode(text.encode("utf-16le")).decode("ascii")
     return subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        [str(ps), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -84,11 +91,21 @@ def get_autostart_info() -> dict[str, Any]:
         return {"enabled": False, "schedule_time": "22:30", "mode": "none", "next_run": None, "task_name": TASK_NAME}
 
     ps = f"""
-$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+$t = $null
+try {{
+  $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' -ErrorAction Stop
+}} catch {{
+  if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or
+      ($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound,*' -and
+       $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound_TaskName,*')) {{
+    throw
+  }}
+}}
 if ($null -eq $t) {{
   @{{ enabled = $false; mode = 'none' }} | ConvertTo-Json -Compress
 }} else {{
-  $info = Get-ScheduledTaskInfo -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue
+  $info = Get-ScheduledTaskInfo -TaskPath '\\' -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue
   $trigTime = ''
   if ($t.Triggers -and $t.Triggers.Count -gt 0 -and $t.Triggers[0].StartBoundary) {{
     try {{
@@ -114,17 +131,21 @@ if ($null -eq $t) {{
         res = _run_ps(ps, timeout=10.0)
         if res.returncode == 0 and res.stdout.strip():
             data = json.loads(res.stdout.strip().splitlines()[-1])
+            if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+                raise ValueError("无效的任务计划状态")
             return {
-                "enabled": bool(data.get("enabled")),
+                "enabled": data["enabled"],
                 "schedule_time": normalize_schedule_time(data.get("schedule_time"), "22:30"),
                 "mode": data.get("mode", "none"),
                 "start_when_available": bool(data.get("start_when_available", True)),
                 "next_run": data.get("next_run"),
                 "task_name": TASK_NAME,
             }
+        logger.warning("Query scheduled task exited with status %s", res.returncode)
     except Exception as e:
-        logger.warning("Query scheduled task failed: %s", e)
-    return {"enabled": False, "schedule_time": "22:30", "mode": "none", "next_run": None, "task_name": TASK_NAME}
+        logger.warning("Query scheduled task failed: %s", type(e).__name__)
+    return {"enabled": False, "schedule_time": "22:30", "mode": "unavailable",
+            "next_run": None, "task_name": TASK_NAME, "error": "未能读取 Windows 任务计划，请稍后重试"}
 
 
 def is_autostart_enabled() -> bool:
@@ -139,7 +160,9 @@ def set_autostart(enabled: bool, schedule_time: str = "22:30") -> tuple[bool, st
     if sys.platform != "win32":
         return False, "当前非 Windows 系统"
 
-    clean_time = normalize_schedule_time(schedule_time, "22:30")
+    clean_time = normalize_schedule_time(schedule_time, "")
+    if enabled and not clean_time:
+        return False, "巡检时间格式错误，示例 22:30"
     if not enabled:
         ps_del = f"""
 $ErrorActionPreference = 'Stop'
@@ -147,7 +170,9 @@ $t = $null
 try {{
   $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' -ErrorAction Stop
 }} catch {{
-  if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound,*') {{
+  if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or
+      ($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound,*' -and
+       $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound_TaskName,*')) {{
     throw
   }}
 }}
@@ -163,8 +188,8 @@ Write-Output 'OK'
                 return True, "已关闭每日自动定时巡检"
             return False, (res.stderr or res.stdout or "关闭计划任务失败").strip()
         except Exception as e:
-            logger.warning("Disable scheduled task failed: %s", e)
-            return False, str(e)
+            logger.warning("Disable scheduled task failed: %s", type(e).__name__)
+            return False, "关闭巡检任务失败，请检查任务计划程序是否可用"
 
     exec_path, arg_str = _get_launch_exec_and_args()
     exec_ps = exec_path.replace("'", "''")
@@ -175,7 +200,7 @@ $ErrorActionPreference = 'Stop'
 $act = New-ScheduledTaskAction -Execute '{exec_ps}' -Argument '{arg_ps}' -WorkingDirectory '{workdir}'
 $trg = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At '{clean_time}'
 $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Description 'A股国家队动向监控(GJDJK)：周一至周五盘后官方份额公布后自动静默巡检，有买入/卖出确认才弹窗，错过关机下次开机自动补跑，零后台常驻' -Force | Out-Null
+Register-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Description 'A股国家队动向监控(GJDJK)：周一至周五盘后官方份额公布后自动静默巡检，有买入/卖出确认才弹窗，错过关机下次开机自动补跑，零后台常驻' -Force | Out-Null
 Write-Output 'OK'
 """
     try:
@@ -187,5 +212,5 @@ Write-Output 'OK'
         logger.warning("Register scheduled task failed: %s", err)
         return False, err
     except Exception as e:
-        logger.warning("Register scheduled task exception: %s", e)
-        return False, str(e)
+        logger.warning("Register scheduled task exception: %s", type(e).__name__)
+        return False, "注册巡检任务失败，请检查任务计划程序是否可用"

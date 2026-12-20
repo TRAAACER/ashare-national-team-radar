@@ -1828,3 +1828,29 @@ body {
   .hero-metrics, .channel-fields, .sidecar-panel-head > *, .card-head > * { min-width: 0; }
   .text-input, .select-input { min-width: 0; max-width: 100%; }
 }
+
+/* 可恢复的局部错误，不占用正常页面空间。 */
+.read-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  background: #fffbeb;
+  color: #92400e;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.read-error button { color: inherit; background: transparent; text-decoration: underline; }
+#settings-unsaved { color: #92400e; font-size: 13px; }
+.ann-item a[aria-disabled="true"] { color: var(--text-secondary); cursor: default; text-decoration: none; }
+:is(button, a, .gblock, [tabindex]):focus-visible, .switch input:focus-visible + .slider {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.drawer-body, .modal-body { overscroll-behavior: contain; }
+body:has(.app-shell[inert]) { overflow: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
+}

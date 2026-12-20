@@ -3,8 +3,11 @@ function readSettingsForm() {
   const rawBf = $("set-backfill-days").value.trim();
   const rawAlertFlow = $("set-alert-flow").value.trim();
   return {
-    auto_start_enabled: $("set-autostart").checked,
-    auto_schedule_time: ($("set-schedule-time")?.value || "22:30").trim(),
+    // 计划任务状态未知时只提交其余设置，避免恢复查询后误改任务。
+    ...($("set-autostart").disabled ? {} : {
+      auto_start_enabled: $("set-autostart").checked,
+      auto_schedule_time: ($("set-schedule-time")?.value || "22:30").trim(),
+    }),
     backfill_days: rawBf === "" ? 1250 : Number.isFinite(Number(rawBf)) ? Number(rawBf) : rawBf,
     notify_health_alerts: $("set-health-notify") ? $("set-health-notify").checked : true,
     notify_daily_summary: $("set-daily-summary").checked,
@@ -38,7 +41,56 @@ function syncScaleBsControls() {
   });
 }
 
+// 推送历史加载失败时仍允许编辑设置。切页不丢失未提交的表单。
+let savedRevision = 0;
+function editSettings() {
+  editRevision++;
+  $("settings-unsaved").classList.remove("hidden");
+}
+
+async function loadNotificationHistory() {
+  const request = historyRequests.begin();
+  try {
+    const history = await apiGet("/api/notifications", request.options);
+    if (!request.current()) return;
+    if (!Array.isArray(history?.items)) throw new Error("提醒记录不完整");
+    const tbody = $("notify-history-body");
+    const items = history.items;
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无提醒发送记录</td></tr>`;
+    } else {
+      const stageLabelMap = {
+        VERIFIED: "已核实",
+        SHARES_PARTIAL: "部分份额",
+        MARKET_PRELIM: "盘面初判",
+        ANNOUNCEMENT: "官方公告",
+        HEALTH: "健康预警",
+      };
+      tbody.innerHTML = items
+        .map(
+          (n) => `
+          <tr>
+            <td>${escapeHtml(n.sent_at)}</td>
+            <td>${escapeHtml(n.trade_date)}</td>
+            <td><span class="group-chip">${escapeHtml(stageLabelMap[n.stage] || n.stage)}</span></td>
+            <td>${escapeHtml(cleanCopy(n.title))}</td>
+            <td>${escapeHtml((n.channels || []).join(", ") || "-")}</td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+  } catch {
+    if (!request.current()) return;
+    const tbody = $("notify-history-body");
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-state">提醒记录读取失败 <button class="btn btn-sm">重试</button></td></tr>';
+    tbody.querySelector("button").onclick = loadNotificationHistory;
+  }
+}
+
 async function loadSettings() {
+  loadNotificationHistory();
+  if (settingsReady && savedRevision !== editRevision) return;
   const request = settingsRequests.begin();
   const revision = editRevision;
   if (!settingsReady) {
@@ -46,18 +98,20 @@ async function loadSettings() {
     document.querySelector("#view-settings .settings-grid").inert = true;
   }
   try {
-    const [s, history] = await Promise.all([
-      apiGet("/api/settings", request.options),
-      apiGet("/api/notifications", request.options).catch(() => null),
-    ]);
+    const s = await apiGet("/api/settings", request.options);
     if (!request.current() || revision !== editRevision) return;
+    const unavailable = s.autostart_info?.mode === "unavailable";
+    $("set-autostart").disabled = unavailable;
     $("set-autostart").checked = !!s.auto_start_enabled;
+    $("set-schedule-time").disabled = unavailable;
     if ($("set-schedule-time")) {
       $("set-schedule-time").value = s.auto_schedule_time || "22:30";
     }
     if ($("set-autostart-hint") && s.autostart_info) {
       const ai = s.autostart_info;
-      $("set-autostart-hint").textContent = ai.enabled
+      $("set-autostart-hint").textContent = unavailable
+        ? "计划任务状态暂不可用，保留原设置"
+        : ai.enabled
         ? `已启用：工作日 ${ai.schedule_time || "22:30"} 自动巡检`
         : "注册本地定时巡检，工作日 22:30 核实，关机错过自动补跑";
       $("set-autostart-hint").title = ai.next_run ? `下次计划：${ai.next_run}` : "";
@@ -99,37 +153,10 @@ async function loadSettings() {
     $("set-custom-enabled").checked = !!s.custom_webhook_enabled;
     $("set-custom-url").value = s.custom_webhook_url || "";
 
-    const tbody = $("notify-history-body");
-    const items = history?.items || [];
-    if (!history) {
-      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">提醒记录读取失败，请重新进入设置</td></tr>`;
-    } else if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无提醒发送记录</td></tr>`;
-    } else {
-      const stageLabelMap = {
-        VERIFIED: "已核实",
-        SHARES_PARTIAL: "部分份额",
-        MARKET_PRELIM: "盘面初判",
-        ANNOUNCEMENT: "官方公告",
-        HEALTH: "健康预警",
-      };
-      tbody.innerHTML = items
-        .map(
-          (n) => `
-          <tr>
-            <td>${escapeHtml(n.sent_at)}</td>
-            <td>${escapeHtml(n.trade_date)}</td>
-            <td><span class="group-chip">${escapeHtml(stageLabelMap[n.stage] || n.stage)}</span></td>
-            <td>${escapeHtml(cleanCopy(n.title))}</td>
-            <td>${escapeHtml((n.channels || []).join(", ") || "-")}</td>
-          </tr>
-        `
-        )
-        .join("");
-    }
+    readError("settings");
     settingsReady = true;
   } catch (e) {
-    if (request.current()) showToast("加载设置失败，请重新进入设置重试：" + e.message);
+    if (request.current()) readError("settings", "设置未更新：" + e.message, loadSettings);
   } finally {
     if (request.current()) {
       $("btn-save-settings").disabled = !settingsReady || settingsSaving;
@@ -155,9 +182,16 @@ async function saveSettings() {
     const extra = [res.autostart_message, res.recompute_message].filter(Boolean).join(" · ");
     showToast(extra ? `设置已保存 · ${extra}` : "设置已保存", 3600);
     // 保存期间继续编辑时，回读不能覆盖刚输入的新值。
-    if (revision === editRevision) await loadSettings();
-    else showToast("设置已保存，后续编辑尚未提交");
-    pollStatus();
+    savedRevision = revision;
+    if (revision === editRevision) {
+      $("settings-unsaved").classList.add("hidden");
+      // 即使回读失败，也不让已提交的密钥明文停留在表单。
+      document.querySelectorAll("#view-settings input[type=password]").forEach(input => {
+        if (input.value) input.value = "********";
+      });
+      if (state.currentView === "settings") await loadSettings();
+    } else showToast("设置已保存，后续编辑尚未提交");
+    pollStatus(true);
   } catch (e) {
     showToast("保存设置失败：" + e.message, 4000);
   } finally {

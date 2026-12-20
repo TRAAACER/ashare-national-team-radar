@@ -662,14 +662,16 @@ def test_a7_2026h1_disclosure_regime_health_and_no_retry_loop(tmp_path: Path) ->
     assert health["status"] == "ok"
 
     # _sync_holdings_if_needed should NOT enter 3-day retry loop (4 days since last check -> skip!)
-    ran, changed, _ = svc._sync_holdings_if_needed(
-        now=now_2026,
-        latest_market_date="2026-10-15",
-        etfs=cfg["etfs"],
-        entities_cfg=cfg.get("entities", []),
-        settings={"holdings_last_check_at": "2026-10-11 18:00:00"},
-        force=False,
-    )
+    with patch("src.sync_service.fetch_northbound_quarterly_events", return_value=[]) as fetch_nb:
+        ran, changed, _ = svc._sync_holdings_if_needed(
+            now=now_2026,
+            latest_market_date="2026-10-15",
+            etfs=cfg["etfs"],
+            entities_cfg=cfg.get("entities", []),
+            settings={"holdings_last_check_at": "2026-10-11 18:00:00"},
+            force=False,
+        )
+    fetch_nb.assert_called_once()
     assert ran is False
     assert changed is False
 

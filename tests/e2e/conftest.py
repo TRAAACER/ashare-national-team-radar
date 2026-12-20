@@ -151,6 +151,7 @@ def _side_effect_stubs(db: Database) -> Iterator[dict[str, Any]]:
         resp.status_code = 200
         resp.text = '{"code": 0, "errcode": 0}'
         resp.json.return_value = {"code": 0, "errcode": 0}
+        resp.iter_content.side_effect = lambda **kw: iter([resp.text.encode("utf-8")])
         return resp
 
     def fake_dispatch_notification(
@@ -220,6 +221,7 @@ def _side_effect_stubs(db: Database) -> Iterator[dict[str, Any]]:
             "fetch_all_etf_top_holders",
             "fetch_all_etf_holder_structure",
             "fetch_all_etf_gross_flows",
+            "fetch_northbound_quarterly_events",
             "fetch_cninfo_announcements",
             "fetch_csrc_events",
             "fetch_crhc_events",

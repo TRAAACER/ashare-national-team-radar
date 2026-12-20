@@ -1,10 +1,30 @@
 /* ==================== 视图 3：公告与双锚底牌 ==================== */
 async function loadHoldingsAndAnnouncements() {
   const request = holdingsRequests.begin();
+  $("view-holdings").setAttribute("aria-busy", "true");
   try {
-    const [hData, aData] = await Promise.all([
-      apiGet("/api/holdings", request.options), apiGet("/api/announcements", request.options)
-    ]);
+    // 两个数据源互不依赖，任一超时都不应阻塞另一块内容。
+    await Promise.all([loadHoldings(request), loadAnnouncements(request)]);
+  } finally {
+    if (request.current()) $("view-holdings").setAttribute("aria-busy", "false");
+  }
+}
+
+async function loadAnnouncements(request) {
+  try {
+    const data = await apiGet("/api/announcements", request.options);
+    if (!request.current()) return;
+    if (!Array.isArray(data?.items)) throw new Error("公告数据不完整");
+    renderAnnouncements(data.items);
+    readError("holdings", "", null, "announcements");
+  } catch (e) {
+    if (request.current()) readError("holdings", "公告未更新：" + e.message, loadHoldingsAndAnnouncements, "announcements");
+  }
+}
+
+async function loadHoldings(request) {
+  try {
+    const hData = await apiGet("/api/holdings", request.options);
     if (!request.current()) return;
     // 双时钟独立呈现：实名锚时钟 vs 结构锚时钟
     $("h-report-date").textContent = hData.named_anchor_report_date || hData.latest_report_date || "待同步";
@@ -75,18 +95,14 @@ async function loadHoldingsAndAnnouncements() {
       }
     }
 
-    try {
-      renderEntitiesChart(hData.by_entity || []);
-    } catch (ce) {
-      console.error("Entities chart render error:", ce);
-    }
+    renderEntitiesChart(hData.by_entity || []);
     renderHoldingsRegimeNote(hData.disclosure_regime_note || null);
     renderReductionBoundReview(hData.reduction_bound_review || [], hData.reduction_bound_review_error);
     renderFeederQuarterly(hData.feeder_quarterly || [], hData.dual_anchor_etfs || []);
     renderHoldingsTable(hData.dual_anchor_etfs || hData.by_etf || []);
-    renderAnnouncements(aData.items || []);
+    readError("holdings");
   } catch (e) {
-    if (request.current()) showToast("加载底牌与公告失败：" + e.message);
+    if (request.current()) readError("holdings", "底牌未更新：" + e.message, loadHoldingsAndAnnouncements);
   }
 }
 
@@ -124,19 +140,28 @@ function renderReductionBoundReview(reviews, error = "") {
   card.classList.remove("hidden");
   tbody.innerHTML = reviews
     .map((rv) => {
+      const hasDhk = isFiniteNum(rv.direct_feeder_hk_lb_yi);
+      const dhkTip = `目标ETF季报守恒联接 ${rv.direct_feeder_covered_etfs || 0} 只 + 北向名义持有 ${rv.northbound_covered_etfs || 0} 只（不含反推与其他公募；不与中报结构重复扣减）`;
+      const dhkLb = hasDhk
+        ? `<strong class="${rv.direct_feeder_hk_lb_yi > 0 ? "text-green" : "text-muted"}">${fmtSignedYi(rv.direct_feeder_hk_lb_yi, 1)}</strong>${rv.direct_feeder_hk_breach !== null && rv.direct_feeder_hk_breach !== undefined ? ` (${escapeHtml(rv.direct_feeder_hk_breach)}只)` : ""}`
+        : `<span class="text-muted">--</span>`;
       const stLb = isFiniteNum(rv.struct_inst_lb_yi)
         ? `<strong class="${rv.struct_inst_lb_yi > 0 ? "text-green" : "text-muted"}">${fmtSignedYi(rv.struct_inst_lb_yi, 1)}</strong>${rv.struct_breach !== null && rv.struct_breach !== undefined ? ` (${escapeHtml(rv.struct_breach)}只)` : ""}`
         : `<span class="text-muted">--</span>`;
       const stDirLb = isFiniteNum(rv.struct_direct_lb_yi)
         ? `<strong class="${rv.struct_direct_lb_yi > 0 ? "text-green" : "text-muted"}">${fmtSignedYi(rv.struct_direct_lb_yi, 1)}</strong>${rv.struct_direct_at_least_20yi !== null && rv.struct_direct_at_least_20yi !== undefined ? ` (≥20亿 ${escapeHtml(rv.struct_direct_at_least_20yi)}只)` : ""}`
         : `<span class="text-muted">--</span>`;
-      const chkTxt = rv.struct_checked_at ? `${rv.check_at || "--"} / 结构 ${rv.struct_checked_at}` : (rv.check_at || "--");
+      const baseChk = rv.direct_feeder_hk_checked_at && rv.direct_feeder_hk_checked_at > (rv.check_at || "")
+        ? rv.direct_feeder_hk_checked_at
+        : (rv.check_at || "--");
+      const chkTxt = rv.struct_checked_at ? `${baseChk} / 结构 ${rv.struct_checked_at}` : baseChk;
       return `
         <tr>
           <td>${escapeHtml(rv.quarter_end)}</td>
           <td>${escapeHtml(rv.anchor_report_date)}</td>
           <td class="num ${rv.daily_net_lb_10_yi > 0 ? "text-green" : "text-muted"}">${fmtSignedYi(rv.daily_net_lb_10_yi, 1)}</td>
           <td class="num ${rv.report_net_lb_yi > 0 ? "text-green" : "text-muted"}"><strong>${fmtSignedYi(rv.report_net_lb_yi, 1)}</strong></td>
+          <td class="num"${hasDhk ? ` title="${escapeHtml(dhkTip)}"` : ""}>${dhkLb}</td>
           <td class="num">${escapeHtml(rv.daily_breach_10)} / ${escapeHtml(rv.report_breach)}</td>
           <td class="num">${stLb}</td>
           <td class="num">${stDirLb}</td>
@@ -215,18 +240,20 @@ function renderFeederQuarterly(items, dualEtfs) {
 }
 
 function renderEntitiesChart(entities) {
+  drawChart("entities", entities, "暂无主体持仓数据", () => paintEntitiesChart(entities));
+}
+
+function paintEntitiesChart(entities) {
   const dom = $("chart-entities");
-  if (typeof echarts === "undefined") {
-    dom.innerHTML = `<div class="empty-state">图表组件未加载</div>`;
-    return;
-  }
   if (!state.charts.entities) {
     state.charts.entities = echarts.init(dom);
   }
   const ordered = [...entities].reverse();
   state.charts.entities.setOption(
     {
+      animation: !matchMedia("(prefers-reduced-motion: reduce)").matches,
       tooltip: {
+        confine: true,
         trigger: "axis",
         axisPointer: { type: "shadow" },
         formatter: (p) => {
@@ -268,12 +295,12 @@ function renderHoldingsTable(dualEtfs) {
 
       // 列2：实名持仓
       const abRatio = ef.nt_ab_ratio ?? ef.nt_ratio_sum ?? 0;
-      const abVal = ef.nt_ab_value_yi ?? ef.nt_value_yi ?? 0;
+      const abVal = ef.nt_ab_value_yi ?? ef.nt_value_yi;
       const abSh = ef.nt_ab_shares_yi;
       const namedRd = ef.named_report_date || ef.report_date || "";
       const namedCell =
         abRatio > 0
-          ? `<strong class="text-red">${Number(abRatio).toFixed(2)}%</strong><span class="struct-sub">${abSh !== undefined && abSh !== null ? `${Number(abSh).toFixed(2)}亿份 · ` : ""}${Number(abVal).toFixed(1)}亿${namedRd ? ` (${escapeHtml(namedRd)})` : ""}</span>`
+          ? `<strong class="text-red">${Number(abRatio).toFixed(2)}%</strong><span class="struct-sub">${abSh !== undefined && abSh !== null ? `${Number(abSh).toFixed(2)}亿份 · ` : ""}${isFiniteNum(abVal) ? Number(abVal).toFixed(1) + "亿" : "--"}${namedRd ? ` (${escapeHtml(namedRd)})` : ""}</span>`
           : `<span class="text-muted">无实名记录</span><span class="struct-sub">${escapeHtml(namedRd || "--")}</span>`;
 
       // 列3：机构上限（直持 / 宽口径）
@@ -304,7 +331,9 @@ function renderHoldingsTable(dualEtfs) {
             : ef.anchor_status === "STRUCT_ONLY"
             ? " · 结构兜底"
             : "";
-        invCell = `<strong>${Number(ef.h_est_yi).toFixed(2)}亿份${pctTxt}</strong><span class="inv-bar-sub">[${Number(ef.h_low_yi ?? 0).toFixed(2)} ~ ${Number(ef.h_high_yi ?? 0).toFixed(2)}]${stTag}</span>`;
+        const range = isFiniteNum(ef.h_low_yi) && isFiniteNum(ef.h_high_yi)
+          ? `[${Number(ef.h_low_yi).toFixed(2)} ~ ${Number(ef.h_high_yi).toFixed(2)}]` : "--";
+        invCell = `<strong>${Number(ef.h_est_yi).toFixed(2)}亿份${pctTxt}</strong><span class="inv-bar-sub">${range}${stTag}</span>`;
       }
 
       // 列6：持有人明细
@@ -346,6 +375,7 @@ function renderAnnouncements(items) {
   }
   list.innerHTML = items
     .map((a) => {
+      const url = safeHttpUrl(a.url);
       const cat = a.event_category || "主体股权/要约事件";
       const isSellCat = cat.includes("减持") || cat.includes("退出") || a.action === "减持";
       const isExecEtf = Number(a.is_executed_etf || 0) === 1;
@@ -364,7 +394,7 @@ function renderAnnouncements(items) {
       return `
       <div class="ann-item">
         <div>
-          <a href="${escapeHtml(safeHttpUrl(a.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>
+          <a href="${escapeHtml(url)}" ${url === "#" ? 'aria-disabled="true" tabindex="-1"' : 'target="_blank"'} rel="noopener noreferrer">${escapeHtml(a.title)}</a>
           <div class="ann-meta">
             ${execBadge}
             <span class="group-chip" style="${catStyle}">${escapeHtml(cat)}</span>

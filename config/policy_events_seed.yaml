@@ -158,6 +158,23 @@ events:
     url: "https://www.csrc.gov.cn/"
     note: "2025年4月8日盘前中央汇金答记者问并同步获得央行再贷款流动性支持声明"
 
+  - ann_id: "seed:2025-04-08:cct_etf"
+    publish_date: "2025-04-08"
+    title: "中国诚通继续大额增持中国股票资产：旗下诚通金控和诚旸投资继续大额增持交易型开放式指数基金（ETF）和中央企业股票"
+    org_name: "中国诚通控股集团有限公司"
+    matched_keyword: "中国诚通"
+    source: "official_seed"
+    entity: "中国诚通"
+    asset_scope: "ETF"
+    market_scope: "A_BROAD"
+    action: "增持"
+    stage: "已执行"
+    is_executed_etf: true
+    target_indices: ["000300", "000905", "000852", "000510"]
+    event_category: "ETF/基金增持"
+    url: "https://www.cctgroup.com.cn/cctgroup/2025-04/08/article_2025052219311119059.html"
+    note: "2025年4月8日中国诚通官网公告旗下诚通金控和诚旸投资继续大额增持ETF与央企股票（与同日1000亿元股票再贷款计划公告严格区分）"
+
   - ann_id: "seed:2025-04-08:crhc_plan_800b"
     publish_date: "2025-04-08"
     title: "中国国新旗下国新投资有限公司将以股票回购增持专项再贷款方式增持中央企业股票、科技创新类股票及ETF等，首批金额为800亿元"

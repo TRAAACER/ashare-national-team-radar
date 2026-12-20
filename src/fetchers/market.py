@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from requests import RequestException
 
+from src.fetchers._ak_runtime import call_ak, interruptible_lock
 from src.fetchers._validation import source_date
 from src.fetchers.http_client import FetchPool, completed_fetches, request_with_fallback, stopping
 
@@ -68,7 +69,7 @@ def _decode_sina_klc_payload(raw_js: str) -> list[dict[str, Any]]:
     encoded = parts[1].split(";", 1)[0].strip().strip('"').strip("'")
     if not encoded:
         return []
-    with _SINA_KLC_LOCK:
+    with interruptible_lock(_SINA_KLC_LOCK):
         try:
             ctx = _get_mini_racer_ctx()
             decoded = ctx.call("d", encoded)
@@ -175,6 +176,8 @@ def fetch_benchmark_daily(
       3) 最终降级腾讯纯 JSON。
     窗口首日无前收时 pct_chg 置 None 防止覆写库内真值。
     """
+    if stopping():
+        return []
     sym = _tx_symbol(code, market)
     sina: dict[str, dict[str, Any]] = {}
     try:
@@ -195,14 +198,13 @@ def fetch_benchmark_daily(
     except Exception as e:
         logger.warning("Sina JSON benchmark %s failed: %s", code, e)
 
+    if stopping():
+        return []
     # 长周期（>600日）或新浪纯 JSON 失败时尝试锁保护 ak.index_zh_daily_sina 全历史接口
     try:
         import akshare as ak
 
-        with _SINA_KLC_LOCK:
-            if stopping():
-                return []
-            df = ak.index_zh_daily_sina(symbol=sym)
+        df = call_ak(ak, ak.index_zh_daily_sina, v8_lock=_SINA_KLC_LOCK, symbol=sym)
         if df is not None and not df.empty:
             history = _benchmark_points(df.to_dict("records"), "ak_sina")
             # 首次冷启动：长历史只填缺口，不得丢失同轮已核验的新浪股数。
@@ -211,6 +213,8 @@ def fetch_benchmark_daily(
                     sina[day] = point
     except Exception as e:
         logger.warning("ak.index_zh_daily_sina benchmark %s failed: %s", code, e)
+    if stopping():
+        return []
     if sina:
         return _benchmark_rows(code, name, sina, days)
 
@@ -306,12 +310,11 @@ def _fetch_etf_daily_sina_real(etf: dict[str, Any], days: int = 320) -> list[dic
     except Exception as e:
         logger.debug("Direct klc_kl.js failed for %s: %s; trying lock-protected akshare", etf["code"], e)
 
+    if stopping():
+        return []
     import akshare as ak
 
-    with _SINA_KLC_LOCK:
-        if stopping():
-            return []
-        df = ak.fund_etf_hist_sina(symbol=sym)
+    df = call_ak(ak, ak.fund_etf_hist_sina, v8_lock=_SINA_KLC_LOCK, symbol=sym)
     if df is None or df.empty:
         return []
     records = df.to_dict("records")
@@ -389,6 +392,8 @@ def fetch_etf_daily_one(etf: dict[str, Any], days: int = 320) -> list[dict[str, 
       3) 无条件零 V8 兜底：新浪纯 JSON (支持 1350 日) → 腾讯 fqkline（明确标 amount_is_estimated=1）。
     任何环境 py_mini_racer 初始化异常均静默捕获并降级，绝不崩退。
     """
+    if stopping():
+        return []
     try:
         rows = _fetch_etf_daily_sina_real(etf, days=days)
         if rows:
@@ -396,6 +401,8 @@ def fetch_etf_daily_one(etf: dict[str, Any], days: int = 320) -> list[dict[str, 
     except Exception as e:
         logger.warning("Sina real-turnover daily failed for %s: %s; trying fallback chain", etf["code"], e)
 
+    if stopping():
+        return []
     try:
         rows = _fetch_etf_daily_eastmoney_push2his(etf, days=days)
         if rows:
@@ -403,6 +410,8 @@ def fetch_etf_daily_one(etf: dict[str, Any], days: int = 320) -> list[dict[str, 
     except Exception as e:
         logger.debug("Eastmoney push2his fallback skipped for %s: %s", etf["code"], e)
 
+    if stopping():
+        return []
     try:
         rows = _fetch_etf_daily_sina_json(etf, days=days)
         if rows:
@@ -410,6 +419,8 @@ def fetch_etf_daily_one(etf: dict[str, Any], days: int = 320) -> list[dict[str, 
     except Exception as e:
         logger.warning("Sina JSON daily failed for %s: %s; falling back to Tencent", etf["code"], e)
 
+    if stopping():
+        return []
     try:
         return _fetch_etf_daily_tencent(etf, days=days)
     except Exception as e:

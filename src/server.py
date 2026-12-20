@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
-from collections import Counter
+import threading
+from copy import copy
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -12,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.api_dashboard import as_of_cutoff, build_dashboard, compact_log
+from src.api_dashboard import as_of_cutoff, build_dashboard, compact_log, visible_announcements
 from src.api_holdings import build_holdings
 from src.api_http import MASK, install_http_guards, public_settings, settings_patch
 from src.api_export import _csv_safe_text, export_logs
@@ -20,11 +23,8 @@ from src.autostart import get_autostart_info, normalize_schedule_time, set_autos
 from src.config import WEB_DIR, get_etf_map, load_watchlist
 from src.db import Database
 from src.notifier import send_test_channel, validate_webhook_url
-from src.sidecar_evidence import (
-    BEIJING_TZ,
-    get_sidecar_code_hash,
-    get_sidecar_code_manifest,
-)
+from src.api_queries import _normalize_optional_date, export_rows, log_filters, shadow_ledger_view
+from src.sidecar_evidence import BEIJING_TZ
 from src.sync_service import SyncService
 from src.api_freeze import _apply_live_freeze_clock, _index_official_frozen_ledger, _parse_iso_bj, gate_logs, seen_by
 
@@ -32,23 +32,18 @@ from src.api_freeze import _apply_live_freeze_clock, _index_official_frozen_ledg
 def _resolve_as_of_bj(as_of: Any) -> datetime:
     """统一解析可选 as_of 北京时间参数（兼容直接函数调用与 FastAPI Query 注入）."""
     if isinstance(as_of, str) and as_of.strip():
-        dt = _parse_iso_bj(as_of)
+        # datetime.fromisoformat 也接受任意单字符分隔符和无连字符日期；
+        # 后者默认当日零点，与 YYYY-MM-DD 的收盘后语义冲突。
+        value = as_of.strip()
+        dt = _parse_iso_bj(value) if re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+            r"(?:[Tt ][0-9]{2}:[0-5][0-9](?::[0-5][0-9](?:[.,][0-9]+)?)?"
+            r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)?)?", value
+        ) else None
         if dt is None:
             raise HTTPException(status_code=400, detail="as_of 时间格式无效，请使用 ISO 8601（如 2026-12-15T16:00:00+08:00）")
         return dt
     return datetime.now(BEIJING_TZ)
-
-
-def _normalize_optional_date(raw: str | None) -> tuple[str | None, bool]:
-    """将可选日期入参规范化为 YYYY-MM-DD；空值或纯空白返回 (None, False)，非法格式返回 (None, True)."""
-    s = (raw or "").strip()
-    if not s:
-        return None, False
-    try:
-        dt = datetime.strptime(s, "%Y-%m-%d")
-    except ValueError:
-        return None, True
-    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}", False
 
 
 class SyncRequest(BaseModel):
@@ -93,7 +88,7 @@ class SettingsUpdateRequest(BaseModel):
         if v is None:
             return None
         s = v.strip()
-        if not re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", s):
+        if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", s):
             raise ValueError("定时巡检时间格式必须为 HH:MM（如 22:30）")
         return s
 
@@ -122,9 +117,10 @@ class MaintenanceCompleteRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.6.2")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="5.0.0")
 
     install_http_guards(app)
+    schedule_writer = threading.Lock()
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -134,11 +130,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         return FileResponse(str(WEB_DIR / "index.html"))
 
     @app.get("/api/status")
-    def api_status() -> dict[str, Any]:
-        st = sync_service.get_status()
-        ai = get_autostart_info()
+    def api_status(brief: bool = False) -> dict[str, Any]:
+        st = dict(sync_service.get_status())
         st["app_id"] = "GJDJK"
         st["engine_revision"] = "v4.6.1"
+        if brief:
+            # 桌面进程识别和前端轮询不启动 schtasks，也不附加完整运行记录。
+            st["server_pid"] = os.getpid()
+            return st
+        ai = get_autostart_info()
         st["provenance_cutover_date"] = db.get_provenance_cutover_date()
         st["autostart_info"] = ai
         st["auto_start_registry"] = ai["enabled"]
@@ -157,20 +157,22 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
     def api_dashboard(
         days: int = Query(default=60, ge=5, le=1300),
         trade_date: str | None = Query(default=None),
-        benchmark: str = Query(default="000300"),
-        flow_scope: str = Query(default="ALL"),
+        benchmark: str = Query(default="000300", max_length=64),
+        flow_scope: str = Query(default="ALL", max_length=64),
         as_of: str | None = Query(default=None),
     ) -> dict[str, Any]:
         td_norm, invalid = _normalize_optional_date(trade_date)
         now_bj = _resolve_as_of_bj(as_of)
-        return build_dashboard(
-            db, sync_service, load_watchlist(), days, benchmark, flow_scope, td_norm, invalid,
-            now_bj, as_of_cutoff(as_of, now_bj),
-        )
+        cfg = load_watchlist()
+        with db.read_snapshot() as view:
+            return build_dashboard(
+                view, sync_service, cfg, days, benchmark, flow_scope, td_norm, invalid,
+                now_bj, as_of_cutoff(as_of, now_bj),
+            )
 
     @app.get("/api/logs")
     def api_logs(
-        verdict: str = Query(default="ALL"),
+        verdict: str = Query(default="ALL", max_length=128),
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         keyword: str | None = Query(default=None, max_length=4096),
@@ -180,39 +182,16 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         offset: int = Query(default=0, ge=0, le=2**63 - 1),
         as_of: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        start_norm, start_invalid = _normalize_optional_date(start_date)
-        end_norm, end_invalid = _normalize_optional_date(end_date)
         now_bj = _resolve_as_of_bj(as_of)
-        if isinstance(as_of, str) and as_of.strip():
-            day = as_of_cutoff(as_of, now_bj)
-            end_norm = min(end_norm or day, day)
-        if start_invalid or end_invalid or (start_norm and end_norm and start_norm > end_norm):
-            return {
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "items": [],
-            }
-        total = db.count_daily_logs(
-            verdict_filter=verdict,
-            start_date=start_norm,
-            end_date=end_norm,
-            keyword=keyword or None,
-            only_with_note=only_with_note,
-        )
-        items = db.get_daily_logs(
-            limit=limit,
-            offset=offset,
-            verdict_filter=verdict,
-            start_date=start_norm,
-            end_date=end_norm,
-            keyword=keyword or None,
-            only_with_note=only_with_note,
-        )
-        if compact is True:
-            items = [compact_log(row) for row in items]
-        gated_items = gate_logs(db, items, now_bj, cards=compact is True)
+        filters = log_filters(verdict, start_date, end_date, keyword, only_with_note, as_of_cutoff(as_of, now_bj))
+        if filters is None:
+            return {"total": 0, "offset": offset, "limit": limit, "has_more": False, "items": []}
+        with db.read_snapshot() as view:
+            total = view.count_daily_logs(**filters)
+            items = view.get_daily_logs(limit=limit, offset=offset, **filters) if offset < total else []
+            if compact is True:
+                items = [compact_log(row) for row in items]
+            gated_items = gate_logs(view, items, now_bj, cards=compact is True)
         return {
             "total": total,
             "offset": offset,
@@ -223,32 +202,18 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
 
     @app.get("/api/logs/export")
     def api_export_logs(
-        fmt: str = Query(default="markdown"),
-        verdict: str = Query(default="ALL"),
+        fmt: Literal["markdown", "md", "csv"] = Query(default="markdown"),
+        verdict: str = Query(default="ALL", max_length=128),
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         keyword: str | None = Query(default=None, max_length=4096),
         only_with_note: bool = Query(default=False),
         as_of: str | None = Query(default=None),
     ) -> Response:
-        start_norm, start_invalid = _normalize_optional_date(start_date)
-        end_norm, end_invalid = _normalize_optional_date(end_date)
         now_bj = _resolve_as_of_bj(as_of)
-        if isinstance(as_of, str) and as_of.strip():
-            day = as_of_cutoff(as_of, now_bj)
-            end_norm = min(end_norm or day, day)
-        if start_invalid or end_invalid or (start_norm and end_norm and start_norm > end_norm):
-            items: list[dict[str, Any]] = []
-        else:
-            items = db.get_daily_logs(
-                limit=2000,
-                verdict_filter=verdict,
-                start_date=start_norm,
-                end_date=end_norm,
-                keyword=keyword or None,
-                only_with_note=only_with_note,
-            )
-        return export_logs(fmt, items)
+        filters = log_filters(verdict, start_date, end_date, keyword, only_with_note, as_of_cutoff(as_of, now_bj))
+        with db.read_snapshot() as view:
+            return export_logs(fmt, export_rows(view, filters))
 
     @app.get("/api/logs/{trade_date}")
     def api_log_detail(
@@ -260,14 +225,15 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             raise HTTPException(status_code=404, detail="Not found")
         now_bj = _resolve_as_of_bj(as_of)
         cutoff = as_of_cutoff(as_of, now_bj)
-        log = None if cutoff and td_norm > cutoff else db.get_daily_log(td_norm)
-        if not log:
-            raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
-        log_copy = gate_logs(db, [log], now_bj)[0]
-        etfs = db.get_etf_daily_by_date(td_norm)
-        if cutoff:
-            etfs = [r for r in etfs if seen_by(r, now_bj)]
-        inv_by_code = db.get_inventory_by_date(td_norm)
+        with db.read_snapshot() as view:
+            log = None if cutoff and td_norm > cutoff else view.get_daily_log(td_norm)
+            if not log:
+                raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
+            log_copy = gate_logs(view, [log], now_bj)[0]
+            etfs = view.get_etf_daily_by_date(td_norm)
+            if cutoff:
+                etfs = [r for r in etfs if seen_by(r, now_bj)]
+            inv_by_code = view.get_inventory_by_date(td_norm)
         for r in etfs:
             iv = inv_by_code.get(r["code"])
             if iv:
@@ -283,8 +249,6 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         td_norm, td_invalid = _normalize_optional_date(trade_date)
         if td_invalid or not td_norm:
             raise HTTPException(status_code=404, detail="Not found")
-        if not db.get_daily_log(td_norm):
-            raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
         updated = db.update_user_note(td_norm, req.user_note.strip(), req.user_tags.strip())
         if not updated:
             raise HTTPException(status_code=404, detail=f"未找到 {td_norm} 的日志")
@@ -293,7 +257,9 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
     @app.get("/api/holdings")
     def api_holdings(as_of: str | None = Query(default=None)) -> dict[str, Any]:
         now_bj = _resolve_as_of_bj(as_of)
-        return build_holdings(db, load_watchlist(), get_etf_map(), now_bj, as_of_cutoff(as_of, now_bj))
+        cfg = load_watchlist()
+        with db.read_snapshot() as view:
+            return build_holdings(view, cfg, get_etf_map(cfg), now_bj, as_of_cutoff(as_of, now_bj))
 
     @app.get("/api/shadow-ledger")
     def api_shadow_ledger(
@@ -305,80 +271,60 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         as_of: str | None = Query(default=None),
     ) -> dict[str, Any]:
         """只读审计接口：查询不可变影子台账（shadow_evidence_ledger）与上游输入修订日志摘要."""
-        mod_val = module_name.strip() if isinstance(module_name, str) and module_name.strip() else None
-        kind_val = record_kind.strip() if isinstance(record_kind, str) and record_kind.strip() else None
-        start_norm, start_invalid = _normalize_optional_date(start_date if isinstance(start_date, str) else None)
-        end_norm, end_invalid = _normalize_optional_date(end_date if isinstance(end_date, str) else None)
-        invalid = start_invalid or end_invalid or (start_norm and end_norm and start_norm > end_norm)
-        max_items = limit if isinstance(limit, int) else 200
-        baseline = db.get_pre_cutover_baseline()
-        if isinstance(as_of, str) and as_of.strip():
-            # 先截断到实际入账时刻，再过滤和限量。计数与最近修订也必须使用同一时钟。
-            now = _resolve_as_of_bj(as_of)
-
-            def visible(value: Any) -> bool:
-                stamp = _parse_iso_bj(value)
-                return stamp is not None and stamp <= now
-
-            entries = [r for r in db.get_shadow_ledger_entries(limit=None) if visible(r.get("recorded_at"))]
-            summary = {
-                "total": len(entries),
-                "counts_by_kind": dict(Counter(r["record_kind"] for r in entries)),
-                "counts_by_module": dict(Counter(r["module_name"] for r in entries)),
-            }
-            items = [] if invalid else [
-                r for r in entries
-                if (not mod_val or mod_val == r["module_name"])
-                and (not kind_val or kind_val == r["record_kind"])
-                and (not start_norm or start_norm <= r["trade_date"])
-                and (not end_norm or r["trade_date"] <= end_norm)
-            ][:max_items]
-            revisions = [r for r in db.get_input_revision_logs(limit=-1) if visible(r.get("observed_at"))]
-            revision_count = len(revisions)
-            if baseline and not visible(baseline.get("registered_at")):
-                baseline = None
-        else:
-            items = [] if invalid else db.get_shadow_ledger_entries(
-                module_name=mod_val, record_kind=kind_val, start_date=start_norm,
-                end_date=end_norm, limit=max_items,
-            )
-            summary = db.get_shadow_ledger_summary()
-            revisions = db.get_input_revision_logs(limit=20)
-            revision_count = db.count_input_revision_logs()
-        return {
-            "total": len(items),
-            "ledger_total": summary["total"],
-            "counts_by_kind": summary["counts_by_kind"],
-            "counts_by_module": summary["counts_by_module"],
-            "provenance_cutover_date": db.get_provenance_cutover_date(),
-            "baseline_snapshot": baseline,
-            "code_hash": get_sidecar_code_hash(),
-            "code_manifest": get_sidecar_code_manifest(),
-            "revision_log_count": revision_count,
-            "recent_revisions": revisions[:20],
-            "items": items,
-        }
+        now = _resolve_as_of_bj(as_of) if as_of and as_of.strip() else None
+        with db.read_snapshot() as view:
+            return shadow_ledger_view(view, module_name, record_kind, start_date, end_date, limit, now)
 
     @app.get("/api/announcements")
-    def api_announcements(limit: int = Query(default=80, ge=1, le=200)) -> dict[str, Any]:
-        items = db.get_announcements(limit=limit)
+    def api_announcements(
+        limit: int = Query(default=80, ge=1, le=200),
+        as_of: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        now = _resolve_as_of_bj(as_of) if as_of and as_of.strip() else None
+        items = visible_announcements(db, limit, now.date().isoformat() if now else None, now)
         return {"total": len(items), "items": items}
+
+    def settings_view(ai: dict[str, Any]) -> dict[str, Any]:
+        # 系统查询放在快照外。读取设置和标尺共用已提交版本，隔离后台工作视图。
+        with db.read_snapshot() as view:
+            analyzer = copy(sync_service.analyzer)
+            analyzer.db = view
+            result = dict(view.get_settings(), autostart_info=ai, current_scale=analyzer.get_current_scale())
+        if ai.get("mode") != "unavailable":
+            result["auto_start_enabled"] = ai["enabled"]
+            if ai["enabled"]:
+                result["auto_schedule_time"] = ai["schedule_time"]
+        result["auto_schedule_time"] = normalize_schedule_time(result.get("auto_schedule_time"), "22:30")
+        return public_settings(result)
 
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
-        s = db.get_settings()
-        ai = get_autostart_info()
-        s["auto_start_enabled"] = ai["enabled"]
-        s["auto_schedule_time"] = ai["schedule_time"] if ai["enabled"] else normalize_schedule_time(s.get("auto_schedule_time"), "22:30")
-        s["autostart_info"] = ai
-        s["current_scale"] = sync_service.analyzer.get_current_scale()
-        return public_settings(s)
+        return settings_view(get_autostart_info())
 
     @app.put("/api/settings")
     def api_put_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
+        # 计划任务及失败回填只允许一个写者。普通通知偏好仍可在重算期间独立保存。
+        if req.auto_start_enabled is None and req.auto_schedule_time is None:
+            return save_settings(req)
+        if not schedule_writer.acquire(blocking=False):
+            raise HTTPException(409, detail="正在保存其他设置，请稍后重试")
+        try:
+            return save_settings(req)
+        finally:
+            schedule_writer.release()
+
+    def save_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         payload = settings_patch(req.model_dump(exclude_none=True))
         autostart_msg = ""
         cur_settings = db.get_settings()
+        ai_cur = None
+        if "auto_start_enabled" in payload or "auto_schedule_time" in payload:
+            ai_cur = get_autostart_info()
+            if ai_cur.get("mode") == "unavailable":
+                # 查询失败不等于已禁用。仍允许用户保存其他设置。
+                for key in ("auto_start_enabled", "auto_schedule_time"):
+                    payload.pop(key, None)
+                autostart_msg = "计划任务状态暂不可用，保留原自启设置"
         old_auto = bool(cur_settings.get("auto_calibrate_thresholds", True))
         old_bs = round(float(cur_settings.get("scale_bs_pct", 0.65)), 2)
         old_alert_flow = float(cur_settings.get("alert_flow_yi", 150.0))
@@ -386,11 +332,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
         # 修复 B4：修改标尺类设置前先检测并发锁，若后台同步或重算正在占用则直接返回 HTTP 409 Conflict，不写入半截设置
         cand_auto = bool(payload["auto_calibrate_thresholds"]) if "auto_calibrate_thresholds" in payload else old_auto
         auto_changed = "auto_calibrate_thresholds" in payload and cand_auto != old_auto
-        bs_changed = "scale_bs_pct" in payload and abs(round(float(payload["scale_bs_pct"]), 2) - old_bs) >= 0.01
+        bs_changed = "scale_bs_pct" in payload and round(float(payload["scale_bs_pct"]), 2) != old_bs
         manual_flow_changed = (
             (not cand_auto)
             and "alert_flow_yi" in payload
-            and abs(float(payload["alert_flow_yi"]) - old_alert_flow) >= 0.1
+            and abs(Decimal(str(payload["alert_flow_yi"])) - Decimal(str(old_alert_flow))) >= Decimal("0.1")
         )
         scale_mutated = auto_changed or bs_changed or manual_flow_changed
         if scale_mutated and sync_service.is_busy():
@@ -412,9 +358,8 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             if rec_res.get("status") != "ok":
                 raise HTTPException(
                     status_code=500,
-                    detail=rec_res.get("message") or "按新标尺重算历史日志失败，标尺设置已回滚",
+                    detail="按新标尺重算历史日志失败，请检查运行日志并确认标尺设置",
                 )
-            saved = rec_res.get("settings") or db.get_settings()
             recompute_msg = rec_res.get("message", "")
         else:
             # 非标尺修改仅写入未触碰标尺的变更项，避免并发整表单保存时用旧表单里的 scale_bs_pct 覆盖刚提交的新标尺
@@ -424,10 +369,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 if k not in ("auto_calibrate_thresholds", "scale_bs_pct")
                 and (k != "alert_flow_yi" or cand_auto)
             }
-            saved = db.update_settings(non_scale_patch) if non_scale_patch else db.get_settings()
+            if non_scale_patch:
+                db.update_settings(non_scale_patch)
 
-        if "auto_start_enabled" in payload or "auto_schedule_time" in payload:
-            ai_cur = get_autostart_info()
+        ai = ai_cur
+        if ai_cur is not None and ai_cur.get("mode") != "unavailable":
             target_enabled = bool(
                 payload["auto_start_enabled"] if "auto_start_enabled" in payload else ai_cur["enabled"]
             )
@@ -442,23 +388,21 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
             if need_sched_update:
                 ok, msg = set_autostart(target_enabled, schedule_time=target_time)
                 autostart_msg = msg
+                ai = get_autostart_info()
                 if not ok:
-                    ai_real = get_autostart_info()
+                    ai_real = ai
+                    if ai_real.get("mode") == "unavailable":
+                        ai_real = ai_cur
                     revert_sched: dict[str, Any] = {"auto_start_enabled": ai_real["enabled"]}
                     if ai_real.get("schedule_time"):
                         revert_sched["auto_schedule_time"] = ai_real["schedule_time"]
                     elif "auto_schedule_time" in cur_settings:
                         revert_sched["auto_schedule_time"] = cur_settings["auto_schedule_time"]
-                    saved = db.update_settings(revert_sched)
+                    db.update_settings(revert_sched)
 
-        ai = get_autostart_info()
-        saved["auto_start_enabled"] = ai["enabled"]
-        saved["auto_schedule_time"] = ai["schedule_time"] if ai["enabled"] else normalize_schedule_time(saved.get("auto_schedule_time"), "22:30")
-        saved["autostart_info"] = ai
-        saved["current_scale"] = sync_service.analyzer.get_current_scale()
         return {
             "status": "ok",
-            "settings": public_settings(saved),
+            "settings": settings_view(ai if ai is not None else get_autostart_info()),
             "autostart_message": autostart_msg,
             "recompute_message": recompute_msg,
         }

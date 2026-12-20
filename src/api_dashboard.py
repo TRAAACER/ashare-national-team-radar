@@ -6,7 +6,9 @@ from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.api_freeze import _apply_live_freeze_clock, _index_official_frozen_ledger, main_verdict_view, seen_by
+from fastapi import HTTPException
+
+from src.api_freeze import _parse_iso_bj, _apply_live_freeze_clock, _index_official_frozen_ledger, main_verdict_view, seen_by
 from src.db import Database
 from src.sidecar_evidence import HS300_SETTLED_STATES, REDUCTION_SETTLED_STATES
 from src.sync_service import SyncService
@@ -20,6 +22,28 @@ def as_of_cutoff(as_of: Any, now_bj: datetime) -> str | None:
     if now_bj.hour < 15 and day > date.min:
         day -= timedelta(days=1)
     return day.isoformat()
+
+
+def visible_announcements(
+    db: Database, limit: int, until: str | None, now: datetime | None,
+) -> list[dict[str, Any]]:
+    """回看只展示当时可见的公告版本。不能让事后修订挤掉更早的可见公告。"""
+    rows = db.get_announcements(limit=-1 if now else limit, until_date=until)
+    if now is None:
+        return rows
+    visible = []
+    for row in rows:
+        # 日期精度的披露保守放到当天结束。有到达时间也不能早于发布。
+        published = _parse_iso_bj(row.get("publish_date"))
+        if published and published <= now and seen_by(row, now):
+            item = dict(row)
+            created = _parse_iso_bj(item.get("created_at"))
+            if created and created > now:
+                item["created_at"] = None
+            visible.append(item)
+            if len(visible) == limit:
+                break
+    return visible
 
 
 def _recent_then_older(db: Database, recent: list[dict[str, Any]], cutoff: str) -> Iterator[dict[str, Any]]:
@@ -67,8 +91,10 @@ def build_dashboard(
     benchmarks_all = cfg.get("benchmarks", [])
     benchmarks_meta = [b for b in benchmarks_all if b.get("dashboard_visible", True)]
     bm_meta_map = {b["code"]: b for b in benchmarks_meta}
+    if not bm_meta_map:
+        raise HTTPException(503, detail="请在监控池配置中启用至少一个看板基准")
     if benchmark not in bm_meta_map:
-        benchmark = "000300"
+        benchmark = "000300" if "000300" in bm_meta_map else next(iter(bm_meta_map))
     bm_info = bm_meta_map[benchmark]
     etfs_cfg = cfg.get("etfs", [])
     core_pool_count = sum(1 for e in etfs_cfg if e.get("huijin_core"))
@@ -106,7 +132,14 @@ def build_dashboard(
     recent = [] if trade_date_invalid else db.get_daily_logs(limit=days, end_date=cutoff)
     trend_slice = reversed(recent)
 
-    sel_bm_rows = {r["trade_date"]: r for r in db.get_all_benchmarks(benchmark, limit=None)}
+    sel_bm_rows = {}
+    if recent:
+        with db.connect() as conn:
+            bm_rows = conn.execute(
+                "SELECT * FROM benchmark_daily WHERE code = ? AND trade_date BETWEEN ? AND ?",
+                (benchmark, recent[-1]["trade_date"], recent[0]["trade_date"]),
+            )
+            sel_bm_rows = {r["trade_date"]: dict(r) for r in bm_rows}
 
     cum_flow = 0.0
     cum_nt_mid = 0.0
@@ -201,15 +234,18 @@ def build_dashboard(
     radar_raw = (
         []
         if trade_date_invalid
-        else db.get_aux_events("OUT_OF_POOL_RADAR", until_date=cutoff_date, limit=30)
+        else db.get_aux_events("OUT_OF_POOL_RADAR", until_date=cutoff_date, limit=-1 if as_of_day else 30)
     )
     radar_items: list[dict[str, Any]] = []
     radar_date: str | None = None
     if as_of_day:
         latest_benchmarks = {k: v for k, v in latest_benchmarks.items() if seen_by(v, now_bj)}
         radar_raw = [
-            ev for ev in radar_raw if seen_by(ev, now_bj) and str(ev.get("published_at") or "")[:10] <= as_of_day
-        ]
+            ev for ev in radar_raw
+            if seen_by(ev, now_bj)
+            and (pub := _parse_iso_bj(ev.get("published_at"))) is not None
+            and pub <= now_bj and pub.date().isoformat() <= as_of_day
+        ][:30]
     if radar_raw:
         radar_date = radar_raw[0].get("event_date") or radar_raw[0].get("published_at")
         for ev in radar_raw:
@@ -345,7 +381,7 @@ def build_dashboard(
         "recent_announcements": (
             []
             if trade_date_invalid
-            else db.get_announcements(limit=5, until_date=cutoff_date)
+            else visible_announcements(db, 5, cutoff_date, now_bj if as_of_day else None)
         ),
         "sync_status": ({"latest_trade_date": as_of_date, "historical_view": True}
                         if as_of_day else sync_service.get_status()),

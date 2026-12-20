@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>国家队动向监控 · GJDJK</title>
   <link rel="stylesheet" href="/static/styles.css" />
-  <script src="/static/vendor/echarts.min.js"></script>
+  <script defer src="/static/vendor/echarts.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -21,12 +21,12 @@
         </div>
         <div>
           <div class="brand-title">国家队监控</div>
-          <div class="brand-sub">GJDJK v4.6.2 · 桌面版</div>
+          <div class="brand-sub">GJDJK v5.0.0 · 桌面版</div>
         </div>
       </div>
 
       <nav class="nav-menu">
-        <button class="nav-item active" data-view="overview">
+        <button class="nav-item active" data-view="overview" aria-current="page">
           <span class="nav-icon">📊</span>
           <span>今日全景</span>
         </button>
@@ -95,7 +95,7 @@
           <div class="header-actions">
             <label class="date-picker-wrap">
               <span>查看日期</span>
-              <select id="overview-date-select" class="select-input"></select>
+              <select id="overview-date-select" aria-label="查看交易日" class="select-input"></select>
             </label>
             <button class="btn btn-ghost" id="btn-open-methodology" title="查看数据口径与判断说明">
               口径说明
@@ -214,7 +214,7 @@
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="tail-badge-pill hidden" id="tail-badge-pill" title="12只核心池尾盘30分钟成交参考（不计入主评分）"></span>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-lamps">查看信号拆解</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-lamps" aria-expanded="false" aria-controls="lamps-grid">查看信号拆解</button>
           </div>
         </div>
         <div class="lamps-grid" id="lamps-grid"></div>
@@ -274,7 +274,7 @@
                 </div>
               </div>
             </div>
-            <div id="chart-trend" class="chart-box" style="height:360px;"></div>
+            <div id="chart-trend" role="img" aria-labelledby="trend-chart-title" class="chart-box" style="height:360px;"></div>
           </div>
         </div>
 
@@ -298,7 +298,7 @@
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <div class="filter-pills" id="etf-group-pills"></div>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-etf-cols">展开全部列</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-etf-cols" aria-expanded="false" aria-controls="etf-detail-table">展开全部列</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -354,7 +354,7 @@
               <input type="date" id="journal-start-date" class="text-input input-sm" title="起始日期" />
               <span class="sep-txt">至</span>
               <input type="date" id="journal-end-date" class="text-input input-sm" title="结束日期" />
-              <input type="text" id="journal-keyword" class="text-input input-sm" placeholder="搜索摘要/备注/标签/日期..." />
+              <input type="text" id="journal-keyword" aria-label="搜索摘要、备注、标签或日期" class="text-input input-sm" placeholder="搜索摘要/备注/标签/日期..." />
               <label class="checkbox-inline">
                 <input type="checkbox" id="journal-only-notes" />
                 <span>只看有笔记</span>
@@ -419,7 +419,7 @@
                 <p class="card-desc">汇金 / 国新 / 诚通 / 证金 / 外管局</p>
               </div>
             </div>
-            <div id="chart-entities" class="chart-box" style="height:300px;"></div>
+            <div id="chart-entities" role="img" aria-label="主体估算持仓分布" class="chart-box" style="height:300px;"></div>
           </div>
 
           <div class="card chart-card-lg" style="flex: 1.2;">
@@ -479,7 +479,7 @@
             <div>
               <h3 class="card-title">跨期减持下界 · 披露后季末复核 <span class="sidecar-badge">独立核验 · 不回灌日频</span></h3>
               <p class="text-red hidden" id="holdings-reduction-review-error" role="status"></p>
-              <p class="card-desc" id="holdings-reduction-review-desc">用季报基金总份额与中报非个人持仓上界对日频减持下界做期后核验</p>
+              <p class="card-desc" id="holdings-reduction-review-desc">用季报基金总份额与中报非个人持仓上界对日频减持下界做期后核验；以下均为相对共同实名锚的累计下界，跨季相减不代表单季方向</p>
             </div>
           </div>
           <details class="feeder-details">
@@ -492,6 +492,7 @@
                     <th>共同实名锚</th>
                     <th class="num">日频10%下界(亿)</th>
                     <th class="num">季报总量复核(亿)</th>
+                    <th class="num" title="在季报总份额基础上扣除目标ETF季报守恒联接份额与北向季度名义持有后的保守收紧下界（不含反推与其他公募，不与中报结构重复扣减）">联接+北向收紧(亿)</th>
                     <th class="num">越界/报告证实(只)</th>
                     <th class="num">中报非个人下界(亿)</th>
                     <th class="num">中报直接机构下界(亿)</th>
@@ -537,7 +538,8 @@
             <p class="page-subtitle">配置自动巡检、提醒门槛与通知通道，所有设置保存在本地</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-primary" id="btn-save-settings">保存全部设置</button>
+            <span id="settings-unsaved" class="hidden" role="status">尚未保存</span>
+            <button class="btn btn-primary" id="btn-save-settings" disabled>保存全部设置</button>
           </div>
         </header>
 
@@ -553,7 +555,7 @@
                 <div class="setting-hint" id="set-autostart-hint">注册本地定时巡检，工作日 22:30 核实，关机错过自动补跑</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-autostart" />
+                <input type="checkbox" id="set-autostart" aria-label="工作日盘后自动巡检" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -563,7 +565,7 @@
                 <div class="setting-label">工作日自动巡检时间</div>
                 <div class="setting-hint">沪深交易所通常晚间公布当日份额，建议设为 22:00 后</div>
               </div>
-              <input type="time" id="set-schedule-time" class="text-input input-num" value="22:30" />
+              <input type="time" id="set-schedule-time" aria-label="工作日自动巡检时间" class="text-input input-num" value="22:30" />
             </div>
 
             <div class="setting-item">
@@ -571,7 +573,7 @@
                 <div class="setting-label">历史数据回填交易日数</div>
                 <div class="setting-hint">默认回填近 5 年（1250 交易日，可调 30~1300）</div>
               </div>
-              <input type="number" id="set-backfill-days" class="text-input input-num" min="30" max="1300" />
+              <input type="number" id="set-backfill-days" aria-label="历史回填交易日数" class="text-input input-num" min="30" max="1300" />
             </div>
 
             <div class="setting-actions-bar">
@@ -590,7 +592,7 @@
                 <div class="setting-hint">连续多日缺少份额或接口报错时弹出异常预警</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-health-notify" />
+                <input type="checkbox" id="set-health-notify" aria-label="数据源健康提醒" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -601,7 +603,7 @@
                 <div class="setting-hint">关闭仅异动提醒，开启则每日核实后发送一条小结</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-daily-summary" />
+                <input type="checkbox" id="set-daily-summary" aria-label="每日摘要" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -612,7 +614,7 @@
                 <div class="setting-hint">关闭仅在波段启动或切换时提醒，开启则波段内每日提醒</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-wave-daily-repeat" />
+                <input type="checkbox" id="set-wave-daily-repeat" aria-label="波段信号每日重复提醒" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -623,7 +625,7 @@
                 <div class="setting-hint">监测到汇金、国新、诚通新公告时立即推送</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-ann-notify" />
+                <input type="checkbox" id="set-ann-notify" aria-label="官方公告提醒" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -634,7 +636,7 @@
                 <div class="setting-hint" id="set-scale-live-hint">随市场总规模与近期波动自动调整触发门槛</div>
               </div>
               <label class="switch">
-                <input type="checkbox" id="set-auto-calibrate" />
+                <input type="checkbox" id="set-auto-calibrate" aria-label="自动校准门槛" />
                 <span class="slider"></span>
               </label>
             </div>
@@ -654,7 +656,7 @@
             <div class="threshold-row">
               <label>
                 <span>手动净申赎告警线 (亿元，仅关闭动态校准时生效)</span>
-                <input type="number" step="10" id="set-alert-flow" class="text-input" />
+                <input type="number" step="10" id="set-alert-flow" aria-label="提醒门槛（亿元）" class="text-input" />
               </label>
             </div>
           </div>
@@ -673,7 +675,7 @@
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="win_toast">预览弹窗</button>
-                    <label class="switch"><input type="checkbox" id="set-win-toast" /><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="set-win-toast" aria-label="桌面提醒" /><span class="slider"></span></label>
                   </div>
                 </div>
               </div>
@@ -687,12 +689,12 @@
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="feishu">一键测试</button>
-                    <label class="switch"><input type="checkbox" id="set-feishu-enabled" /><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="set-feishu-enabled" aria-label="启用飞书" /><span class="slider"></span></label>
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="password" autocomplete="new-password" id="set-feishu-webhook" class="text-input" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
-                  <input type="password" autocomplete="new-password" id="set-feishu-secret" class="text-input" placeholder="加签密钥 Secret（若未开启签名校验可留空）" />
+                  <input type="password" autocomplete="new-password" id="set-feishu-webhook" aria-label="飞书 Webhook 地址" class="text-input" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                  <input type="password" autocomplete="new-password" id="set-feishu-secret" aria-label="飞书加签密钥" class="text-input" placeholder="加签密钥 Secret（若未开启签名校验可留空）" />
                 </div>
               </div>
 
@@ -705,11 +707,11 @@
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="wecom">一键测试</button>
-                    <label class="switch"><input type="checkbox" id="set-wecom-enabled" /><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="set-wecom-enabled" aria-label="启用企业微信" /><span class="slider"></span></label>
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="password" autocomplete="new-password" id="set-wecom-webhook" class="text-input" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                  <input type="password" autocomplete="new-password" id="set-wecom-webhook" aria-label="企业微信 Webhook 地址" class="text-input" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
                 </div>
               </div>
 
@@ -722,15 +724,15 @@
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="personal_wechat">一键测试</button>
-                    <label class="switch"><input type="checkbox" id="set-pwx-enabled" /><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="set-pwx-enabled" aria-label="启用个人微信" /><span class="slider"></span></label>
                   </div>
                 </div>
                 <div class="channel-fields channel-fields-row">
-                  <select id="set-pwx-provider" class="select-input">
+                  <select id="set-pwx-provider" aria-label="个人微信服务商" class="select-input">
                     <option value="serverchan">Server酱 Turbo</option>
                     <option value="pushplus">PushPlus</option>
                   </select>
-                  <input type="password" autocomplete="new-password" id="set-pwx-key" class="text-input" placeholder="填写 SendKey / Token" />
+                  <input type="password" autocomplete="new-password" id="set-pwx-key" aria-label="个人微信推送密钥" class="text-input" placeholder="填写 SendKey / Token" />
                 </div>
               </div>
 
@@ -743,11 +745,11 @@
                   </div>
                   <div class="channel-ops">
                     <button class="btn btn-ghost btn-xs" data-test-channel="custom_webhook">一键测试</button>
-                    <label class="switch"><input type="checkbox" id="set-custom-enabled" /><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="set-custom-enabled" aria-label="启用自定义 Webhook" /><span class="slider"></span></label>
                   </div>
                 </div>
                 <div class="channel-fields">
-                  <input type="password" autocomplete="new-password" id="set-custom-url" class="text-input" placeholder="https://your-endpoint.example.com/hook" />
+                  <input type="password" autocomplete="new-password" id="set-custom-url" aria-label="自定义 Webhook 地址" class="text-input" placeholder="https://your-endpoint.example.com/hook" />
                 </div>
               </div>
             </div>
@@ -778,13 +780,13 @@
 
   <!-- 日志单日详情 & 个人复盘批注抽屉 -->
   <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
-  <aside class="drawer hidden" id="log-drawer">
+  <aside class="drawer hidden" id="log-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-date-title">
     <div class="drawer-header">
       <div>
         <h2 class="drawer-title" id="drawer-date-title">----</h2>
         <div class="drawer-sub" id="drawer-verdict-sub">--</div>
       </div>
-      <button class="btn-icon" id="btn-close-drawer">✕</button>
+      <button class="btn-icon" id="btn-close-drawer" aria-label="关闭单日详情">✕</button>
     </div>
     <div class="drawer-body">
       <div class="broken-anchor-callout hidden" id="drawer-main-verdict-callout" role="note"></div>
@@ -811,8 +813,8 @@
           <button type="button" class="qtag" data-tag="关键底部">关键底部</button>
           <button type="button" class="qtag" data-tag="跨宽基换仓">跨宽基换仓</button>
         </div>
-        <input type="text" id="drawer-tags-input" class="text-input" placeholder="自定义标签（逗号分隔，例如：跟买,关键底部）" style="margin-bottom:8px;" />
-        <textarea id="drawer-note-input" class="textarea-input" rows="4" placeholder="记录你对这一天盘面和国家队动向的复盘心得、自己的仓位操作..."></textarea>
+        <input type="text" id="drawer-tags-input" aria-label="笔记标签" class="text-input" placeholder="自定义标签（逗号分隔，例如：跟买,关键底部）" style="margin-bottom:8px;" />
+        <textarea id="drawer-note-input" aria-label="个人复盘笔记" class="textarea-input" rows="4" placeholder="记录你对这一天盘面和国家队动向的复盘心得、自己的仓位操作..."></textarea>
         <div style="display:flex; justify-content:flex-end; margin-top:8px;">
           <button class="btn btn-primary btn-sm" id="btn-save-note">保存复盘笔记</button>
         </div>
@@ -844,11 +846,11 @@
   </aside>
 
   <!-- 口径说明弹窗 -->
-  <div class="modal-backdrop hidden" id="method-modal">
+  <div class="modal-backdrop hidden" id="method-modal" role="dialog" aria-modal="true" aria-labelledby="method-title">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>GJDJK v4.6.2 口径与使用说明</h3>
-        <button class="btn-icon" id="btn-close-method">✕</button>
+        <h3 id="method-title">GJDJK v5.0.0 口径与使用说明</h3>
+        <button class="btn-icon" id="btn-close-method" aria-label="关闭口径说明">✕</button>
       </div>
       <div class="modal-body">
         <p><strong>1. 数据来源与核实</strong>：每日收盘后自动同步沪深交易所官方 ETF 份额与基金净值，核心宽基与全市场覆盖达标后标记为「份额已核实」。</p>
@@ -868,6 +870,7 @@
   <script src="/static/journal.js"></script>
   <script src="/static/holdings.js"></script>
   <script src="/static/settings.js"></script>
+  <script src="/static/ui.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

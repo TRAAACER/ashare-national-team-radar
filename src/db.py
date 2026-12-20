@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import os  # 兼容诊断工具对 src.db.os.kill 的替换
 import sqlite3
-import sys
-import time
-from copy import deepcopy
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from src.db_runtime import DatabaseRuntime, _is_pid_alive, _now_str
 from src.db_inputs import (
     _fhsp_differs,
     _merge_fhsp_value,
@@ -24,7 +21,7 @@ from src.db_inputs import (
     resolve_share_source,
 )
 from src.db_schema import ensure_column, initialize_schema
-from src.config import DB_PATH, DEFAULT_SETTINGS, PROVENANCE_CUTOVER_DATE
+from src.config import DB_PATH, PROVENANCE_CUTOVER_DATE
 
 try:
     from zoneinfo import ZoneInfo
@@ -32,10 +29,6 @@ try:
     _BJ_TZ: Any = ZoneInfo("Asia/Shanghai")
 except Exception:  # pragma: no cover
     _BJ_TZ = timezone(timedelta(hours=8))
-
-
-def _now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _now_bj_iso() -> str:
@@ -70,51 +63,6 @@ def _validate_frozen_observation(
         raise ValueError("前瞻定格时间或迟到归类异常")
     if min(map(as_bj, (computed, recorded, published))) < max(ready, floor):
         raise ValueError("不得提前写入前瞻定格")
-
-
-def _parse_dt(s: str | None) -> datetime | None:
-    if not s:
-        return None
-    try:
-        return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return None
-
-
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
-    if sys.platform == "win32":
-        try:
-            import ctypes
-
-            from ctypes import wintypes
-
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel.OpenProcess.restype = wintypes.HANDLE
-            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            kernel.WaitForSingleObject.restype = wintypes.DWORD
-            handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-            if not handle:
-                # 只有 ERROR_INVALID_PARAMETER 表示不存在，拒绝访问时等租约自然过期。
-                return ctypes.get_last_error() != 87
-            try:
-                return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0 表示已退出
-            finally:
-                kernel.CloseHandle(handle)
-        except Exception:
-            return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True  # 权限受限等不确定情形下不抢占有效租约
 
 
 def _statutory_published_at(report_date: str) -> str:
@@ -155,198 +103,21 @@ def _quarter_statutory_published_at(report_date: str) -> str:
     return _statutory_published_at(report_date)
 
 
-class Database:
+class Database(DatabaseRuntime):
     def __init__(self, db_path: Path = DB_PATH) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        super().__init__(db_path)
         self.init_schema()
-
-    @contextmanager
-    def connect(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=30.0,
-            check_same_thread=False,
-            isolation_level=None if immediate else "",
-        )
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=30000")
-            # 首次同时启动时 WAL 升级可能直接返回 SQLITE_BUSY，SQLite 不一定调用 busy handler。
-            for attempt in range(5):
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
-                    break
-                except sqlite3.OperationalError as exc:
-                    if attempt == 4 or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
-                        raise
-                    time.sleep(0.025 * (2 ** attempt))
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            # SQLite REPLACE 的隐式 DELETE 仅在 recursive_triggers 开启时执行 DELETE 触发器。
-            conn.execute("PRAGMA recursive_triggers=ON")
-            if immediate:
-                conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
 
     _ensure_column = staticmethod(ensure_column)
 
     def init_schema(self) -> None:
         # 同一写锁覆盖存在性检查、建表、旧库迁移、不可变触发器和标记。
-        with self.connect(immediate=True) as conn:
+        with self.connect(immediate=True, initialize=True) as conn:
             initialize_schema(conn, _now_str, self._ensure_column)
-
-    # ---------- Cross-process Sync Leases ----------
-    @staticmethod
-    def _require_sync_lease(conn: sqlite3.Connection, owner_id: str | None) -> None:
-        if owner_id is None:
-            return
-        row = conn.execute(
-            """SELECT expires_at FROM sync_leases
-               WHERE lease_name = 'main_sync' AND owner_id = ? AND owner_pid = ?""",
-            (owner_id, os.getpid()),
-        ).fetchone()
-        if row is None or (_parse_dt(row["expires_at"]) or datetime.min) <= datetime.now():
-            raise RuntimeError("同步租约已失效或被其他进程接管，中止发布以防覆写")
-
-    def acquire_sync_lease(
-        self, owner_id: str, ttl_seconds: int = 900, lease_name: str = "main_sync"
-    ) -> bool:
-        """基于 SQLite BEGIN IMMEDIATE 的跨进程+多实例同步互斥租约."""
-        pid = os.getpid()
-        with self.connect(immediate=True) as conn:
-            now_dt = datetime.now()
-            now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-            exp_s = (now_dt + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
-            row = conn.execute(
-                "SELECT owner_id, owner_pid, expires_at FROM sync_leases WHERE lease_name = ?",
-                (lease_name,),
-            ).fetchone()
-            if row is not None:
-                existing_owner = row["owner_id"]
-                existing_pid = int(row["owner_pid"] or 0)
-                exp_dt = _parse_dt(row["expires_at"])
-                not_expired = exp_dt is not None and exp_dt > now_dt
-                if (existing_owner != owner_id or existing_pid != pid) and not_expired and _is_pid_alive(existing_pid):
-                    return False
-            conn.execute(
-                """
-                INSERT INTO sync_leases (lease_name, owner_id, owner_pid, acquired_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(lease_name) DO UPDATE SET
-                    owner_id = excluded.owner_id,
-                    owner_pid = excluded.owner_pid,
-                    acquired_at = excluded.acquired_at,
-                    expires_at = excluded.expires_at
-                """,
-                (lease_name, owner_id, pid, now_s, exp_s),
-            )
-            return True
-
-    def renew_sync_lease(
-        self, owner_id: str, ttl_seconds: int = 900, lease_name: str = "main_sync"
-    ) -> bool:
-        """只续期持有中的同一进程租约，不复活已过期或已移交的租约。"""
-        if ttl_seconds <= 0:
-            return False
-        with self.connect(immediate=True) as conn:
-            now = datetime.now()
-            expires = (now + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
-            cur = conn.execute(
-                """UPDATE sync_leases SET expires_at = ?
-                   WHERE lease_name = ? AND owner_id = ? AND owner_pid = ? AND expires_at > ?""",
-                (expires, lease_name, owner_id, os.getpid(), now.strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            return cur.rowcount == 1
-
-    def release_sync_lease(self, owner_id: str, lease_name: str = "main_sync") -> None:
-        with self.connect(immediate=True) as conn:
-            conn.execute(
-                "DELETE FROM sync_leases WHERE lease_name = ? AND owner_id = ? AND owner_pid = ?",
-                (lease_name, owner_id, os.getpid()),
-            )
-
-    def is_sync_lease_held_by_other(self, owner_id: str, lease_name: str = "main_sync") -> bool:
-        """快速检查跨进程租约是否被其他存活实例持有（供设置变更 409 预检使用）."""
-        now_dt = datetime.now()
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT owner_id, owner_pid, expires_at FROM sync_leases WHERE lease_name = ?",
-                (lease_name,),
-            ).fetchone()
-            if row is None:
-                return False
-            exp_dt = _parse_dt(row["expires_at"])
-            return bool(
-                (row["owner_id"] != owner_id or row["owner_pid"] != os.getpid())
-                and exp_dt is not None
-                and exp_dt > now_dt
-                and _is_pid_alive(int(row["owner_pid"] or 0))
-            )
-
-    def mark_stale_sync_runs_interrupted(self) -> int:
-        with self.connect(immediate=True) as conn:
-            lease = conn.execute(
-                "SELECT owner_pid, expires_at FROM sync_leases WHERE lease_name = 'main_sync'"
-            ).fetchone()
-            if lease and (_parse_dt(lease["expires_at"]) or datetime.min) > datetime.now():
-                if _is_pid_alive(int(lease["owner_pid"] or 0)):
-                    return 0
-            cur = conn.execute(
-                """
-                UPDATE sync_runs
-                SET status = 'interrupted', finished_at = ?, message = COALESCE(message, '') || ' (上次未正常完成)'
-                WHERE status = 'running'
-                """,
-                (_now_str(),),
-            )
-            return int(cur.rowcount)
-
-    # ---------- Settings ----------
-    def get_settings(self) -> dict[str, Any]:
-        settings = deepcopy(DEFAULT_SETTINGS)
-        with self.connect() as conn:
-            rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
-            for r in rows:
-                k = r["key"]
-                if not k or str(k).startswith("_"):
-                    continue
-                try:
-                    settings[k] = json.loads(r["value_json"])
-                except Exception:
-                    pass
-        return settings
-
-    def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
-        now = _now_str()
-        with self.connect() as conn:
-            for k, v in updates.items():
-                if k not in DEFAULT_SETTINGS:
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO app_settings (key, value_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value_json = excluded.value_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (k, json.dumps(v, ensure_ascii=False), now),
-                )
-        return self.get_settings()
 
     def complete_maintenance_cycle(self, cycle_id: str, record: dict[str, Any]) -> None:
         """同一事务内读取和合并，避免多窗口同时确认不同周期时相互覆盖。"""
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             row = conn.execute(
                 "SELECT value_json FROM app_settings WHERE key = 'maintenance_completed_cycles'"
             ).fetchone()
@@ -382,7 +153,7 @@ class Database:
 
     def set_provenance_cutover_date(self, cutover_date: str) -> None:
         val = datetime.strptime(str(cutover_date)[:10], "%Y-%m-%d").date().isoformat()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             conn.execute(
                 """
                 INSERT INTO app_settings (key, value_json, updated_at)
@@ -409,9 +180,13 @@ class Database:
         eff_cutover = cutover or self._get_provenance_cutover_in_conn(conn)
         rd = str(row_date or "")[:10]
         now_d = str(now_iso or "")[:10]
-        if len(rd) == 10 and len(now_d) == 10 and rd < eff_cutover and now_d >= eff_cutover:
+        if not rd or len(now_d) != 10:
             return False
-        return True
+        try:
+            datetime.fromisoformat(rd)
+        except ValueError:
+            return False
+        return len(rd) == 10 and (rd >= eff_cutover or now_d < eff_cutover)
 
     @staticmethod
     def _append_revision_logs(
@@ -510,7 +285,7 @@ class Database:
         在正式前瞻盲测开始前，对 < cutover_date 的历史基线数据计算确定性 SHA-256 指纹并幂等登记，
         供前瞻首日（如 2026-12-15）衔接历史前日份额与既有实名锚而不补造伪时间戳。
         """
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             eff_cutover = (
                 datetime.strptime(str(cutover_date)[:10], "%Y-%m-%d").date().isoformat()
                 if cutover_date else self._get_provenance_cutover_in_conn(conn)
@@ -616,7 +391,7 @@ class Database:
         if not dates_in:
             return
         min_d, max_d = min(dates_in), max(dates_in)
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -644,8 +419,8 @@ class Database:
                 inc_close = r.get("close")
                 inc_pct = r.get("pct_chg")
                 inc_name = r.get("name")
-                explicit_fs = str(r.get("first_seen_at") or "").strip() or None
                 can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+                explicit_fs = (str(r.get("first_seen_at") or "").strip() or None) if can_stamp else None
 
                 if ex is None:
                     fs_val = explicit_fs or (now_iso if can_stamp else None)
@@ -775,7 +550,7 @@ class Database:
             self._fill_missing_benchmark_pct_chg(conn)
 
     def fill_missing_benchmark_pct_chg(self) -> None:
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             self._fill_missing_benchmark_pct_chg(conn)
 
     @staticmethod
@@ -814,7 +589,7 @@ class Database:
         if not dates_in:
             return
         min_d, max_d = min(dates_in), max(dates_in)
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map = load_etf_snapshot(conn, rows, min_d, max_d, patch=False)
@@ -943,7 +718,7 @@ class Database:
         if not dates_in:
             return 0
         min_d, max_d = min(dates_in), max(dates_in)
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map = load_etf_snapshot(conn, rows, min_d, max_d, patch=True)
@@ -1099,7 +874,7 @@ class Database:
         if not rows:
             return
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             self._apply_derived_updates(conn, rows, now)
 
     def _upsert_daily_log_in_conn(self, conn: sqlite3.Connection, log: dict[str, Any], now: str) -> None:
@@ -1208,8 +983,11 @@ class Database:
         若传入 lease_owner_id，事务内校验租约归属防止过期任务覆写新发布结果（B5）。
         """
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             self._require_sync_lease(conn, lease_owner_id)
+            pending = self._stage_for_publish(lease_owner_id)
+            if pending:
+                self._save_settings(conn, pending.patch)
             self._apply_derived_updates(conn, derived_rows, now)
             if inventory_rows:
                 self._apply_inventory_updates(conn, inventory_rows)
@@ -1241,6 +1019,8 @@ class Database:
                 self._upsert_daily_log_in_conn(conn, log_obj, now)
             if clear_tail_rev_flag:
                 conn.execute("DELETE FROM app_settings WHERE key = '_v461_tail_rev_needs_recompute'")
+        if pending:
+            pending.committed = True
         return len(daily_logs)
 
     def get_all_etf_daily(self, start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
@@ -1295,7 +1075,7 @@ class Database:
     # ---------- Daily Logs ----------
     def upsert_daily_log(self, log: dict[str, Any]) -> None:
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             self._upsert_daily_log_in_conn(conn, log, now)
 
     @staticmethod
@@ -1399,6 +1179,20 @@ class Database:
             rows = conn.execute(query, params).fetchall()
             return [self._inflate_log(r) for r in rows]
 
+    def iter_log_exports(self, **filters: Any) -> Iterator[dict[str, Any]]:
+        """使用单个游标逐行导出。调用方须在同一线程消费完毕或显式关闭迭代器。"""
+        where, params = self._build_daily_logs_where(**filters)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""SELECT trade_date, data_stage, sh_index_pct, hs300_pct, verdict_label, verdict_code,
+                           nt_confidence, total_net_flow_yi, nt_est_mid_yi, nt_est_low_yi, nt_est_high_yi,
+                           rotation_desc, auto_summary, user_tags, user_note, meta_json
+                    FROM daily_logs {where} ORDER BY trade_date DESC""",
+                params,
+            )
+            for row in rows:
+                yield self._inflate_log(row)
+
     def get_daily_log(self, trade_date: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
@@ -1415,7 +1209,14 @@ class Database:
 
     def update_user_note(self, trade_date: str, user_note: str, user_tags: str) -> dict[str, Any] | None:
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
+            # 与窗口清理串行化，拒绝已被清理的日志，不留下孤立备注。
+            updated = conn.execute(
+                "UPDATE daily_logs SET user_note = ?, user_tags = ?, updated_at = ? WHERE trade_date = ?",
+                (user_note, user_tags, now, trade_date),
+            )
+            if updated.rowcount != 1:
+                return None
             if user_note.strip() or user_tags.strip():
                 conn.execute(
                     """
@@ -1430,11 +1231,8 @@ class Database:
                 )
             else:
                 conn.execute("DELETE FROM user_notes WHERE trade_date = ?", (trade_date,))
-            conn.execute(
-                "UPDATE daily_logs SET user_note = ?, user_tags = ?, updated_at = ? WHERE trade_date = ?",
-                (user_note, user_tags, now, trade_date),
-            )
-        return self.get_daily_log(trade_date)
+            row = conn.execute("SELECT * FROM daily_logs WHERE trade_date = ?", (trade_date,)).fetchone()
+        return self._inflate_log(row) if row else None
 
     def get_log_stages(self) -> dict[str, str]:
         with self.connect() as conn:
@@ -1448,7 +1246,7 @@ class Database:
             return []
         now = _now_str()
         newly_inserted: list[dict[str, Any]] = []
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
@@ -1473,8 +1271,8 @@ class Database:
                     (item["ann_id"],),
                 ).fetchone()
                 if not exists:
-                    exp_fs = str(item.get("first_seen_at") or "").strip() or None
                     can_stamp = self._should_stamp_first_seen(conn, item.get("publish_date"), now_iso, cutover)
+                    exp_fs = (str(item.get("first_seen_at") or "").strip() or None) if can_stamp else None
                     fs_val = exp_fs or (now_iso if can_stamp else None)
                     conn.execute(
                         """
@@ -1627,7 +1425,7 @@ class Database:
     def mark_announcements_notified(self, ann_ids: list[str]) -> None:
         if not ann_ids:
             return
-        with self.connect() as conn:
+        with self._write() as conn:
             conn.executemany(
                 "UPDATE announcements SET notified = 1 WHERE ann_id = ?",
                 [(aid,) for aid in ann_ids],
@@ -1703,7 +1501,7 @@ class Database:
         if not items:
             return
         now = _now_str()
-        with self.connect() as conn:
+        with self._write() as conn:
             conn.executemany(
                 """
                 INSERT INTO etf_holdings (
@@ -1856,7 +1654,7 @@ class Database:
             return 0
         updated = 0
         revisions = []
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             seen = _now_bj_iso()
             for code, by_report in exact_pub_by_code.items():
                 for rd, pub in (by_report or {}).items():
@@ -1901,7 +1699,7 @@ class Database:
             by_snap.setdefault(key, []).append(it)
 
         inserted = 0
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
@@ -1948,7 +1746,8 @@ class Database:
                     h_shares = it.get("hold_shares")
                     h_ratio = it.get("hold_ratio")
                     h_tier = str(it.get("entity_tier") or "").strip()
-                    exp_fs = str(it.get("first_seen_at") or "").strip() or None
+                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                    exp_fs = (str(it.get("first_seen_at") or "").strip() or None) if can_stamp else None
                     prior = prior_by_rank.get(rank_val)
                     if prior is not None:
                         rec_key = f"{code}:{rd}:{rank_val}"
@@ -1977,7 +1776,6 @@ class Database:
                         first_seen = prior.get("first_seen_at") if prior.get("first_seen_at") is not None else exp_fs
                         last_rev = now_iso if row_revised else prior.get("last_revised_at")
                     else:
-                        can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
                         first_seen = exp_fs or (now_iso if can_stamp else None)
                         last_rev = None
                     params.append(
@@ -2129,7 +1927,7 @@ class Database:
         if not items:
             return 0
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2149,15 +1947,15 @@ class Database:
                 code = str(it["code"])
                 rd = str(it["report_date"])
                 pub = str(it.get("published_at") or _statutory_published_at(rd))
-                exp_fs = str(it.get("first_seen_at") or "").strip() or None
                 inst_inc = int(it["inst_includes_internal"]) if it.get("inst_includes_internal") is not None else -1
                 rec_ok = int(it.get("reconciled_ok", -1))
                 ex = existing_map.get((code, rd))
                 pub_src = str(it.get("pub_date_source") or "statutory_fallback")
                 if ex and ex.get("pub_date_source") == "jjgg_exact" and pub_src == "statutory_fallback":
                     pub, pub_src = ex["published_at"], "jjgg_exact"
+                can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                exp_fs = (str(it.get("first_seen_at") or "").strip() or None) if can_stamp else None
                 if ex is None:
-                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
                     fs_val = exp_fs or (now_iso if can_stamp else None)
                     rev_val = None
                 else:
@@ -2327,226 +2125,7 @@ class Database:
         with self.connect() as conn:
             return [dict(r) for r in conn.execute(query, params).fetchall()]
 
-    # ---------- Notifications Outbox & History ----------
-    def claim_notification_channel(
-        self,
-        dedup_key: str,
-        channel: str,
-        trade_date: str,
-        stage: str,
-        title: str,
-        body: str,
-        stale_seconds: int = 300,
-    ) -> bool:
-        """保留原布尔契约，新调用方使用 claim_notification_attempt 绑定回执。"""
-        return self.claim_notification_attempt(
-            dedup_key, channel, trade_date, stage, title, body, stale_seconds
-        ) is not None
-
-    def claim_notification_attempt(
-        self,
-        dedup_key: str,
-        channel: str,
-        trade_date: str,
-        stage: str,
-        title: str,
-        body: str,
-        stale_seconds: int = 300,
-    ) -> int | None:
-        """
-        原子认领单通道发送权（跨进程+并发安全）：
-        - 若该 (dedup_key, channel) 已 status='sent'，返回 None（绝不重复发）；
-        - 若正在发送且未超过 stale_seconds，返回 None（防并发双发）；
-        - 若尚未发送或上次 failed，认领并标记 status='sending'，允许重试！
-        """
-        with self.connect(immediate=True) as conn:
-            now_dt = datetime.now()
-            now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-            row = conn.execute(
-                "SELECT status, attempts, claimed_at FROM notification_outbox WHERE dedup_key = ? AND channel = ?",
-                (dedup_key, channel),
-            ).fetchone()
-            if row is not None:
-                st = row["status"]
-                if st == "sent":
-                    return None
-                if st == "sending":
-                    c_dt = _parse_dt(row["claimed_at"])
-                    if c_dt is not None and (now_dt - c_dt).total_seconds() < stale_seconds:
-                        return None
-                attempts = int(row["attempts"] or 0) + 1
-                conn.execute(
-                    """
-                    UPDATE notification_outbox
-                    SET status = 'sending', attempts = ?, claimed_at = ?, updated_at = ?,
-                        trade_date = ?, stage = ?, title = ?, body = ?
-                    WHERE dedup_key = ? AND channel = ?
-                    """,
-                    (attempts, now_s, now_s, trade_date, stage, title, body, dedup_key, channel),
-                )
-                return attempts
-
-            conn.execute(
-                """
-                INSERT INTO notification_outbox (
-                    dedup_key, channel, trade_date, stage, title, body,
-                    status, attempts, last_error, claimed_at, sent_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'sending', 1, '', ?, NULL, ?)
-                """,
-                (dedup_key, channel, trade_date, stage, title, body, now_s, now_s),
-            )
-            return 1
-
-    def complete_notification_channel(
-        self,
-        dedup_key: str,
-        channel: str,
-        ok: bool,
-        error: str = "",
-        trade_date: str = "",
-        stage: str = "",
-        title: str = "",
-        body: str = "",
-        *,
-        attempt: int | None = None,
-    ) -> None:
-        now_s = _now_str()
-        with self.connect(immediate=True) as conn:
-            claim = conn.execute(
-                "SELECT status, attempts FROM notification_outbox WHERE dedup_key = ? AND channel = ?",
-                (dedup_key, channel),
-            ).fetchone()
-            # 发送超时后另一进程可能已取得新一轮发送权，旧回调绝不能推进或回退新状态。
-            if claim is None or claim["status"] != "sending":
-                return
-            if attempt is not None and claim["attempts"] != attempt:
-                return
-            if ok:
-                conn.execute(
-                    """
-                    UPDATE notification_outbox
-                    SET status = 'sent', last_error = '', sent_at = ?, updated_at = ?
-                    WHERE dedup_key = ? AND channel = ?
-                    """,
-                    (now_s, now_s, dedup_key, channel),
-                )
-                # 同步维护 notifications_sent 汇总（仅记录真正送达成功的通道）
-                sent_rows = conn.execute(
-                    "SELECT channel FROM notification_outbox WHERE dedup_key = ? AND status = 'sent' ORDER BY channel",
-                    (dedup_key,),
-                ).fetchall()
-                ok_channels = [r["channel"] for r in sent_rows]
-                conn.execute(
-                    """
-                    INSERT INTO notifications_sent (dedup_key, trade_date, stage, title, body, channels_json, sent_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(dedup_key) DO UPDATE SET
-                        title = COALESCE(NULLIF(excluded.title, ''), notifications_sent.title),
-                        body = COALESCE(NULLIF(excluded.body, ''), notifications_sent.body),
-                        channels_json = excluded.channels_json,
-                        sent_at = excluded.sent_at
-                    """,
-                    (
-                        dedup_key,
-                        trade_date,
-                        stage,
-                        title,
-                        body,
-                        json.dumps(ok_channels, ensure_ascii=False),
-                        now_s,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE notification_outbox
-                    SET status = 'failed', last_error = ?, updated_at = ?
-                    WHERE dedup_key = ? AND channel = ?
-                    """,
-                    ((error or "unknown error")[:300], now_s, dedup_key, channel),
-                )
-
-    def is_channel_sent(self, dedup_key: str, channel: str) -> bool:
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM notification_outbox WHERE dedup_key = ? AND channel = ? AND status = 'sent'",
-                (dedup_key, channel),
-            ).fetchone()
-            return row is not None
-
-    def is_notified(self, dedup_key: str) -> bool:
-        """兼容接口：仅当至少有一个通道真正成功送达时才视为已通知."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT channels_json FROM notifications_sent WHERE dedup_key = ?", (dedup_key,)
-            ).fetchone()
-            if not row:
-                return False
-            try:
-                chs = json.loads(row["channels_json"] or "[]")
-                return len(chs) > 0
-            except Exception:
-                return False
-
-    def record_notification(
-        self, dedup_key: str, trade_date: str, stage: str, title: str, body: str, channels: list[str]
-    ) -> None:
-        if not channels:
-            return
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO notifications_sent (
-                    dedup_key, trade_date, stage, title, body, channels_json, sent_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (dedup_key, trade_date, stage, title, body, json.dumps(channels, ensure_ascii=False), _now_str()),
-            )
-
-    def get_recent_notifications(self, limit: int = 30) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM notifications_sent ORDER BY sent_at DESC LIMIT ?", (limit,)
-            ).fetchall()
-            result = []
-            for r in rows:
-                d = dict(r)
-                try:
-                    d["channels"] = json.loads(d.pop("channels_json") or "[]")
-                except Exception:
-                    d["channels"] = []
-                # 附带失败/待重试通道状态
-                failed_rows = conn.execute(
-                    "SELECT channel, last_error, attempts FROM notification_outbox WHERE dedup_key = ? AND status = 'failed'",
-                    (d["dedup_key"],),
-                ).fetchall()
-                d["failed_channels"] = [dict(fr) for fr in failed_rows]
-                result.append(d)
-            return result
-
-    def start_sync_run(self, run_type: str, message: str = "") -> int:
-        with self.connect() as conn:
-            cur = conn.execute(
-                "INSERT INTO sync_runs (run_type, started_at, status, message) VALUES (?, ?, 'running', ?)",
-                (run_type, _now_str(), message),
-            )
-            return int(cur.lastrowid)
-
-    def finish_sync_run(self, run_id: int, status: str, message: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                "UPDATE sync_runs SET finished_at = ?, status = ?, message = ? WHERE id = ?",
-                (_now_str(), status, message, run_id),
-            )
-
-    def get_recent_sync_runs(self, limit: int = 15) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
-            return [dict(r) for r in rows]
-
-    # ---------- B2 Snapshot Signatures & B3 Failed Outbox Scan ----------
+    # ---------- B2 Snapshot Signatures ----------
     def get_holdings_raw_signatures(self) -> dict[tuple[str, str], str]:
         """按 (code, report_date) 返回规范内容哈希，供 B2 精准检测单基金补齐或同期修订."""
         rows = self.get_all_holdings_raw()
@@ -2591,26 +2170,12 @@ class Database:
             sigs[key] = hashlib.sha256(raw).hexdigest()
         return sigs
 
-    def get_failed_outbox_entries(self, stage: str, since_date: str) -> list[dict[str, Any]]:
-        """查询近 window 内指定阶段（如 ANNOUNCEMENT）失败待重试的 Outbox 记录（B3）."""
-        with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT dedup_key, channel, trade_date, stage, title, body, attempts, last_error
-                FROM notification_outbox
-                WHERE stage = ? AND status = 'failed' AND trade_date >= ?
-                ORDER BY trade_date DESC, dedup_key ASC
-                """,
-                (stage, since_date),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
     # ---------- Gross Flows (eastmoney_gmbd) ----------
     def upsert_gross_flows(self, items: list[dict[str, Any]]) -> int:
         if not items:
             return 0
         now = _now_str()
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2632,15 +2197,15 @@ class Database:
                 fallback_pubs = {stat_pub, _statutory_published_at(rd)}
                 raw_pub = str(it.get("published_at") or "").strip()
                 pub = raw_pub or stat_pub
-                exp_fs = str(it.get("first_seen_at") or "").strip() or None
                 ex = existing_map.get((code, rd))
                 if ex is not None:
                     ex_pub = str(ex.get("published_at") or "").strip()
                     # 零 Schema 改动保护：已有非兜底精确披露日不被法定截止日覆写（防 JJGG 限频降级刷伪修订并打断季末复核）
                     if ex_pub and ex_pub not in fallback_pubs and (not raw_pub or raw_pub in fallback_pubs):
                         pub = ex_pub
+                can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                exp_fs = (str(it.get("first_seen_at") or "").strip() or None) if can_stamp else None
                 if ex is None:
-                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
                     fs_val = exp_fs or (now_iso if can_stamp else None)
                     rev_val = None
                 else:
@@ -2756,7 +2321,7 @@ class Database:
         if not dates_in:
             return 0
         min_d, max_d = min(dates_in), max(dates_in)
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2779,8 +2344,8 @@ class Database:
                 share_source = resolve_share_source(ex or {}, r)
                 inc_fhsp = r.get("fhsp") if "fhsp" in r else None
                 eff_fhsp = _merge_fhsp_value(ex.get("fhsp") if ex else None, inc_fhsp)
-                exp_fs = str(r.get("first_seen_at") or "").strip() or None
                 can_stamp = self._should_stamp_first_seen(conn, td, now_iso, cutover)
+                exp_fs = (str(r.get("first_seen_at") or "").strip() or None) if can_stamp else None
                 if ex is None:
                     fs_val = exp_fs or (now_iso if can_stamp else None)
                     rev_val = None
@@ -2881,7 +2446,7 @@ class Database:
         if not dates_in:
             return 0
         min_d, max_d = min(dates_in), max(dates_in)
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             existing_map: dict[tuple[str, str], dict[str, Any]] = {}
             for er in conn.execute(
@@ -2976,12 +2541,15 @@ class Database:
             return [dict(r) for r in conn.execute(query, params).fetchall()]
 
     # ---------- Auxiliary Events (JJGG Halt/Split, Exact Pub Dates, Feeder Quarterly, Out-of-Pool Radar) ----------
-    def upsert_aux_events(self, items: list[dict[str, Any]]) -> int:
+    def upsert_aux_events(
+        self, items: list[dict[str, Any]], *, connection: sqlite3.Connection | None = None,
+    ) -> int:
+        """可加入调用方的 BEGIN IMMEDIATE，使离线替换、修订记录和失效清理原子提交。"""
         if not items:
             return 0
         now = _now_str()
         ev_ids = [str(it["event_id"]) for it in items if it.get("event_id")]
-        with self.connect(immediate=True) as conn:
+        with self._write(connection) as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             existing_map: dict[str, dict[str, Any]] = {}
@@ -2991,7 +2559,7 @@ class Database:
                     chunk = ev_ids[idx : idx + 500]
                     ph = ",".join("?" for _ in chunk)
                     for er in conn.execute(
-                        f"SELECT event_id, event_date, published_at, payload_json, first_seen_at, last_revised_at FROM etf_aux_events WHERE event_id IN ({ph})",
+                        f"SELECT event_id, event_type, code, source, event_date, published_at, payload_json, first_seen_at, last_revised_at FROM etf_aux_events WHERE event_id IN ({ph})",
                         chunk,
                     ).fetchall():
                         existing_map[er["event_id"]] = dict(er)
@@ -3007,15 +2575,20 @@ class Database:
                     if isinstance(it.get("payload_json"), str)
                     else json.dumps(it.get("payload") or {}, ensure_ascii=False)
                 )
-                exp_fs = str(it.get("first_seen_at") or "").strip() or None
                 ex = existing_map.get(eid)
+                can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
+                if it["event_type"] in ("NORTHBOUND_QUARTERLY", "FEEDER_QUARTERLY"):
+                    can_stamp = can_stamp and self._should_stamp_first_seen(conn, ed, now_iso, cutover)
+                exp_fs = (str(it.get("first_seen_at") or "").strip() or None) if can_stamp else None
                 if ex is None:
-                    can_stamp = self._should_stamp_first_seen(conn, pub, now_iso, cutover)
                     fs_val = exp_fs or (now_iso if can_stamp else None)
                     rev_val = None
                 else:
                     row_revised = False
                     for fname, old_v, new_v in (
+                        ("event_type", ex.get("event_type"), str(it["event_type"])),
+                        ("code", ex.get("code"), str(it.get("code") or "")),
+                        ("source", ex.get("source"), str(it.get("source") or "")),
                         ("event_date", ex.get("event_date"), ed),
                         ("published_at", ex.get("published_at"), pub),
                         ("payload_json", ex.get("payload_json"), p_json),
@@ -3038,6 +2611,9 @@ class Database:
 
                 existing_map[eid] = {
                     "event_id": eid,
+                    "event_type": str(it["event_type"]),
+                    "code": str(it.get("code") or ""),
+                    "source": str(it.get("source") or ""),
                     "event_date": ed,
                     "published_at": pub,
                     "payload_json": p_json,
@@ -3132,7 +2708,7 @@ class Database:
         if not entries:
             return 0
         inserted = 0
-        with self.connect(immediate=True) as conn:
+        with self._write() as conn:
             now_iso = _now_bj_iso()
             self._require_sync_lease(conn, lease_owner_id)
             cutover = self._get_provenance_cutover_in_conn(conn)

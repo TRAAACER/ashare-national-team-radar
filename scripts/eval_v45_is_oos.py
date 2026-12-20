@@ -2,8 +2,7 @@
 GJDJK v4.5.0 M1 严格时间切分（IS <=2024 / OOS 2025 / OOS 2026）改动前后隔离对比评估脚本：
   - 全程只读 data/gjdjk.db 与 data/backtest_5y.db，在 tempfile.TemporaryDirectory() 隔离副本上运行真实引擎；
   - Snapshot 1 (before_v4.4.0) 通过 `git archive --format=tar <pre-M1 ref> src config` 在隔离临时目录中
-    提取 M1 改前代码（8a26565 / HEAD）并于独立 Python 子进程重算，确保脚本在 data/gjdjk.db 升级至 v4.5.0 后
-    仍具备 100% 幂等性与可复现性；
+    提取 M1 改前代码（固定 v4.4.0 提交 8a26565）并于独立 Python 子进程重算。缺失该对象时停止评估。
   - 对比 Before (pre-M1 v4.4.0) 与 After (v4.5 F1-F5 修复版) 及 v4_locked 的 IS/OOS 指标、
     季频实名归属链精确率、零动作季误报、2026-06-30 cyrjg 约束、Lamp 5 一致性、守恒零违约与关键历史案例。
 """
@@ -396,7 +395,7 @@ def _evaluate_model_snapshot(
     }
 
 
-PRE_M1_COMMIT = "8a26565"
+PRE_M1_COMMIT = "8a26565dde4b88ff5111b5bac6de1fa1163e6e4b"
 
 
 def _copy_sqlite_readonly(src: Path, dst: Path) -> None:
@@ -413,16 +412,24 @@ def _copy_sqlite_readonly(src: Path, dst: Path) -> None:
 
 
 def _resolve_baseline_git_ref() -> str:
-    """Resolve the pre-M1 v4.4.0 commit (prefer 8a26565, fallback to HEAD)."""
-    chk = subprocess.run(
-        ["git", "cat-file", "-e", f"{PRE_M1_COMMIT}^{{commit}}"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-    )
-    if chk.returncode == 0:
-        return PRE_M1_COMMIT
-    return "HEAD"
+    """必须实际拥有 v4.4.0 提交。浅克隆的 HEAD 无法替代历史比较组。"""
+    try:
+        chk = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-t", PRE_M1_COMMIT],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise RuntimeError("重建 v4.4.0 基线需要可执行的 Git 和完整项目历史") from exc
+    if chk.returncode != 0 or chk.stdout.strip() != "commit":
+        raise RuntimeError(
+            f"缺少 v4.4.0 基线提交 {PRE_M1_COMMIT}，请在含该提交的完整仓库中重试。"
+            "浅克隆请先补齐历史，单独的源码 ZIP 无法重建对照组。"
+        )
+    return PRE_M1_COMMIT
 
 
 def _reconstruct_before_v440_snapshot(before_db: Path, scratch_dir: Path) -> None:
@@ -431,7 +438,7 @@ def _reconstruct_before_v440_snapshot(before_db: Path, scratch_dir: Path) -> Non
     head_dir = scratch_dir / "head_v440"
     head_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["git", "archive", "--format=tar", git_ref, "src", "config"],
+        ["git", "--no-replace-objects", "archive", "--format=tar", git_ref, "src", "config"],
         cwd=str(ROOT),
         capture_output=True,
         check=True,
@@ -474,19 +481,35 @@ NationalTeamAnalyzer(db).recompute_all(min_log_date="2021-10-11", enable_wave_re
     )
 
 
+def _eligible_nt_rows(chain: pd.DataFrame) -> pd.DataFrame:
+    """仅接受原始身份链构造器产生的明确布尔折算标记，禁止将缺失值当作未折算。"""
+    if chain.empty or "match_status" not in chain:
+        raise ValueError("季度身份链为空或缺少匹配状态")
+    nt = chain.loc[chain["match_status"] == "NT_UNIQUE_MATCH"]
+    flags = nt.get("has_split_in_q")
+    if flags is None or not pd.api.types.is_bool_dtype(flags.dtype) or flags.isna().any():
+        raise ValueError("季度身份链缺少有效的布尔折算标记 has_split_in_q")
+    eligible = nt.loc[~flags].copy()
+    if eligible.empty:
+        raise ValueError("没有可核验的未折算国家队样本")
+    return eligible
+
+
 def main() -> None:
-    chain_df = build_quarterly_identity_chain(BT_DB)
-    nt_chain = chain_df[chain_df["match_status"] == "NT_UNIQUE_MATCH"].copy()
+    if not PROD_DB.is_file():
+        raise FileNotFoundError(f"缺少生产快照，无法核验季内折算 {PROD_DB}")
+    nt_eval = _eligible_nt_rows(build_quarterly_identity_chain(BT_DB))
     q_nt_truth: dict[str, dict[str, Any]] = {}
-    for rd, grp in nt_chain.groupby("report_date"):
-        net_sh = float(grp["net_shares_yi"].sum())
-        q_nt_truth[str(rd)] = {
-            "report_date": str(rd),
-            "net_shares_yi": round(net_sh, 2),
-            "purchase_yi": round(float(grp["purchase_yi"].sum()), 2),
-            "redemption_yi": round(float(grp["redemption_yi"].sum()), 2),
-            "label": "BUY" if net_sh >= 5.0 else ("SELL" if net_sh <= -5.0 else "FLAT"),
-        }
+    if not nt_eval.empty:
+        for rd, grp in nt_eval.groupby("report_date"):
+            net_sh = float(grp["net_shares_yi"].sum())
+            q_nt_truth[str(rd)] = {
+                "report_date": str(rd),
+                "net_shares_yi": round(net_sh, 2),
+                "purchase_yi": round(float(grp["purchase_yi"].sum()), 2),
+                "redemption_yi": round(float(grp["redemption_yi"].sum()), 2),
+                "label": "BUY" if net_sh >= 5.0 else ("SELL" if net_sh <= -5.0 else "FLAT"),
+            }
     strict_zero_qs = {
         rd
         for rd, info in q_nt_truth.items()
@@ -536,6 +559,7 @@ def main() -> None:
         corr_vs_before = round(float(s_bef.corr(s_aft2)), 5)
 
     out = {
+        "baseline_git_commit": PRE_M1_COMMIT,
         "corr_v45_vs_v4_locked_post_202204": corr_vs_v4_locked,
         "corr_v45_vs_before_v440_post_202204": corr_vs_before,
         "before": before_res,

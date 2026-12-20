@@ -257,6 +257,7 @@ def initialize_schema(
             sent_at TEXT
         );
 
+        CREATE INDEX IF NOT EXISTS idx_notifications_recent ON notifications_sent(sent_at DESC, dedup_key);
         CREATE TABLE IF NOT EXISTS notification_outbox (
             dedup_key TEXT NOT NULL,
             channel TEXT NOT NULL,
@@ -643,10 +644,14 @@ def initialize_schema(
         (_now_str(),),
     )
 
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_retry ON notification_outbox(stage, status, trade_date DESC)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_running ON sync_runs(status) WHERE status = 'running'")
     # 把旧库 notifications_sent 中已成功送达的记录幂等迁移至 notification_outbox，防止升级后重复弹窗
     sent_rows = conn.execute(
         "SELECT dedup_key, trade_date, stage, title, body, channels_json, sent_at FROM notifications_sent"
-    ).fetchall()
+    )
     valid_channels = {"win_toast", "feishu", "wecom", "personal_wechat", "custom_webhook"}
     for sr in sent_rows:
         try:
@@ -656,7 +661,7 @@ def initialize_schema(
         if not isinstance(chs, list):
             continue
         for ch in chs:
-            if ch in valid_channels:
+            if isinstance(ch, str) and ch in valid_channels:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO notification_outbox (

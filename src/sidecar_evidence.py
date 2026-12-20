@@ -977,6 +977,9 @@ def _index_pit_holdings_rows(
                 "avail_d": avail_d,
                 "stat_switch": stat_switch,
                 "h_yi": sh_raw / 1e8,
+                "holder_name": str(hr.get("holder_name") or "").strip(),
+                "entity_tier": tier,
+                "entity_label": str(hr.get("entity_label") or "").strip(),
                 "first_seen_dt": first_seen,
                 "last_revised_dt": revised,
                 "invalid_stamp": invalid_stamp,
@@ -1017,6 +1020,8 @@ def _resolve_pit_anchor_for_date(
                 "pub": row["pub"],
                 "avail_d": row["avail_d"],
                 "h_yi": 0.0,
+                "by_tier": defaultdict(float),
+                "by_holder": {},
                 "ts_list": [],
                 "rev_list": [],
                 "last_missing_pub": "",
@@ -1028,6 +1033,19 @@ def _resolve_pit_anchor_for_date(
         if row["avail_d"] > slot["avail_d"]:
             slot["avail_d"] = row["avail_d"]
         slot["h_yi"] += row["h_yi"]
+        tier_k = str(row.get("entity_tier") or "")
+        if tier_k:
+            slot["by_tier"][tier_k] += row["h_yi"]
+        h_name = str(row.get("holder_name") or "").strip() or str(row.get("entity_label") or tier_k or "UNKNOWN")
+        h_slot = slot["by_holder"].get(h_name)
+        if h_slot is None:
+            slot["by_holder"][h_name] = {
+                "h_yi": row["h_yi"],
+                "entity_tier": tier_k,
+                "entity_label": str(row.get("entity_label") or ""),
+            }
+        else:
+            h_slot["h_yi"] += row["h_yi"]
         if row["first_seen_dt"] is not None:
             slot["ts_list"].append(row["first_seen_dt"])
         else:
@@ -1456,6 +1474,21 @@ def compute_reduction_lower_bound_series(
     return results
 
 
+def _extract_aux_payload(row: dict[str, Any]) -> dict[str, Any]:
+    p = row.get("payload")
+    if isinstance(p, dict):
+        return p
+    raw = row.get("payload_json")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
 def compute_reduction_bound_post_review(
     *,
     etf_daily_rows: list[dict[str, Any]],
@@ -1463,19 +1496,29 @@ def compute_reduction_bound_post_review(
     gross_flows_rows: list[dict[str, Any]],
     holder_structure_rows: list[dict[str, Any]],
     report_pub_events: list[dict[str, Any]],
+    feeder_quarterly_rows: list[dict[str, Any]] | None = None,
+    northbound_rows: list[dict[str, Any]] | None = None,
     etf_meta: dict[str, dict[str, Any]] | None = None,
     trading_calendar: list[str] | None = None,
     asof: datetime | None = None,
     provenance_cutover_date: str | None = None,
 ) -> list[dict[str, Any]]:
     """
-    披露后季末总量（gmbd）、中报非个人宽上界（cyrjg）与经核验联接剔除后的直接机构上界（database_guard）事后复核
+    披露后季末总量（gmbd）、直接联接+北向收紧（target_etf_quarterly + NORTHBOUND_QUARTERLY）、
+    中报非个人宽上界（cyrjg）与经核验联接剔除后的直接机构上界（database_guard）事后复核
     （仅供 /api/holdings 展示，绝不回灌日频）：
       - 与 B2 共享同一套预期上市池、PIT 锚点过滤聚合与独立 A 股交易日历路径核验；
-      - 宽上界 struct_inst_lb_yi 保持 max((S+0.01)*min(100,100-indiv_pct+0.02)/100, wide_inst_yi+0.01)；
-      - 直接机构上界 struct_direct_lb_yi 仅对 reconciled_ok == 1 且在 watchlist.yaml 显式标注 feeder_verified=true
-        的 ETF 采用 GPT database_guard 公式 (S+0.01)*min(100,100-indiv_pct-internal_pct+0.02)/100，其余保守回退宽上界。
+      - 严格保留原有 report_net_lb_yi、struct_inst_lb_yi 与 struct_direct_lb_yi 口径不变；
+      - direct_feeder_hk_lb_yi 仅采纳 source == 'target_etf_quarterly' 的守恒精确联接份额（严禁消费 feeder_cnotice_dedup 金额行）
+        与经去重核验的北向季度名义持有（U_direct_hk = S_report + 0.01 - F_direct - HK；若出现 F_direct + HK > S_report + 0.01
+        的物理不可能事件则 fail-closed 回退 U_rep 并记录 direct_feeder_hk_anomalies，绝不截断为 0 伪造满额减持）；
+      - 当同季存在 cyrjg 中报/年报结构上界时，保守合并上界取 U_final = min(U_struct_direct, U_direct_hk)
+        （严禁对联接重复扣减，亦不在 U_struct_direct 上叠加扣减 HK）；
+      - 仅在 API 载荷附带分主体/分层最坏情形拆解 entity_breakdown（标注 non_additive=True）。
     """
+    from src.disclosure_checks import direct_shares, nominee_shares, valid_quarter
+    from src.fetchers.northbound import northbound_published_date
+
     meta_map = _resolve_b2_etf_meta(etf_meta)
     cutover = str(provenance_cutover_date or PROVENANCE_CUTOVER_DATE)[:10]
     cal = _CalendarAdapter(trading_calendar)
@@ -1499,38 +1542,53 @@ def compute_reduction_bound_post_review(
 
     def report_ready(row: dict[str, Any], period: str, pub: str) -> str | None:
         """精确公告日、实际到达、最后修订三重门控，显式 asof 精确到时刻。"""
-        if not period < pub or not _parse_bj_dt(period):
+        raw_pub = str(row.get("published_at") or "").strip()
+        pub_dt = _parse_bj_dt(raw_pub)
+        if (not valid_quarter(period, pub) or not pub_dt or pub_dt.date().isoformat() != pub
+                or (len(raw_pub) > 10 and raw_pub[10] not in " T")):
             return None
+        # 季报公告仅精确到日，维持原次交易日门控。旧库北向披露日可能误按 A 股日历提前。
+        if row.get("source") == "sse_hkex_northbound":
+            if period not in northbound_dates:
+                northbound_dates[period] = northbound_published_date(period)
+            pub = max(pub, northbound_dates[period])
         earliest = _pit_available_date(pub, cal)
         if not earliest or (pub >= cutover and not row.get("first_seen_at")):
             return None
+        previous = pub_dt
         for field in ("first_seen_at", "last_revised_at"):
             value = row.get(field)
-            if value:
+            if value is not None:
                 dt = _parse_bj_dt(value)
                 available = _pit_available_date(value, cal)
-                if not dt or not available or (asof_bj and dt > asof_bj):
+                stamp = str(value).strip()
+                if (not dt or len(stamp) < 16 or stamp[10] not in " T" or not available or dt < previous
+                        or dt.date().isoformat() < pub or (asof_bj and dt > asof_bj)):
                     return None
                 earliest = max(earliest, available)
+                previous = dt
         return earliest if earliest <= asof_date_limit else None
 
+    northbound_dates: dict[str, str] = {}
     # 季报事件自身也是必要输入，不能只看 gmbd 的首见时刻。
     q_event_keys: dict[tuple[str, str, str], str] = {}
     for ev in report_pub_events:
-        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-        if payload.get("report_kind") != "quarter":
+        payload = _extract_aux_payload(ev)
+        if payload.get("report_kind") != "quarter" or ev.get("event_type", "REPORT_PUB") != "REPORT_PUB":
             continue
         c = str(ev.get("code") or "")
-        q_d = str(ev.get("event_date") or "")[:10]
+        q_d = str(ev.get("event_date") or "")
         pub = str(ev.get("published_at") or "")[:10]
         available = report_ready(ev, q_d, pub)
-        if c and available:
-            q_event_keys[(c, q_d, pub)] = available
+        if (c and available and payload.get("report_date", q_d) == q_d
+                and payload.get("pub_date", pub) == pub):
+            key = (c, q_d, pub)
+            q_event_keys[key] = max(available, q_event_keys.get(key, ""))
 
     gr_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for g in gross_flows_rows:
         c = str(g.get("code") or "")
-        q_d = str(g.get("report_date") or "")[:10]
+        q_d = str(g.get("report_date") or "")
         qpub = str(g.get("published_at") or "")[:10]
         s_rep = _pos_float(g.get("end_shares_yi"))
         if not c or len(q_d) != 10 or len(qpub) != 10 or s_rep is None:
@@ -1553,11 +1611,48 @@ def compute_reduction_bound_post_review(
             }
         )
 
+    def verified_positions(
+        rows: list[dict[str, Any]], *, feeder: bool
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        # 同份披露可能变更行号、公告编号或包含重复行。除非能证明是不同持有人，
+        # 同一 ETF 同季同口径最多扣一次；数值冲突、撤销或校验不全时隔离该口径。
+        kind = "FEEDER_QUARTERLY" if feeder else "NORTHBOUND_QUARTERLY"
+        source = "target_etf_quarterly" if feeder else "sse_hkex_northbound"
+        positions: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            if row.get("source") != source or row.get("event_type", kind) != kind:
+                continue
+            c = str(row.get("code") or "")
+            q = str(row.get("event_date") or "")
+            if q not in gr_by_q or c not in meta_map:
+                continue
+            ready = report_ready(row, q, str(row.get("published_at") or "")[:10])
+            if not ready:
+                continue
+            p = _extract_aux_payload(row)
+            if feeder and p.get("invalidated") is True:
+                # 已撤销的旧序号留作审计，不能阻塞更正后的新序号。
+                continue
+            amount = direct_shares(p, c, q) if feeder else nominee_shares(p, c, q)
+            if p.get("report_date", q) != q or p.get("code", c) != c:
+                amount = None
+            total = p.get("report_end_shares") if feeder else None
+            pos = positions.setdefault((q, c), {"shares": amount, "total": total, "avail_d": ready})
+            if amount is None or pos["shares"] != amount or (total and pos["total"] not in (None, total)):
+                pos["shares"] = None
+            if total:
+                pos["total"] = total
+            pos["avail_d"] = max(pos["avail_d"], ready)
+        return {key: slot for key, slot in positions.items() if slot["shares"] is not None}
+
+    feeder_by_qc = verified_positions(feeder_quarterly_rows or [], feeder=True)
+    nb_by_qc = verified_positions(northbound_rows or [], feeder=False)
+
     inst_by_qc: dict[tuple[str, str], dict[str, Any]] = {}
     for s in holder_structure_rows:
         if s.get("pub_date_source") != "jjgg_exact" or s.get("reconciled_ok") not in (1, "1"):
             continue
-        q_d = str(s.get("report_date") or "")[:10]
+        q_d = str(s.get("report_date") or "")
         spub = str(s.get("published_at") or "")[:10]
         c = str(s.get("code") or "")
         if not c or len(q_d) != 10 or len(spub) != 10:
@@ -1596,7 +1691,8 @@ def compute_reduction_bound_post_review(
         r0 = cal.on_or_before(common_r) or ""
 
         q_items = {it["code"]: it for it in gr_by_q[q_d]}
-        if not expected_codes.issubset(set(q_items.keys())):
+        # 明细表本应具有唯一 (code, quarter)。冲突快照不得依赖输入顺序取末行。
+        if len(q_items) != len(gr_by_q[q_d]) or not expected_codes.issubset(q_items):
             continue
 
         h_sum_check = 0.0
@@ -1606,6 +1702,15 @@ def compute_reduction_bound_post_review(
         net_lb_10 = 0.0
         net_report_lb = 0.0
         check_at_dates: list[str] = []
+
+        # 直接联接 + 北向季度名义持有收紧（U_direct_hk = S_report + 0.01 - F_direct - HK，物理矛盾 fail-closed）
+        direct_feeder_covered = 0
+        northbound_covered = 0
+        dhk_lb = 0.0
+        n_dhk_breach = 0
+        n_dhk_ge20 = 0
+        dhk_when_dates: list[str] = []
+        dhk_anomaly_codes: list[str] = []
 
         # 检查是否全部预期上市 ETF 均有中报结构上界
         has_all_struct = all((q_d, c) in inst_by_qc for c in expected_codes)
@@ -1618,6 +1723,23 @@ def compute_reduction_bound_post_review(
         direct_verified_etfs = 0
         direct_fallback_codes: list[str] = []
         struct_when_dates: list[str] = []
+
+        # 当 cyrjg 与直接联接/北向并存时，保守合并上界 U_final = min(U_struct_direct, U_direct_hk)
+        merged_lb = 0.0
+        n_merged_breach = 0
+        n_merged_ge20 = 0
+        merged_when_dates: list[str] = []
+
+        # 用于分主体/分层最坏情形非可加拆解
+        px_by_c: dict[str, float] = {}
+        u_rep_by_c: dict[str, float] = {}
+        u_dhk_by_c: dict[str, float] = {}
+        u_direct_by_c: dict[str, float] = {}
+        u_final_by_c: dict[str, float] = {}
+        tier_h_by_c: dict[tuple[str, str], float] = defaultdict(float)
+        holder_h_by_c: dict[tuple[str, str], float] = defaultdict(float)
+        holder_meta: dict[str, dict[str, str]] = {}
+        seen_tiers: set[str] = set()
 
         for c in sorted(expected_codes):
             rec = day_valid[c]
@@ -1656,6 +1778,22 @@ def compute_reduction_bound_post_review(
                     break
                 chk_d = max(chk_d, ready)
             h_sum_check += h_eff
+            px_by_c[c] = px
+
+            if is_clean and nr is not None:
+                for t_k, t_val in nr.get("by_tier", {}).items():
+                    if t_val > 0.0:
+                        tier_h_by_c[(t_k, c)] += float(t_val)
+                        seen_tiers.add(t_k)
+                for h_name, h_info in nr.get("by_holder", {}).items():
+                    hv = float(h_info.get("h_yi") or 0.0)
+                    if hv > 0.0:
+                        holder_h_by_c[(h_name, c)] += hv
+                        if h_name not in holder_meta:
+                            holder_meta[h_name] = {
+                                "entity_tier": str(h_info.get("entity_tier") or ""),
+                                "entity_label": str(h_info.get("entity_label") or ""),
+                            }
 
             diff_10 = h_eff - s_yi - _pad_shares_yi(s_yi, 10)
             flag_10 = diff_10 > 0.0
@@ -1665,13 +1803,45 @@ def compute_reduction_bound_post_review(
 
             gi = q_items[c]
             check_at_dates.append(chk_d)
-            rep_diff = h_eff - gi["s_report"] - 0.01
+            u_rep = gi["s_report"] + 0.01
+            u_rep_by_c[c] = u_rep
+            rep_diff = h_eff - u_rep
             rep_hit = rep_diff > 0.0
             net_report_lb += rep_diff * px
             if rep_hit:
                 n_report += 1
             if flag_10 and not rep_hit:
                 unsupported_10 += 1
+
+            # 联接 + 北向保守收紧（物理不可能事件 F_direct + HK > S_report + 0.01 严格 fail-closed）
+            f_entry = feeder_by_qc.get((q_d, c))
+            nb_entry = nb_by_qc.get((q_d, c))
+            f_raw = f_entry["shares"] if f_entry else 0
+            hk_raw = nb_entry["shares"] if nb_entry else 0
+            exact_total = f_entry.get("total") if f_entry else None
+            f_yi, hk_yi = f_raw / 1e8, hk_raw / 1e8
+            dhk_chk_c = chk_d
+            # 有同份报告总份额时，不能借 0.01 亿的展示容差掩盖总额越界或错季。
+            if ((f_raw + hk_raw) / 1e8 > u_rep or (exact_total is not None and (
+                    f_raw + hk_raw > exact_total or abs(exact_total / 1e8 - gi["s_report"]) > 0.01 + 1e-12))):
+                dhk_anomaly_codes.append(c)
+                u_dhk = u_rep
+            else:
+                if f_entry is not None and f_yi > 0.0:
+                    direct_feeder_covered += 1
+                    dhk_chk_c = max(dhk_chk_c, f_entry["avail_d"])
+                if nb_entry is not None:
+                    northbound_covered += 1
+                    dhk_chk_c = max(dhk_chk_c, nb_entry["avail_d"])
+                u_dhk = u_rep - f_yi - hk_yi
+            u_dhk_by_c[c] = u_dhk
+            dhk_val = (h_eff - u_dhk) * px
+            dhk_lb += dhk_val
+            if h_eff > u_dhk:
+                n_dhk_breach += 1
+            if dhk_val >= 20.0:
+                n_dhk_ge20 += 1
+            dhk_when_dates.append(dhk_chk_c)
 
             if has_all_struct:
                 st_i = inst_by_qc[(q_d, c)]
@@ -1695,6 +1865,7 @@ def compute_reduction_bound_post_review(
                     upper_direct = upper_wide
                     direct_fallback_codes.append(c)
 
+                u_direct_by_c[c] = upper_direct
                 direct_val = (h_eff - upper_direct) * px
                 if h_eff > upper_direct:
                     n_direct += 1
@@ -1702,10 +1873,82 @@ def compute_reduction_bound_post_review(
                     n_direct_ge20 += 1
                 direct_lb += direct_val
 
-                struct_when_dates.append(max(st_i["struct_avail_d"], chk_d))
+                st_chk_c = max(st_i["struct_avail_d"], chk_d)
+                struct_when_dates.append(st_chk_c)
+
+                # 保守合并上界：U_final = min(U_struct_direct, U_direct_hk)，不重复扣联接、不在 cyrjg 上叠加扣 HK
+                u_final = min(upper_direct, u_dhk)
+                u_final_by_c[c] = u_final
+                merged_val = (h_eff - u_final) * px
+                merged_lb += merged_val
+                if h_eff > u_final:
+                    n_merged_breach += 1
+                if merged_val >= 20.0:
+                    n_merged_ge20 += 1
+                merged_when_dates.append(max(st_chk_c, dhk_chk_c))
 
         if len(check_at_dates) != len(expected_codes) or h_sum_check <= 0.0:
             continue
+
+        has_dhk = direct_feeder_covered > 0 or northbound_covered > 0
+        if has_all_struct and has_dhk:
+            bound_basis = "merged_conservative"
+            u_basis_by_c = u_final_by_c
+        elif has_all_struct:
+            bound_basis = "struct_direct"
+            u_basis_by_c = u_direct_by_c
+        elif has_dhk:
+            bound_basis = "direct_feeder_hk"
+            u_basis_by_c = u_dhk_by_c
+        else:
+            bound_basis = "report_total"
+            u_basis_by_c = u_rep_by_c
+
+        tier_order = [t for t in ("A_HUIJIN", "B_POLICY") if t in seen_tiers] + sorted(
+            t for t in seen_tiers if t not in ("A_HUIJIN", "B_POLICY")
+        )
+        by_tier_out: list[dict[str, Any]] = []
+        for t_k in tier_order:
+            t_net = 0.0
+            t_pos = 0.0
+            t_breach = 0
+            for c in sorted(expected_codes):
+                v_c = (tier_h_by_c.get((t_k, c), 0.0) - u_basis_by_c[c]) * px_by_c[c]
+                t_net += v_c
+                if v_c > 0.0:
+                    t_breach += 1
+                    t_pos += v_c
+            by_tier_out.append(
+                {
+                    "entity_tier": t_k,
+                    "net_lb_yi": round(t_net, 2),
+                    "breach_count": t_breach,
+                    "positive_only_lb_yi": round(t_pos, 2),
+                }
+            )
+
+        by_holder_out: list[dict[str, Any]] = []
+        for h_name in sorted(holder_meta.keys()):
+            h_net = 0.0
+            h_pos = 0.0
+            h_breach = 0
+            for c in sorted(expected_codes):
+                v_c = (holder_h_by_c.get((h_name, c), 0.0) - u_basis_by_c[c]) * px_by_c[c]
+                h_net += v_c
+                if v_c > 0.0:
+                    h_breach += 1
+                    h_pos += v_c
+            by_holder_out.append(
+                {
+                    "holder_name": h_name,
+                    "entity_tier": holder_meta[h_name]["entity_tier"],
+                    "entity_label": holder_meta[h_name]["entity_label"],
+                    "net_lb_yi": round(h_net, 2),
+                    "breach_count": h_breach,
+                    "positive_only_lb_yi": round(h_pos, 2),
+                }
+            )
+        by_holder_out.sort(key=lambda x: (-x["net_lb_yi"], x["holder_name"]))
 
         reviews.append(
             {
@@ -1719,6 +1962,13 @@ def compute_reduction_bound_post_review(
                 "unsupported_10": unsupported_10,
                 "daily_net_lb_10_yi": round(net_lb_10, 2),
                 "report_net_lb_yi": round(net_report_lb, 2),
+                "direct_feeder_hk_lb_yi": round(dhk_lb, 2) if has_dhk else None,
+                "direct_feeder_covered_etfs": direct_feeder_covered,
+                "northbound_covered_etfs": northbound_covered,
+                "direct_feeder_hk_breach": n_dhk_breach if has_dhk else None,
+                "direct_feeder_hk_at_least_20yi": n_dhk_ge20 if has_dhk else None,
+                "direct_feeder_hk_checked_at": max(dhk_when_dates) if (has_dhk and dhk_when_dates) else None,
+                "direct_feeder_hk_anomalies": dhk_anomaly_codes,
                 "struct_checked_at": max(struct_when_dates) if (has_all_struct and struct_when_dates) else None,
                 "struct_breach": n_struct if has_all_struct else None,
                 "struct_at_least_20yi": n_struct_ge20 if has_all_struct else None,
@@ -1728,6 +1978,37 @@ def compute_reduction_bound_post_review(
                 "struct_direct_lb_yi": round(direct_lb, 2) if has_all_struct else None,
                 "struct_direct_verified_etfs": direct_verified_etfs if has_all_struct else None,
                 "struct_direct_fallback_codes": direct_fallback_codes if has_all_struct else [],
+                "merged_conservative_lb_yi": (
+                    round(merged_lb, 2)
+                    if (has_all_struct and has_dhk)
+                    else (round(direct_lb, 2) if has_all_struct else (round(dhk_lb, 2) if has_dhk else None))
+                ),
+                "merged_conservative_breach": (
+                    n_merged_breach
+                    if (has_all_struct and has_dhk)
+                    else (n_direct if has_all_struct else (n_dhk_breach if has_dhk else None))
+                ),
+                "merged_conservative_at_least_20yi": (
+                    n_merged_ge20
+                    if (has_all_struct and has_dhk)
+                    else (n_direct_ge20 if has_all_struct else (n_dhk_ge20 if has_dhk else None))
+                ),
+                "merged_conservative_checked_at": (
+                    max(merged_when_dates)
+                    if (has_all_struct and has_dhk and merged_when_dates)
+                    else (
+                        max(struct_when_dates)
+                        if (has_all_struct and struct_when_dates)
+                        else (max(dhk_when_dates) if (has_dhk and dhk_when_dates) else None)
+                    )
+                ),
+                "entity_breakdown": {
+                    "non_additive": True,
+                    "bound_basis": bound_basis,
+                    "note": "分主体/分层最坏情形下界独立按全池上限计算，不可直接相加得到总下界",
+                    "by_tier": by_tier_out,
+                    "by_holder": by_holder_out,
+                },
             }
         )
 

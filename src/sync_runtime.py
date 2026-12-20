@@ -71,6 +71,11 @@ class SyncLease:
                 logger.exception("同步租约心跳失败，停止续约")
                 return
 
+    def _mark_lost(self) -> None:
+        self._lost.set()
+        if self._stop_event is not None:
+            self._stop_event.set()
+
     def check(self) -> None:
         """长抓取返回后主动核对所有者，覆盖休眠唤醒时心跳尚未恢复的窗口。"""
         if self._done.is_set() or (self._stop_event is not None and self._stop_event.is_set()):
@@ -80,9 +85,9 @@ class SyncLease:
                 if self.db.renew_sync_lease(self.owner_id, ttl_seconds=self.ttl):
                     return
             except Exception as exc:
-                self._lost.set()
+                self._mark_lost()
                 raise SyncInterrupted("无法确认同步租约，中止当前任务") from exc
-            self._lost.set()
+            self._mark_lost()
         raise SyncInterrupted("同步租约失效，中止当前任务")
 
     def close(self) -> None:

@@ -53,10 +53,24 @@ async function apiGet(url, { signal, timeoutMs = 60000 } = {}) {
   }
 }
 
-async function apiSend(url, method, body) {
-  return readApiResponse(await fetch(url, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }));
+async function apiSend(url, method, body, { timeoutMs = 120000 } = {}) {
+  // 同步/推送请求可能已经到达本地服务。超时只结束等待，不重复发送。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return await readApiResponse(response);
+  } catch (error) {
+    if (controller.signal.aborted || error instanceof TypeError) {
+      throw new Error("未收到确认，请先核对提交结果，避免重复操作");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }

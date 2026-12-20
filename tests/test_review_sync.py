@@ -146,7 +146,9 @@ def test_maintenance_scope_dates_and_split_quality() -> None:
         )
         assert [task["cycle_id"] for task in tasks] == ["non_integer_split:510500:2027-02-15"]
     schedule = build_upcoming_maintenance_schedule(now_bj=date(2027, 4, 5), holidays_meta={})
-    assert [item["next_date"] for item in schedule] == ["2027-09-01", "2027-12-20", "2028-04-01"]
+    assert [item["next_date"] for item in schedule] == [
+        "2027-07-25", "2027-09-01", "2027-10-30", "2027-12-20", "2028-04-01",
+    ]
     midnight = datetime(2027, 3, 31, 16, tzinfo=timezone.utc)
     assert evaluate_maintenance_tasks(now_bj=midnight, holidays_meta={})[0]["cycle_id"].endswith("-annual")
 

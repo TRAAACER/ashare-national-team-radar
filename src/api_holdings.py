@@ -71,8 +71,9 @@ def build_holdings(
     raw_all = db.get_all_holdings_raw()
     structs = db.get_all_holder_structure()
     gross = db.get_all_gross_flows()
-    feeder_quarterly = db.get_aux_events("FEEDER_QUARTERLY", until_date=cutoff, limit=500)
-    events = db.get_aux_events("REPORT_PUB", until_date=cutoff, limit=5000)
+    feeder_quarterly = db.get_aux_events("FEEDER_QUARTERLY", until_date=cutoff, limit=-1)
+    northbound_quarterly = db.get_aux_events("NORTHBOUND_QUARTERLY", until_date=cutoff, limit=-1)
+    events = db.get_aux_events("REPORT_PUB", until_date=cutoff, limit=-1)
 
     # 兼容旧库未迁移时回退读取 etf_holdings
     if not raw_all:
@@ -101,6 +102,7 @@ def build_holdings(
         structs = _visible_reports(structs, now_bj, cal)
         gross = _visible_reports(gross, now_bj, cal)
         feeder_quarterly = _visible_reports(feeder_quarterly, now_bj, cal)
+        northbound_quarterly = _visible_reports(northbound_quarterly, now_bj, cal)
         events = _visible_reports(events, now_bj, cal)
         inv_latest = db.get_inventory_by_date(latest_log["trade_date"]) if latest_log else {}
     else:
@@ -322,12 +324,25 @@ def build_holdings(
 
     # 精确计算季内日频抵消率 K_c / C = (C - Σmax(D_t, 0)) / C（仅统计季内无折算且连续完备 ETF）
     daily_offset_by_code: dict[str, tuple[float, float]] = {}
+    # 已于稍后修订的记录不能进入历史 K_c 或事后披露核算。K_c 若遇缺口整只跳过，
+    # 避免只删掉一笔正申购、低估季内正流量。两处共用同一份时点数据。
+    daily_rows = db.get_all_etf_daily(end_date=cutoff)
+    unavailable: set[tuple[str, str]] = set()
+    if cutoff:
+        unavailable = {
+            (r["code"], r["trade_date"]) for r in daily_rows if not seen_by(r, now_bj)
+        }
+        daily_rows = [r for r in daily_rows if (r["code"], r["trade_date"]) not in unavailable]
     if gf_latest_period and len(gf_latest_period) == 10:
         yr_s, mm_s = gf_latest_period[:4], gf_latest_period[5:7]
         q_start_mm = {"03": "01", "06": "04", "09": "07", "12": "10"}.get(mm_s)
         if q_start_mm:
             q_start_d = f"{yr_s}-{q_start_mm}-01"
-            q_rows = db.get_all_etf_daily(start_date=q_start_d, end_date=gf_latest_period)
+            hidden_codes = {code for code, day in unavailable if q_start_d <= day <= gf_latest_period}
+            q_rows = (
+                r for r in daily_rows
+                if q_start_d <= r["trade_date"] <= gf_latest_period and r["code"] not in hidden_codes
+            )
             q_by_code: dict[str, list[dict[str, Any]]] = {}
             for qr in q_rows:
                 q_by_code.setdefault(qr["code"], []).append(qr)
@@ -363,11 +378,13 @@ def build_holdings(
     review_error = None
     try:
         reduction_bound_review = compute_reduction_bound_post_review(
-            etf_daily_rows=db.get_all_etf_daily(end_date=cutoff),
+            etf_daily_rows=daily_rows,
             holdings_raw_rows=raw_all,
             gross_flows_rows=gross,
             holder_structure_rows=structs,
             report_pub_events=events,
+            feeder_quarterly_rows=feeder_quarterly,
+            northbound_rows=northbound_quarterly,
             etf_meta=etf_cfg_map,
             asof=now_bj,
             provenance_cutover_date=db.get_provenance_cutover_date(),

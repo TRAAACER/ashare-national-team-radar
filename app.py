@@ -1,7 +1,7 @@
 """
 国家队动向监控 (GJDJK) Win11 零后台常驻主入口。
 
-两种极简生命周期（彻底告别托盘常驻与内存占用）：
+三种极简生命周期（彻底告别托盘常驻与内存占用）：
   1. pythonw.exe app.py                     # 双击快捷方式打开独立浅色桌面窗，点右上角 × 优雅落盘并彻底关闭全部进程！
   2. pythonw.exe app.py --scheduled-check   # 每晚 22:30 官方份额公布后自动巡检（错过关机则下次开机补跑）→ 仅在有核实结论异动或数据源异常时弹大卡片，无事直接退出(0 MB)！
   3. python app.py --sync-only              # 命令行立即执行一次同步检查并退出
@@ -89,7 +89,8 @@ from src.db import Database
 from src.icon_gen import ensure_ico_file
 from src.server import create_app
 from src.sync_service import SyncService
-from src.window import launch_desktop_window
+from src.window import launch_desktop_window, focus_desktop
+from src.desktop_runtime import LOOPBACK, Instance, bind_listener, desktop_instance, drain_service
 
 SHUTDOWN_DRAIN_TIMEOUT_SEC = 18.0
 _SHUTDOWN_TIMED_OUT = False
@@ -115,25 +116,28 @@ def setup_logging() -> None:
     )
 
 
-def _is_already_running(port: int) -> bool:
+def _is_already_running(port: int, *, expected_pid: int | None = None) -> bool:
     try:
         with requests.Session() as s:
             s.trust_env = False
-            r = s.get(f"http://127.0.0.1:{port}/api/status", timeout=1.5, allow_redirects=False)
+            r = s.get(f"http://{LOOPBACK}:{port}/api/status?brief=true", timeout=1.0, allow_redirects=False)
         if r.status_code != 200:
             return False
         data = r.json()
-        return isinstance(data, dict) and data.get("app_id") == "GJDJK"
+        return (isinstance(data, dict) and data.get("app_id") == "GJDJK"
+                and (expected_pid is None or data.get("server_pid") == expected_pid))
     except Exception:
         return False
 
 
-def _wait_for_server(port: int, timeout_sec: float = 10.0) -> bool:
+def _wait_for_server(port: int, timeout_sec: float = 10.0, *, worker: threading.Thread | None = None) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        if _is_already_running(port):
+        if worker is not None and not worker.is_alive():
+            return False
+        if _is_already_running(port, expected_pid=os.getpid()):
             return True
-        time.sleep(0.2)
+        time.sleep(0.1)
     return False
 
 
@@ -143,16 +147,80 @@ def _wait_for_network(max_wait_sec: float = 25.0) -> bool:
 
     deadline = time.monotonic() + max(0.0, max_wait_sec)
     hosts = [("223.5.5.5", 53), ("114.114.114.114", 53), ("hq.sinajs.cn", 80)]
-    while True:
-        for host, port in hosts:
-            try:
-                with socket.create_connection((host, port), timeout=1.5):
-                    return True
-            except OSError:
-                continue
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(1.5)
+    ready = threading.Event()
+
+    def probe() -> None:
+        # socket timeout 不能约束系统 DNS 解析。只在后台执行探测，且每次重试共享截止时间。
+        while True:
+            for addr in hosts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    with socket.create_connection(addr, timeout=min(1.5, remaining)):
+                        ready.set()
+                        return
+                except OSError:
+                    continue
+            time.sleep(min(1.5, max(0.0, deadline - time.monotonic())))
+
+    if max_wait_sec <= 0:
+        return False
+    threading.Thread(target=probe, name="gjdjk-network-probe", daemon=True).start()
+    return ready.wait(max(0.0, deadline - time.monotonic()))
+
+
+def _activate_existing(instance: Instance) -> None:
+    """先验证锁中登记的 PID。首窗尚在初始化时等待其就绪，不创建第二个服务。"""
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        owner = instance.read_owner()
+        if owner is not None and _is_already_running(owner.port, expected_pid=owner.pid):
+            if owner.server_only:
+                launch_desktop_window(f"http://{LOOPBACK}:{owner.port}")
+                return
+            if sys.platform != "win32" or focus_desktop(owner.pid):
+                return
+        time.sleep(0.25)
+    logging.getLogger("gjdjk.app").warning("已有实例未就绪或无法唤回，请检查已打开的窗口")
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, "正在运行中，请切换到已打开的看板。", "国家队动向监控", 0x40)
+
+
+def _run_desktop(instance: Instance, db: Database, service: SyncService, *, server_only: bool) -> None:
+    global _SHUTDOWN_TIMED_OUT
+    logger = logging.getLogger("gjdjk.app")
+    preferred = int(db.get_settings().get("server_port", 18688))
+    with bind_listener(preferred, allow_fallback=not server_only) as listener:
+        port = listener.getsockname()[1]
+        url = f"http://{LOOPBACK}:{port}"
+        logger.info("监听本机地址 %s", url)
+        config = uvicorn.Config(
+            create_app(db, service), host=LOOPBACK, port=port,
+            log_level="warning", log_config=None, access_log=False,
+            proxy_headers=False, timeout_keep_alive=3, timeout_graceful_shutdown=4,
+        )
+        server = uvicorn.Server(config)
+        worker = threading.Thread(
+            target=server.run, kwargs={"sockets": [listener]}, daemon=True, name="gjdjk-http",
+        )
+        worker.start()
+        try:
+            if not _wait_for_server(port, timeout_sec=12.0, worker=worker) or not server.started:
+                logger.error("本机服务未能就绪，端口 %d", port)
+                raise SystemExit(1)
+            instance.publish(port, server_only)
+            service.run_in_background(trigger="open")
+            if server_only:
+                while worker.is_alive():
+                    worker.join(timeout=1.0)
+            else:
+                launch_desktop_window(url, owns_server=True)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            _SHUTDOWN_TIMED_OUT = drain_service(service, server, worker, SHUTDOWN_DRAIN_TIMEOUT_SEC)
 
 
 def main() -> None:
@@ -177,7 +245,7 @@ def main() -> None:
         from src.autostart import normalize_schedule_time, set_autostart
 
         enable_flag = bool(args.enable_schedule)
-        t_str = normalize_schedule_time(args.schedule_time, "22:30")
+        t_str = normalize_schedule_time(args.schedule_time, "")
         ok, msg = set_autostart(enable_flag, schedule_time=t_str)
         if ok:
             try:
@@ -202,14 +270,23 @@ def main() -> None:
     logger = logging.getLogger("gjdjk.app")
     ensure_ico_file()
 
+    # 只串行化桌面与本地 HTTP 服务。计划任务和 CLI 继续走数据库同步租约。
+    if not (args.sync_only or args.scheduled_check or args.boot_check):
+        with desktop_instance(DATA_DIR) as instance:
+            if not instance.owned:
+                if not args.server_only:
+                    _activate_existing(instance)
+                return
+            db = Database()
+            db.mark_stale_sync_runs_interrupted()
+            _run_desktop(instance, db, SyncService(db), server_only=args.server_only)
+        return
+
     db = Database()
     recovered = db.mark_stale_sync_runs_interrupted()
     if recovered:
         logger.info("Recovered %d interrupted sync_runs record(s) from previous exit.", recovered)
 
-    settings = db.get_settings()
-    port = int(settings.get("server_port", 18688))
-    url = f"http://127.0.0.1:{port}"
     sync_service = SyncService(db)
 
     # 模式 A：命令行手动同步
@@ -234,71 +311,6 @@ def main() -> None:
         if res["status"] not in ("ok", "skipped", "busy"):
             raise SystemExit(1)
         return
-
-    # 模式 C：按需打开独立桌面主窗口（关窗即优雅落盘并彻底退出！）
-    if _is_already_running(port):
-        if not args.server_only:
-            launch_desktop_window(url)
-        return
-
-    fastapi_app = create_app(db, sync_service)
-    uv_config = uvicorn.Config(
-        fastapi_app,
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-        log_config=None,
-        access_log=False,
-    )
-    uv_server = uvicorn.Server(uv_config)
-    server_thread = threading.Thread(target=uv_server.run, daemon=True)
-    server_thread.start()
-
-    try:
-        if not _wait_for_server(port, timeout_sec=12.0):
-            logger.error("Local server failed to start on port %d", port)
-            raise SystemExit(1)
-        if not uv_server.started:
-            # 另一实例可能在探活和端口绑定之间抢先启动，当前实例不再重复拉取数据。
-            if not args.server_only:
-                launch_desktop_window(url)
-            return
-        sync_service.run_in_background(trigger="open")
-        if args.server_only:
-            logger.info("Running in --server-only mode at %s", url)
-            while server_thread.is_alive():
-                server_thread.join(timeout=1)
-        else:
-            launch_desktop_window(url, owns_server=True)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        sync_service.request_stop()
-        uv_server.should_exit = True
-        drain_timeout = max(0.0, float(SHUTDOWN_DRAIN_TIMEOUT_SEC))
-        drain_deadline = time.monotonic() + drain_timeout
-        drained = sync_service.wait_idle(timeout=min(3.0, drain_timeout))
-        if not drained:
-            logger.info("正在等待在途网络请求及数据库提交完成（最多 %.0f 秒）", drain_timeout)
-            while True:
-                remaining = drain_deadline - time.monotonic()
-                if remaining <= 0:
-                    logger.warning(
-                        "关停等待在途同步超时（%.0f 秒），强制释放同步租约并关闭本地服务",
-                        drain_timeout,
-                    )
-                    break
-                if sync_service.wait_idle(timeout=min(1.0, remaining)):
-                    drained = True
-                    break
-        if not drained:
-            sync_service.release_lease_on_shutdown_timeout()
-            _SHUTDOWN_TIMED_OUT = True
-        server_thread.join(timeout=5.0)
-        if server_thread.is_alive():
-            logger.warning("本地服务关停超时，仍有客户端连接")
-            uv_server.force_exit = True
-            server_thread.join(timeout=1.0)
 
 
 def _run_entrypoint() -> None:
