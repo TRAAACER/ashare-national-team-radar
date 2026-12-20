@@ -21,7 +21,7 @@ from src.icon_gen import create_app_image
 
 
 USAGE_TXT = """================================================================
-  A股国家队宽基 ETF 动向监控雷达 (GJDJK v4.6.1) · Win11 免安装便携版
+  A股国家队宽基 ETF 动向监控雷达 (GJDJK {version}) · Win11 免安装便携版
 ================================================================
 
 【快速上手】
@@ -181,7 +181,7 @@ def _stage_release(ver: str, stage: Path, pkg_name: str) -> Path:
         '@echo off\r\nstart "" "%~dp0GJDJK.exe" --disable-schedule\r\n',
         encoding="utf-8", newline="",
     )
-    (pkg_dir / "使用说明.txt").write_text(USAGE_TXT, encoding="utf-8")
+    (pkg_dir / "使用说明.txt").write_text(USAGE_TXT.replace("{version}", ver), encoding="utf-8")
 
     # 3. 实机冒烟测试独立 EXE（绝不发坏包！）
     print("[3/4] Running standalone EXE --self-test verification...")
@@ -218,7 +218,7 @@ def _stage_release(ver: str, stage: Path, pkg_name: str) -> Path:
 def build_release(version: str) -> Path:
     ver = version.strip()
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", ver):
-        raise ValueError("Expected a release tag such as v4.6.1")
+        raise ValueError("Expected a release tag such as v4.6.2")
     pkg_name = f"ashare-national-team-radar-{ver}-win64"
     dist_dir = ROOT_DIR / "dist"
     dist_dir.mkdir(exist_ok=True)
@@ -236,6 +236,6 @@ def build_release(version: str) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v4.6.1", help="Release tag version, e.g. v4.6.1")
+    parser.add_argument("--version", default="v4.6.2", help="Release tag version, e.g. v4.6.2")
     args = parser.parse_args()
     build_release(args.version)

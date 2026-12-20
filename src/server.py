@@ -122,7 +122,7 @@ class MaintenanceCompleteRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.6.1")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="4.6.2")
 
     install_http_guards(app)
 

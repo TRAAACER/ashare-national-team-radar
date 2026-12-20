@@ -85,6 +85,8 @@ def test_build_has_hashes_docs_no_data_and_preserves_installed_copy(tree):
         assert "src/fetchers/shares.py" in manifest
         assert archive.stem + "/docs/PROSPECTIVE_EVAL_PROTOCOL.md" in zf.namelist()
         assert archive.stem + "/config/a_share_holidays.yaml" in zf.namelist()
+        usage_txt = zf.read(archive.stem + "/使用说明.txt").decode("utf-8")
+        assert "(GJDJK v4.6.1)" in usage_txt and "{version}" not in usage_txt
 
 
 @pytest.mark.parametrize("failure", ("fail", "omit_js"))
