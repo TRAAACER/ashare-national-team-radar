@@ -260,6 +260,7 @@ def test_feeder_pool_31_and_builder_conservation_ratio_gates() -> None:
         "report_end_shares": 12033000000.0,  # 5412478487/12033000000*100 = 44.98029 -> diff 0.00029 <= 0.01
         "is_feeder": 1,
         "parse_status": "OK",
+        "parse_method": "pdfplumber",
     }
     bad_ratio_row = {**good_row, "seq": 2, "closing_ratio_pct": 45.05}  # diff 0.07 > 0.01 -> MUST skip
     bad_cons_row = {**good_row, "seq": 3, "closing_shares": 5412479999.0}  # conservation diff > 10 -> MUST skip
@@ -367,7 +368,14 @@ def test_post_review_excludes_cnotice_dedup_and_no_cyrjg_double_deduction() -> N
             "event_date": "2026-09-30",
             "published_at": "2026-10-27",
             "source": "target_etf_quarterly",
-            "payload": {"closing_shares": 500000000, "closing_shares_yi": 5.0, "conservation_ok": True},
+            "payload": {
+                "closing_shares": 500000000,
+                "closing_shares_yi": 5.0,
+                "report_end_shares": 3000000000,
+                "closing_ratio_pct": 16.67,
+                "conservation_ok": True,
+                "ratio_check_ok": True,
+            },
         }
     ]
     northbound = [
@@ -453,7 +461,13 @@ def test_post_review_asof_pit_gating_and_non_additive_entity_breakdown() -> None
             "published_at": "2026-10-27",
             "first_seen_at": "2026-10-28T14:30:00+08:00",
             "source": "target_etf_quarterly",
-            "payload": {"closing_shares": 500000000, "conservation_ok": True},
+            "payload": {
+                "closing_shares": 500000000,
+                "report_end_shares": 3000000000,
+                "closing_ratio_pct": 16.67,
+                "conservation_ok": True,
+                "ratio_check_ok": True,
+            },
         }
     ]
     northbound = [
@@ -673,7 +687,13 @@ def test_post_review_fail_closed_on_impossible_deduction_negative_shares_and_str
             "event_date": "2026-09-30",
             "published_at": "2026-10-27",
             "source": "target_etf_quarterly",
-            "payload": {"closing_shares": 3000000000, "conservation_ok": True},
+            "payload": {
+                "closing_shares": 3000000000,
+                "report_end_shares": 4000000000,
+                "closing_ratio_pct": 75.0,
+                "conservation_ok": True,
+                "ratio_check_ok": True,
+            },
         }
     ]
     impossible_nb = [
@@ -820,12 +840,14 @@ def test_feeder_builder_strict_conservation_dup_seq_and_revision_audit(tmp_path:
         {
             "code": "510310", "report_date": "2026-09-30", "published_at": "2026-10-27", "seq": 1,
             "investor_type": "联接A", "opening_shares": 1e8, "purchase_shares": 0.0, "redemption_shares": 0.0,
-            "closing_shares": 1e8, "closing_ratio_pct": 20.0, "is_feeder": 1, "parse_status": "OK",
+            "closing_shares": 1e8, "report_end_shares": 5e8, "closing_ratio_pct": 20.0,
+            "is_feeder": 1, "parse_status": "OK", "parse_method": "pdfplumber",
         },
         {
             "code": "510310", "report_date": "2026-09-30", "published_at": "2026-10-27", "seq": 1,
             "investor_type": "联接B", "opening_shares": 2e8, "purchase_shares": 0.0, "redemption_shares": 0.0,
-            "closing_shares": 2e8, "closing_ratio_pct": 25.0, "is_feeder": 1, "parse_status": "OK",
+            "closing_shares": 2e8, "report_end_shares": 8e8, "closing_ratio_pct": 25.0,
+            "is_feeder": 1, "parse_status": "OK", "parse_method": "pdfplumber",
         },
     ])
     assert [e["event_id"] for e in evs_dup] == [

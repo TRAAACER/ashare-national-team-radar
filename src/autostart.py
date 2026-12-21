@@ -85,10 +85,45 @@ def _remove_legacy_registry_run() -> None:
         pass
 
 
+def _norm_path(raw: Any) -> str:
+    s = str(raw or "").strip().strip('"')
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(str(Path(s).resolve()))
+    except OSError:
+        return os.path.normcase(os.path.normpath(s))
+
+
+def _task_matches_current_install(
+    act_exec: Any,
+    act_args: Any,
+    act_workdir: Any,
+) -> tuple[bool, str]:
+    """核对已注册计划任务的程序、参数与工作目录是否指向当前运行目录，防止便携版换目录升级后仍跑旧版。"""
+    exp_exec, exp_args = _get_launch_exec_and_args()
+    exp_wd = _norm_path(ROOT_DIR)
+    reg_wd_raw = str(act_workdir or "").strip().strip('"')
+    reg_wd = _norm_path(reg_wd_raw)
+    reg_exec = _norm_path(act_exec)
+    if reg_exec != _norm_path(exp_exec):
+        return False, reg_wd_raw
+    if reg_wd and reg_wd != exp_wd:
+        return False, reg_wd_raw
+    if not reg_wd:
+        return False, ""
+    if str(act_args or "").strip().casefold() != exp_args.strip().casefold():
+        return False, reg_wd_raw
+    return True, reg_wd_raw
+
+
 def get_autostart_info() -> dict[str, Any]:
     """查询 Win11 任务计划程序定时巡检状态."""
     if sys.platform != "win32":
-        return {"enabled": False, "schedule_time": "22:30", "mode": "none", "next_run": None, "task_name": TASK_NAME}
+        return {
+            "enabled": False, "schedule_time": "22:30", "mode": "none", "next_run": None,
+            "task_name": TASK_NAME, "matches_current_dir": True, "registered_workdir": "",
+        }
 
     ps = f"""
 $ErrorActionPreference = 'Stop'
@@ -117,6 +152,14 @@ if ($null -eq $t) {{
   if ($info -and $info.NextRunTime -and $info.NextRunTime.Year -gt 2000) {{
     $nextRun = $info.NextRunTime.ToString('yyyy-MM-dd HH:mm')
   }}
+  $actExec = ''
+  $actArgs = ''
+  $actWd = ''
+  if ($t.Actions -and $t.Actions.Count -gt 0) {{
+    $actExec = [string]$t.Actions[0].Execute
+    $actArgs = [string]$t.Actions[0].Arguments
+    $actWd = [string]$t.Actions[0].WorkingDirectory
+  }}
   @{{
     enabled = ($t.State -ne 'Disabled')
     mode = 'task_scheduler'
@@ -124,6 +167,9 @@ if ($null -eq $t) {{
     start_when_available = [bool]$t.Settings.StartWhenAvailable
     next_run = $nextRun
     state = [string]$t.State
+    action_exec = $actExec
+    action_args = $actArgs
+    action_workdir = $actWd
   }} | ConvertTo-Json -Compress
 }}
 """
@@ -133,19 +179,33 @@ if ($null -eq $t) {{
             data = json.loads(res.stdout.strip().splitlines()[-1])
             if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
                 raise ValueError("无效的任务计划状态")
+            mode = data.get("mode", "none")
+            matches_dir = True
+            reg_wd = ""
+            if mode == "task_scheduler" and any(k in data for k in ("action_exec", "action_args", "action_workdir")):
+                matches_dir, reg_wd = _task_matches_current_install(
+                    data.get("action_exec"),
+                    data.get("action_args"),
+                    data.get("action_workdir"),
+                )
             return {
                 "enabled": data["enabled"],
                 "schedule_time": normalize_schedule_time(data.get("schedule_time"), "22:30"),
-                "mode": data.get("mode", "none"),
+                "mode": mode,
                 "start_when_available": bool(data.get("start_when_available", True)),
                 "next_run": data.get("next_run"),
                 "task_name": TASK_NAME,
+                "matches_current_dir": matches_dir,
+                "registered_workdir": reg_wd,
             }
         logger.warning("Query scheduled task exited with status %s", res.returncode)
     except Exception as e:
         logger.warning("Query scheduled task failed: %s", type(e).__name__)
-    return {"enabled": False, "schedule_time": "22:30", "mode": "unavailable",
-            "next_run": None, "task_name": TASK_NAME, "error": "未能读取 Windows 任务计划，请稍后重试"}
+    return {
+        "enabled": False, "schedule_time": "22:30", "mode": "unavailable",
+        "next_run": None, "task_name": TASK_NAME, "matches_current_dir": True,
+        "registered_workdir": "", "error": "未能读取 Windows 任务计划，请稍后重试",
+    }
 
 
 def is_autostart_enabled() -> bool:

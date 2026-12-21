@@ -158,7 +158,8 @@ def test_verified_split_uses_only_official_code_and_quarter():
     from src.disclosure_checks import direct_shares
 
     row = dict(opening_shares=54735310974, purchase_shares=0, redemption_shares=0,
-               closing_shares=27355388757, conservation_ok=True)
+               closing_shares=27355388757, report_end_shares=54710777514,
+               closing_ratio_pct=50.0, conservation_ok=True, ratio_check_ok=True)
     assert direct_shares(row, "510310", "2024-09-30") == row["closing_shares"]
     assert direct_shares(row, "510300", "2024-09-30") is None
     assert direct_shares(row, "510310", "2024-06-30") is None

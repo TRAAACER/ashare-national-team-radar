@@ -271,6 +271,7 @@ def initialize_schema(
             claimed_at TEXT,
             sent_at TEXT,
             updated_at TEXT,
+            meta_json TEXT DEFAULT '{}',
             PRIMARY KEY (dedup_key, channel)
         );
 
@@ -470,6 +471,7 @@ def initialize_schema(
     ensure(conn, "etf_aux_events", "last_revised_at", "TEXT")
     ensure(conn, "control_etf_daily", "first_seen_at", "TEXT")
     ensure(conn, "control_etf_daily", "last_revised_at", "TEXT")
+    ensure(conn, "notification_outbox", "meta_json", "TEXT DEFAULT '{}'")
 
     # v4.6.1 固定前瞻时点分界日（未配置时初始化为 PROVENANCE_CUTOVER_DATE）
     cut_row = conn.execute(

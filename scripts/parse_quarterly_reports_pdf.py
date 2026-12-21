@@ -1287,7 +1287,7 @@ def build_feeder_events_from_rows(
                 or not any(label in name for label in ("联接", "联结"))
                 or not re.fullmatch(r"[0-9]{6}", str(r.get("code") or ""))
                 or not _valid_quarter(r.get("report_date"), r.get("published_at"))
-                or r.get("parse_method", "pdfplumber") != "pdfplumber"):
+                or r.get("parse_method") != "pdfplumber"):
             continue
         if not _share_number(r.get("closing_shares")):
             continue
@@ -1308,8 +1308,8 @@ def build_feeder_events_from_rows(
         s_total = r.get("report_end_shares")
         if s_total is None and quarter_end_shares is not None:
             s_total = quarter_end_shares.get((str(r["code"]), str(r["report_date"])))
-        # 文本回退仅供工作库研究。来自 PDF 的直读必须有同季总份额和有效占比。
-        if not _share_number(pct) or pct > 100 or ("parse_method" in r and s_total is None):
+        # 文本回退仅供工作库研究。来自 PDF 的直读必须具备同季精确总份额和有效占比，缺证一律拒收。
+        if not _share_number(pct) or pct > 100 or s_total is None:
             continue
         if s_total is not None and (not _share_number(s_total) or s_total < cl):
             continue

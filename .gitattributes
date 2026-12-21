@@ -1,0 +1,19 @@
+# Enforce deterministic LF line endings so source_hashes.json / code_hash is
+# identical across local Windows working trees, GitHub source archives, and
+# Windows CI portable Release ZIPs.
+* text=auto eol=lf
+*.bat text eol=crlf
+web/vendor/echarts.min.js binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.zip binary
+*.lnk binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

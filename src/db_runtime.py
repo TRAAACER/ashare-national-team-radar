@@ -597,16 +597,49 @@ class DatabaseRuntime:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def enqueue_notification_outbox(
+        self,
+        dedup_key: str,
+        channels: list[str],
+        trade_date: str,
+        stage: str,
+        title: str,
+        body: str,
+        *,
+        meta: dict[str, Any] | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> int:
+        """与上游业务数据同一事务预写入 pending 待发任务，防止入库后、发送前崩溃导致永久漏发。"""
+        clean_channels = [str(c) for c in channels if c]
+        if not dedup_key or not clean_channels:
+            return 0
+        now_s = _now_str()
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        with self._write(connection) as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO notification_outbox (
+                    dedup_key, channel, trade_date, stage, title, body,
+                    status, attempts, last_error, claimed_at, sent_at, updated_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', NULL, NULL, ?, ?)
+                """,
+                [
+                    (dedup_key, ch, trade_date, stage, title, body, now_s, meta_json)
+                    for ch in clean_channels
+                ],
+            )
+        return len(clean_channels)
+
     def get_failed_outbox_entries(self, stage: str, since_date: str) -> list[dict[str, Any]]:
-        """查询近 window 内指定阶段（如 ANNOUNCEMENT）失败或认领后宕机超时的记录（重试仍须原子认领）."""
+        """查询近 window 内指定阶段（如 ANNOUNCEMENT）待发、失败或认领后宕机超时的记录（重试仍须原子认领）."""
         stale = datetime.now() - timedelta(seconds=self._OUTBOX_STALE_SECONDS)
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT dedup_key, channel, trade_date, stage, title, body, attempts, last_error
+                SELECT dedup_key, channel, trade_date, stage, title, body, attempts, last_error, meta_json
                 FROM notification_outbox
                 WHERE stage = ? AND trade_date >= ?
-                  AND (status = 'failed' OR
+                  AND (status IN ('pending', 'failed') OR
                        (status = 'sending' AND (datetime(claimed_at) IS NULL OR claimed_at <= ?)))
                 ORDER BY trade_date DESC, dedup_key ASC
                 """,

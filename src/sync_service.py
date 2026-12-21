@@ -1135,6 +1135,29 @@ class SyncService(SyncJobs):
                 logger.debug("Official feed %s skipped: %s", fn.__name__, e)
         return out
 
+    @staticmethod
+    def _announcement_batch_dedup_key(ann_ids: list[str]) -> str:
+        clean = sorted({str(a) for a in ann_ids if str(a)})
+        if len(clean) == 1:
+            return f"ann:{clean[0]}"
+        digest = hashlib.sha256("\x1f".join(clean).encode("utf-8")).hexdigest()[:24]
+        return f"ann_batch:{digest}"
+
+    @staticmethod
+    def _extract_outbox_ann_ids(dedup_key: str, meta_json: Any = None) -> list[str]:
+        if isinstance(meta_json, str) and meta_json.strip():
+            try:
+                parsed = json.loads(meta_json)
+                if isinstance(parsed, dict) and isinstance(parsed.get("ann_ids"), list):
+                    ids = [str(x) for x in parsed["ann_ids"] if str(x)]
+                    if ids:
+                        return ids
+            except (TypeError, ValueError):
+                pass
+        if dedup_key.startswith("ann:"):
+            return [dedup_key[4:]]
+        return []
+
     def _sync_announcements(self, settings: dict[str, Any], is_initial: bool) -> list[dict[str, Any]]:
         try:
             merged: dict[str, dict[str, Any]] = {}
@@ -1148,44 +1171,67 @@ class SyncService(SyncJobs):
 
             items = sorted(merged.values(), key=lambda x: x["publish_date"], reverse=True)
             self._checkpoint()
-            newly_inserted = self.db.upsert_announcements(items)
-            if newly_inserted:
-                if is_initial:
-                    self.db.mark_announcements_notified([a["ann_id"] for a in newly_inserted])
-                elif settings.get("notify_announcements", True):
-                    cutoff = (_beijing_now() - timedelta(days=14)).strftime("%Y-%m-%d")
-                    fresh = [
-                        a for a in newly_inserted
-                        if a["publish_date"] >= cutoff and a.get("source") not in ("official_seed", "policy_seed")
-                    ]
-                    old_ids = [
-                        a["ann_id"] for a in newly_inserted
-                        if a["publish_date"] < cutoff or a.get("source") in ("official_seed", "policy_seed")
-                    ]
-                    if old_ids:
-                        self.db.mark_announcements_notified(old_ids)
-                    if fresh:
-                        port = int(settings.get("server_port", 18688))
-                        title = f"【官宣公告】监测到 {len(fresh)} 条国家队相关公告"
-                        lines = [
-                            f"- [{a['publish_date']}][{a.get('event_category', '主体动态')}] {a['matched_keyword']}：{a['title']}"
-                            for a in fresh[:5]
+            pending_delivery: tuple[str, list[str], str, str, str, list[str]] | None = None
+            with self.db.connect(immediate=True) as conn:
+                newly_inserted = self.db.upsert_announcements(items, connection=conn)
+                if newly_inserted:
+                    if is_initial:
+                        self.db.mark_announcements_notified([a["ann_id"] for a in newly_inserted], connection=conn)
+                    elif settings.get("notify_announcements", True):
+                        cutoff = (_beijing_now() - timedelta(days=14)).strftime("%Y-%m-%d")
+                        fresh = [
+                            a for a in newly_inserted
+                            if a["publish_date"] >= cutoff and a.get("source") not in ("official_seed", "policy_seed")
                         ]
-                        body = "\n".join(lines)
-                        ok_ch = self._deliver_via_outbox(
-                            dedup_keys=[(f"ann:{a['ann_id']}", a["publish_date"], "ANNOUNCEMENT") for a in fresh],
-                            title=title,
-                            body=body,
-                            settings=settings,
-                            launch_url=f"http://127.0.0.1:{port}",
-                            extra={
-                                "verdict_code": "ANNOUNCEMENT",
-                                "verdict_label": "官方公告提醒",
-                                "trade_date": fresh[0]["publish_date"],
-                            },
-                        )
-                        if ok_ch:
-                            self.db.mark_announcements_notified([a["ann_id"] for a in fresh])
+                        old_ids = [
+                            a["ann_id"] for a in newly_inserted
+                            if a["publish_date"] < cutoff or a.get("source") in ("official_seed", "policy_seed")
+                        ]
+                        if old_ids:
+                            self.db.mark_announcements_notified(old_ids, connection=conn)
+                        if fresh:
+                            enabled = get_enabled_channels(settings)
+                            if enabled:
+                                title = f"【官宣公告】监测到 {len(fresh)} 条国家队相关公告"
+                                lines = [
+                                    f"- [{a['publish_date']}][{a.get('event_category', '主体动态')}] {a['matched_keyword']}：{a['title']}"
+                                    for a in fresh[:5]
+                                ]
+                                body = "\n".join(lines)
+                                ann_ids = [str(a["ann_id"]) for a in fresh]
+                                batch_dk = self._announcement_batch_dedup_key(ann_ids)
+                                trade_date = fresh[0]["publish_date"]
+                                # 公告入库与批次 Outbox 待发任务在同一事务原子提交，防止中断漏发或重试拆成多条重复摘要。
+                                self.db.enqueue_notification_outbox(
+                                    dedup_key=batch_dk,
+                                    channels=enabled,
+                                    trade_date=trade_date,
+                                    stage="ANNOUNCEMENT",
+                                    title=title,
+                                    body=body,
+                                    meta={"ann_ids": ann_ids},
+                                    connection=conn,
+                                )
+                                pending_delivery = (batch_dk, ann_ids, trade_date, title, body, enabled)
+
+            if pending_delivery is not None:
+                batch_dk, ann_ids, trade_date, title, body, enabled = pending_delivery
+                port = int(settings.get("server_port", 18688))
+                ok_ch = self._deliver_via_outbox(
+                    dedup_keys=[(batch_dk, trade_date, "ANNOUNCEMENT")],
+                    channels=enabled,
+                    title=title,
+                    body=body,
+                    settings=settings,
+                    launch_url=f"http://127.0.0.1:{port}",
+                    extra={
+                        "verdict_code": "ANNOUNCEMENT",
+                        "verdict_label": "官方公告提醒",
+                        "trade_date": trade_date,
+                    },
+                )
+                if ok_ch:
+                    self.db.mark_announcements_notified(ann_ids)
             return newly_inserted
         except SyncInterrupted:
             raise
@@ -1195,8 +1241,8 @@ class SyncService(SyncJobs):
 
     def _retry_failed_announcement_outbox(self, settings: dict[str, Any], now: datetime) -> int:
         """
-        修复 B3：巡检尾统一扫描近 14 日 notification_outbox 中 stage='ANNOUNCEMENT' 且 status='failed' 的记录，
-        按通道幂等重试发送，杜绝公告首次推送失败后被永久遗忘。
+        修复 B3：巡检尾统一扫描近 14 日 notification_outbox 中 stage='ANNOUNCEMENT' 且待发/失败/超时的批次任务，
+        按未送达通道幂等重试（每批次仅发一份合并摘要），杜绝公告首次中断漏发或失败重试刷屏。
         返回本次重试成功的 dedup_key 数量。
         """
         if not settings.get("notify_announcements", True):
@@ -1210,7 +1256,7 @@ class SyncService(SyncJobs):
         if not failed_rows:
             return 0
 
-        # 按 dedup_key 分组（保留原始 title/body/trade_date），交由 _deliver_via_outbox 按未送达通道幂等重发
+        # 按 dedup_key 分组（保留原始 title/body/trade_date/meta_json），交由 _deliver_via_outbox 按未送达通道幂等重发
         by_dk: dict[str, dict[str, Any]] = {}
         retry_channels: dict[str, set[str]] = {}
         for row in failed_rows:
@@ -1242,10 +1288,9 @@ class SyncService(SyncJobs):
             )
             if ok_ch:
                 retried_ok += 1
-                if dk.startswith("ann:"):
-                    ann_ids_ok.append(dk[4:])
+                ann_ids_ok.extend(self._extract_outbox_ann_ids(dk, row.get("meta_json")))
         if ann_ids_ok:
-            self.db.mark_announcements_notified(ann_ids_ok)
+            self.db.mark_announcements_notified(list(dict.fromkeys(ann_ids_ok)))
         return retried_ok
 
     def _dispatch_daily_alerts(self, candidate_dates: list[str], settings: dict[str, Any]) -> list[str]:

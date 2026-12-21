@@ -44,9 +44,10 @@ class NorthboundAgreementError(ValueError):
 class NorthboundBatch(list):
     """保留列表调用约定，并将实际冲突独立于缺失行传给入库层。"""
 
-    def __init__(self, events, conflicts):
+    def __init__(self, events, conflicts, *, conflict_published_at: str | None = None):
         super().__init__(events)
         self.conflicts = {c["code"]: c for c in conflicts}
+        self.conflict_published_at = conflict_published_at
 
 
 # HKEX Stock Connect Trading Calendar，取各季度前五个北向开放日中的第五日。
@@ -580,9 +581,11 @@ def fetch_northbound_quarterly_events(
         combined[code] = (sh, ["hkex_sz"])
 
     events = build_northbound_aux_events(q_iso, combined)
+    conflict_pub = northbound_published_date(q_iso)
     if q_iso not in _CONNECT_PUBLICATIONS:
         observed = datetime.now(_BEIJING_TZ).date().isoformat()
+        conflict_pub = max(conflict_pub, observed)
         for ev in events:
             ev["published_at"] = max(ev["published_at"], observed)
             ev["payload"]["published_at_rule"] = "observed_until_calendar_verified"
-    return NorthboundBatch(events, sh_conflicts)
+    return NorthboundBatch(events, sh_conflicts, conflict_published_at=conflict_pub)

@@ -298,7 +298,7 @@ def _stage_release(ver: str, stage: Path, pkg_name: str) -> Path:
 def build_release(version: str) -> Path:
     ver = version
     if not TAG.fullmatch(ver):
-        raise ValueError("Expected a release tag such as v5.0.0")
+        raise ValueError("Expected a release tag such as v5.0.1")
     pkg_name = f"ashare-national-team-radar-{ver}-win64"
     dist_dir = ROOT_DIR / "dist"
     dist_dir.mkdir(exist_ok=True)
@@ -314,7 +314,7 @@ def build_release(version: str) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v5.0.0", help="Release tag version, e.g. v5.0.0")
+    parser.add_argument("--version", default="v5.0.1", help="Release tag version, e.g. v5.0.1")
     parser.add_argument("--preflight", action="store_true", help="Check source and assets without Win64 packaging")
     args = parser.parse_args()
     print(preflight())

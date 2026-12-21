@@ -5,9 +5,9 @@
 [![License MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 [![Zero Background](https://img.shields.io/badge/Daemon-Zero%20Background%20(0%20MB)-0EA5E9)](#为什么做这个项目本项目纯粹vibe-coding出来的由gemini-4-neon和gpt-6-pro-共同完成分享出来给大家省省token有问题可以提issue)
 
-面向 A 股个人投资者与量化复盘爱好者的本地化 **宽基 ETF 资金流（申购/赎回）与“国家队”（中央汇金、国新投资、中国诚通等类平准基金）动向监测桌面应用（v5.0.0）**。
+面向 A 股个人投资者与量化复盘爱好者的本地化 **宽基 ETF 资金流（申购/赎回）与“国家队”（中央汇金、国新投资、中国诚通等类平准基金）动向监测桌面应用（v5.0.1）**。
 
-> **A-Share National Team ETF Radar (`ashare-national-team-radar` v5.0.0)** — A local, zero-background Windows 11 desktop monitor tracking 5 years of China A-share broad-based ETF share creation/redemption flows (CSI 300 / SSE 50 & 180 / CSI 500 / CSI 1000 / ChiNext / STAR 50 / CSI A500 / SOE) and estimating Central Huijin / National Team market-stabilization activity via a unified two-layer **tri-speed (1d / 5d / 10d)** architecture + read-only **prospective blind-test sidecar** (`HS300 4-manager dual-corroboration` + `cross-period reduction lower bound` + append-only `shadow_evidence_ledger` with SQLite immutability triggers, offline A-share trading calendar, hardened single-instance desktop runtime, sealed portable integrity verification, and scheduled maintenance reminders).
+> **A-Share National Team ETF Radar (`ashare-national-team-radar` v5.0.1)** — A local, zero-background Windows 11 desktop monitor tracking 5 years of China A-share broad-based ETF share creation/redemption flows (CSI 300 / SSE 50 & 180 / CSI 500 / CSI 1000 / ChiNext / STAR 50 / CSI A500 / SOE) and estimating Central Huijin / National Team market-stabilization activity via a unified two-layer **tri-speed (1d / 5d / 10d)** architecture + read-only **prospective blind-test sidecar** (`HS300 4-manager dual-corroboration` + `cross-period reduction lower bound` + append-only `shadow_evidence_ledger` with SQLite immutability triggers, offline A-share trading calendar, hardened single-instance desktop runtime, sealed portable integrity verification, and scheduled maintenance reminders).
 
 > [!WARNING]
 > **免责声明（Disclaimer）**：本项目所有行情、官方净值、份额、前十大持有人、持有人结构及公告数据均来自上交所、深交所及公开财经信息平台。模型输出的“疑似国家队估算中心与 9 情景参数敏感性区间”“异动共振强度”及方向定性均仅刻画**可由一级市场份额净申赎观测到的公开量化推演**，不代表包含二级市场直接扫货在内的全部真实成交现金流，**仅用于数据监测与个人复盘研究，不构成任何投资建议或买卖依据**。股市有风险，决策请独立判断。
@@ -16,7 +16,7 @@
 
 ## 为什么做这个项目？（本项目纯粹vibe coding出来的，由Gemini 4 neon和GPT 6.3 ASTRA 共同完成，分享出来给大家省省token，有问题可以提issue）
 
-相比常见的“只看单日沪深300成交额”或“拿全部宽基净申赎直接当国家队”的粗糙脚本，**GJDJK v5.0.0** 重点解决了 7 个实战痛点：
+相比常见的“只看单日沪深300成交额”或“拿全部宽基净申赎直接当国家队”的粗糙脚本，**GJDJK v5.0.1** 重点解决了 7 个实战痛点：
 
 1. **零云服务器、零外部数据库、零后台常驻（0 MB 空闲内存）**
    - 借助 Win11 原生任务计划程序，**周一至周五每晚 22:30** 等沪深交易所公布当日官方 ETF 份额后自动静默跑一次核实（几秒退出，不驻留托盘）；若当晚关机错过，**下次开机联网后自动补跑**。
@@ -80,7 +80,7 @@ python -m venv .venv
 ## 详细规格与开发交接
 
 - **AI 接手与开发操作手册（架构全景、双轨版本规则、冻结红线与验证命令）**：[AGENTS.md](AGENTS.md)
-- **项目完整演进历史、V5.0.0 复核与已证伪方案台账（`v1.0 → v5.0.0`）**：[docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md)
+- **项目完整演进历史、V5.0.x 复核与已证伪方案台账（`v1.0 → v5.0.1`）**：[docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md)
 - **定期维护与前瞻复核 SOP（给后续 AI Agent 执行，含年度休市日历、半年度体检与自动弹窗规则）**：[docs/AGENT_MAINTENANCE_RUNBOOK.md](docs/AGENT_MAINTENANCE_RUNBOOK.md)
 - 前瞻影子台账盲测与晋级门槛协议：[docs/PROSPECTIVE_EVAL_PROTOCOL.md](docs/PROSPECTIVE_EVAL_PROTOCOL.md)
 - v4.5 算法与数据源全面审核及样本内外（IS/OOS）验证报告：[docs/ALGORITHM_AUDIT_REPORT.md](docs/ALGORITHM_AUDIT_REPORT.md)

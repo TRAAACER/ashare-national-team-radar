@@ -85,20 +85,16 @@ def official_quarter_split_factor(code: str, report_date: str) -> float | None:
 
 
 def direct_shares(payload: dict[str, Any], code: str, period: str) -> float | None:
-    """只采信正向核验过的份额。若附带明细，必须能够重新验算。"""
+    """只采信正向核验过的精确份额（强制守恒、同季总份额与占比复算全通过，缺证一律拒收）。"""
     shares = payload.get("closing_shares")
     if not share_number(shares) or not shares or payload.get("conservation_ok") is not True:
         return None
-    if payload.get("ratio_check_ok", True) is not True or payload.get("validation_eligible", 0) != 0:
+    if payload.get("ratio_check_ok") is not True or payload.get("validation_eligible", 0) != 0:
         return None
     if payload.get("invalidated") or "fund_investment_yi" in payload:
         return None
     if "investor_type" in payload and not any(k in str(payload["investor_type"]) for k in ("联接", "联结")):
         return None
-    if "closing_ratio_pct" in payload:
-        pct = payload["closing_ratio_pct"]
-        if not share_number(pct) or pct > 100:
-            return None
     fields = ("opening_shares", "purchase_shares", "redemption_shares")
     if any(k in payload for k in fields):
         if not all(share_number(payload.get(k)) for k in fields):
@@ -108,12 +104,10 @@ def direct_shares(payload: dict[str, Any], code: str, period: str) -> float | No
             factor = official_quarter_split_factor(code, period)
             if not factor or not check_conservation(op, pu, red, shares, factor)[0]:
                 return None
-    if "report_end_shares" in payload:
-        total, pct = payload["report_end_shares"], payload.get("closing_ratio_pct")
-        if (not share_number(total) or total < shares or not share_number(pct)
-                or pct > 100 or payload.get("ratio_check_ok") is not True
-                or abs(100.0 * shares / total - pct) > 0.01 + 1e-12):
-            return None
+    total, pct = payload.get("report_end_shares"), payload.get("closing_ratio_pct")
+    if (not share_number(total) or total < shares or not share_number(pct)
+            or pct > 100 or abs(100.0 * shares / total - pct) > 0.01 + 1e-12):
+        return None
     return shares
 
 

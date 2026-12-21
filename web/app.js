@@ -1,4 +1,4 @@
-/* 国家队动向监控 (GJDJK) 前端交互逻辑 v5.0.0 */
+/* 国家队动向监控 (GJDJK) 前端交互逻辑 v5.0.1 */
 
 const state = {
   currentView: "overview",

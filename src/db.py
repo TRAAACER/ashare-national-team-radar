@@ -1240,13 +1240,15 @@ class Database(DatabaseRuntime):
             return {r["trade_date"]: r["data_stage"] for r in rows}
 
     # ---------- Announcements ----------
-    def upsert_announcements(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def upsert_announcements(
+        self, items: list[dict[str, Any]], *, connection: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
         """返回本次新入库且尚未通知的公告列表；已存在记录可补全结构化事件属性与 event_category，并记录核心修订."""
         if not items:
             return []
         now = _now_str()
         newly_inserted: list[dict[str, Any]] = []
-        with self._write() as conn:
+        with self._write(connection) as conn:
             now_iso = _now_bj_iso()
             cutover = self._get_provenance_cutover_in_conn(conn)
             revisions: list[tuple[str, str, str, str, str | None, str | None, str]] = []
@@ -1422,10 +1424,12 @@ class Database(DatabaseRuntime):
             self._append_revision_logs(conn, revisions)
         return newly_inserted
 
-    def mark_announcements_notified(self, ann_ids: list[str]) -> None:
+    def mark_announcements_notified(
+        self, ann_ids: list[str], *, connection: sqlite3.Connection | None = None,
+    ) -> None:
         if not ann_ids:
             return
-        with self._write() as conn:
+        with self._write(connection) as conn:
             conn.executemany(
                 "UPDATE announcements SET notified = 1 WHERE ann_id = ?",
                 [(aid,) for aid in ann_ids],

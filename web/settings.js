@@ -111,6 +111,8 @@ async function loadSettings() {
       const ai = s.autostart_info;
       $("set-autostart-hint").textContent = unavailable
         ? "计划任务状态暂不可用，保留原设置"
+        : ai.enabled && ai.matches_current_dir === false
+        ? `已启用但指向旧目录（${ai.registered_workdir || "其他位置"}），点击「保存全部设置」可切换到当前目录`
         : ai.enabled
         ? `已启用：工作日 ${ai.schedule_time || "22:30"} 自动巡检`
         : "注册本地定时巡检，工作日 22:30 核实，关机错过自动补跑";

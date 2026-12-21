@@ -117,7 +117,7 @@ class MaintenanceCompleteRequest(BaseModel):
 
 
 def create_app(db: Database, sync_service: SyncService) -> FastAPI:
-    app = FastAPI(title="国家队动向监控 (GJDJK)", version="5.0.0")
+    app = FastAPI(title="国家队动向监控 (GJDJK)", version="5.0.1")
 
     install_http_guards(app)
     schedule_writer = threading.Lock()
@@ -316,7 +316,9 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
     def save_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         payload = settings_patch(req.model_dump(exclude_none=True))
         autostart_msg = ""
-        cur_settings = db.get_settings()
+        # 必须按已提交快照判定标尺差异，绝不把另一并发请求尚未提交的 pending 标尺误当作现值返回 200。
+        with db.read_snapshot() as view:
+            cur_settings = view.get_settings()
         ai_cur = None
         if "auto_start_enabled" in payload or "auto_schedule_time" in payload:
             ai_cur = get_autostart_info()
@@ -381,9 +383,11 @@ def create_app(db: Database, sync_service: SyncService) -> FastAPI:
                 payload.get("auto_schedule_time") or cur_settings.get("auto_schedule_time"),
                 "22:30",
             )
-            # 仅在开关状态或巡检时间实际变化时才调用 schtasks，避免保存标尺/Webhook 时反复拉起系统计划任务命令
-            need_sched_update = (target_enabled != ai_cur["enabled"]) or (
-                target_enabled and target_time != ai_cur.get("schedule_time")
+            # 仅在开关状态、巡检时间实际变化或任务仍指向旧安装目录时才重注册计划任务
+            need_sched_update = (
+                (target_enabled != ai_cur["enabled"])
+                or (target_enabled and target_time != ai_cur.get("schedule_time"))
+                or (target_enabled and ai_cur.get("matches_current_dir") is False)
             )
             if need_sched_update:
                 ok, msg = set_autostart(target_enabled, schedule_time=target_time)

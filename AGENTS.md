@@ -1,8 +1,8 @@
 # AGENTS.md — GJDJK（A股国家队宽基 ETF 动向监控）AI 接手与开发手册
 
-> **当前版本**：应用/发布 **`v5.0.0`** · 冻结量化引擎与前瞻台账口径 **`v4.6.1`**（见第 2 节双轨版本规则）  
+> **当前版本**：应用/发布 **`v5.0.1`** · 冻结量化引擎与前瞻台账口径 **`v4.6.1`**（见第 2 节双轨版本规则）  
 > **定位**：面向 A 股个人投资者的 Win11 本地化、零后台常驻（0 MB 空闲内存）国家队宽基 ETF 资金流监测桌面应用。  
-> **首次接手必读顺序**：本文件（操作红线与架构速查）→ [docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md)（v1.0–v5.0.0 完整演进、V5.0.0 审查与 65 条回填记录、已证伪方案台账）→ [docs/AGENT_MAINTENANCE_RUNBOOK.md](docs/AGENT_MAINTENANCE_RUNBOOK.md)（定期维护 SOP）→ [docs/PROSPECTIVE_EVAL_PROTOCOL.md](docs/PROSPECTIVE_EVAL_PROTOCOL.md)（前瞻盲测与升级晋级门控）。
+> **首次接手必读顺序**：本文件（操作红线与架构速查）→ [docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md)（v1.0–v5.0.1 完整演进、V5.0.0/V5.0.1 审查与 65 条回填记录、已证伪方案台账）→ [docs/AGENT_MAINTENANCE_RUNBOOK.md](docs/AGENT_MAINTENANCE_RUNBOOK.md)（定期维护 SOP）→ [docs/PROSPECTIVE_EVAL_PROTOCOL.md](docs/PROSPECTIVE_EVAL_PROTOCOL.md)（前瞻盲测与升级晋级门控）。
 
 ---
 
@@ -32,7 +32,7 @@
 
 | 轨道 | 当前值 | 受控位置 | 修改前提 |
 |---|---|---|---|
-| **应用 / 发布版本** | `5.0.0` / `v5.0.0` | `src/__init__.py` (`__version__`)、`src/server.py` (`FastAPI(version="5.0.0")`)、`web/index.html`、`web/app.js`、`scripts/build_release.py`、`.github/workflows/release.yml`、`README.md` | 随应用打包/工程迭代升级 |
+| **应用 / 发布版本** | `5.0.1` / `v5.0.1` | `src/__init__.py` (`__version__`)、`src/server.py` (`FastAPI(version="5.0.1")`)、`web/index.html`、`web/app.js`、`scripts/build_release.py`、`.github/workflows/release.yml`、`README.md` | 随应用打包/工程迭代升级 |
 | **冻结引擎 / 前瞻台账口径** | `v4.6.1` | `src/analysis_reporting.py` (`estimator_version` / `engine_revision`)、`src/server.py` (`st["engine_revision"]`)、`src/sidecar_evidence.py` (`SIDECAR_VERSION`)、`src/sync_service.py` (`latest_rev != "v4.6.1"` 自动重算判据)、`src/api_export.py` (Markdown 标题 `(v4.6.1)`) | **未通过 [docs/PROSPECTIVE_EVAL_PROTOCOL.md](docs/PROSPECTIVE_EVAL_PROTOCOL.md) 全部晋级门控前严禁更改** |
 
 > **关键耦合陷阱**：
@@ -48,7 +48,7 @@
 
 - **前瞻分界日（`PROVENANCE_CUTOVER_DATE`）**：`2026-12-15`（北京时间）。严禁给 `< 2026-12-15` 的存量记录补填当前时间戳，必须保持 `first_seen_at IS NULL, last_revised_at IS NULL`。
 - **前瞻基线快照摘要（`pre_cutover_baseline`）**：`67511d66303a34b79d3c15072c57141d74a687184c748dd3c993523bd2ab6ab6`（受 `tests/test_v461_pseudo_revision_fixes.py:37` 守卫）。
-- **当前多文件代码清单指纹（`code_hash`）**：**`fc5fb944cce90bc7`**（覆盖 `src/` 下全部 44 个 `.py` + `config/{watchlist,a_share_holidays,policy_events_seed}.yaml` 原始字节 + `SIDECAR_VERSION="v4.6.1"`）。
+- **当前多文件代码清单指纹（`code_hash`）**：**`3e8894eda2bac6ea`**（已通过 `.gitattributes` 统一全仓源码/配置为 LF，覆盖 `src/` 下全部 44 个 `.py` + `config/{watchlist,a_share_holidays,policy_events_seed}.yaml` 原始字节 + `SIDECAR_VERSION="v4.6.1"`，本机源码、GitHub 源码与 CI 便携包三端完全一致；历史 `v5.0.0` 对应指纹为本机混合 `fc5fb944cce90bc7` / GitHub LF `b91ec9cb4734e8ee` / ZIP CRLF `e164038331f9ec2a`）。
 - **5 个冻结前瞻模块 `param_hash`（严禁漂移）**：
   - `main_verdict`: `fcd1fa0b43ec4e7e`
   - `hs300_corroboration`（主副核 `V`, `B=0.04805960187702434, M=0.43287107501885630`）: `9875b9e9db958e59`
@@ -158,16 +158,15 @@ scripts/                        # 离线工具(13)：build_release.py, verify_fr
 
 1. **必须使用 `.venv` Python**：始终用 `.\.venv\Scripts\python.exe`（Python 3.12.10）；系统 `python` 缺少 `pytest` 与 `pywebview`。
 2. **Shell 是 Windows PowerShell 5.1**：不支持 `&&` / `||` 链式符，请用 `;` 并检查 `$LASTEXITCODE`；多行内联 Python 请用 `@' ... '@ | .\.venv\Scripts\python.exe -`。
-3. **`core.autocrlf=true` 与 `code_hash` 致命陷阱**：
-   - 本机全局 Git 配置为 `core.autocrlf=true`，而当前 `src/` 下 `44` 个 `.py` 中有 **`37` 个为 LF、`7` 个为 CRLF**；`get_sidecar_code_manifest()` 对原始文件字节做 SHA-256。
-   - **严禁对 `src/` 执行 `git checkout -- src/` 或 `git restore src/`**——这会把 37 个 LF 文件改写为 CRLF，直接令 `code_hash` 偏离 `fc5fb944cce90bc7`！
-   - `git add` + `git commit` 只标准化索引而不改动工作区字节，但每次 Git 操作后都必须用 `scripts/build_release.py --preflight` 复核 `code_hash`。
+3. **行尾统一规则（`.gitattributes` 与 `code_hash` 一致性）**：
+   - `v5.0.1` 已新增 `.gitattributes`（`* text=auto eol=lf`、`*.bat text eol=crlf`、`web/vendor/echarts.min.js binary` 等），并将 `src/` 全部 44 个 `.py` 与 `config/` 全部 3 个 `.yaml` 统一为 LF，使本机源码、GitHub 源码与 Windows CI 便携版 ZIP 的 `code_hash` 保持三端一致（当前为 `3e8894eda2bac6ea`）。
+   - 每次修改 `src/` 或 `config/` 后仍建议运行 `scripts/build_release.py --preflight` 复核 `code_hash`。
 4. **用户本机计划任务实际时间 = `23:00`（非默认 `22:30`）**：
    - 本机已注册的 `GJDJK_DailyCheck` 实际运行时间为 **周一至周五 `23:00`**（`DaysOfWeek=62`），而 `开启晚间自动巡检.bat` 与 `src/autostart.py` 默认值为 `22:30`。
    - 测试任务计划程序时严禁碰触 `GJDJK_DailyCheck`（须使用隔离任务名如 `GJDJK_DailyCheck_Test` 并测试后删除）。
 5. **不擅自打 Tag 或 `git push`**：除非用户明确要求，严禁 `git tag`、`git push` 或修改 GitHub 远端。
 6. **维护与操作前检查进程**：触碰 `data/gjdjk.db` 或做备份前，先确认无 `pythonw.exe` / `GJDJK.exe` 进程运行。
-7. **已知 V5.0.0 实盘元数据交互提示（勿误改 DB 或削弱测试）**：`src/northbound_sync.py:46` 当前按完整字典相等判断更新，导致 `2026-12-20 23:48:58` 首次实盘启动因 `published_at_rule` 说明字段由 `t_plus_5_trading_days` 变为 `connect_day_5` 而为 29 条 `2026-09-30` 北向行写入 `last_revised_at`（数值 100% 相同）。在 `etf_daily` 尚未收录 `2026-12-21` 收盘前，未传 `asof` 的 `tests/test_v462_post_review_tightening.py:624` 会暂时报 `8291.05 != 8331.45`（实盘 `/api/holdings` 正常显示 `8331.45`），待 `2026-12-21` 收盘同步后自动恢复；后续 V5.0.1 迭代可考虑仅对比北向语义字段（详录见 [docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md) §2 附注）。
+7. **历史实盘元数据交互说明（已在 `v5.0.1` 根治，勿改历史 DB）**：`v5.0.0` 首次实盘启动（`2026-12-20 23:48:58`）因 `published_at_rule` 说明字段变更曾为 29 条 `2026-09-30` 北向行写入 `last_revised_at`（数值 100% 相同）。`v5.0.1` 已将 `src/northbound_sync.py` 改为仅比对北向语义字段，杜绝未来再产生伪修订；而既有的 `2026-12-20` 历史修订日志严禁删改，未传 `asof` 的 `tests/test_v462_post_review_tightening.py:624` 在 `etf_daily` 收录 `2026-12-21` 收盘后自动转绿（实盘 `/api/holdings` 始终正常显示 `8331.45`）。
 
 ---
 
@@ -178,7 +177,7 @@ scripts/                        # 离线工具(13)：build_release.py, verify_fr
 .\.venv\Scripts\python.exe -m compileall -q app.py src scripts tests
 foreach ($f in @('app','client','holdings','journal','settings','sidecar','ui')) { node --check "web\$f.js" }
 
-# 2. 发布前离线预检（核验 code_hash=fc5fb944cce90bc7、依赖锁定、V8 冒烟与资源）
+# 2. 发布前离线预检（核验 code_hash=3e8894eda2bac6ea、依赖锁定、V8 冒烟与资源）
 .\.venv\Scripts\python.exe scripts/build_release.py --preflight
 
 # 3. 应用离线冒烟自检（绝不生成 data/gjdjk.db）
@@ -197,5 +196,5 @@ foreach ($f in @('app','client','holdings','journal','settings','sidecar','ui'))
 Get-ScheduledTask -TaskName "GJDJK_DailyCheck" | Format-List TaskName, State, Triggers, Actions
 
 # 8. （仅用户明确要求打包时）构建并自检 Win64 便携版 ZIP
-.\.venv\Scripts\python.exe scripts/build_release.py --version v5.0.0
+.\.venv\Scripts\python.exe scripts/build_release.py --version v5.0.1
 ```

@@ -11,7 +11,7 @@ on:
       tag_name:
         description: 'Existing tag pointing at the selected commit'
         required: true
-        default: 'v5.0.0'
+        default: 'v5.0.1'
 
 permissions:
   contents: read

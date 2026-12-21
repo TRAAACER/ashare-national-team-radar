@@ -1,6 +1,6 @@
-# GJDJK 项目完整演进历史、实证决策与交接档案（`v1.0 → v5.0.0`）
+# GJDJK 项目完整演进历史、实证决策与交接档案（`v1.0 → v5.0.1`）
 
-> **本文档定位**：面向后续接手维护的 AI Agent 与开发者，记录 `GJDJK`（`ashare-national-team-radar`，A股国家队宽基 ETF 动向监控雷达）从 `v1.0` 本地雏形到 `v5.0.0` 定稿的**完整事实演进、关键架构决策、量化实证数据、用户授权生产库回填记录、已证伪方案黑名单**以及**云端 GitHub 与本地独占资产映射**。  
+> **本文档定位**：面向后续接手维护的 AI Agent 与开发者，记录 `GJDJK`（`ashare-national-team-radar`，A股国家队宽基 ETF 动向监控雷达）从 `v1.0` 本地雏形到 `v5.0.1` 定稿的**完整事实演进、关键架构决策、量化实证数据、用户授权生产库回填记录、已证伪方案黑名单**以及**云端 GitHub 与本地独占资产映射**。  
 > **快速操作红线与模块速查**：请先阅读根目录 [AGENTS.md](../AGENTS.md)。  
 > **配套专项文档**：[docs/AGENT_MAINTENANCE_RUNBOOK.md](AGENT_MAINTENANCE_RUNBOOK.md) · [docs/PROSPECTIVE_EVAL_PROTOCOL.md](PROSPECTIVE_EVAL_PROTOCOL.md) · [docs/ALGORITHM_AUDIT_REPORT.md](ALGORITHM_AUDIT_REPORT.md) · [docs/UI_COPY_REVIEW_REPORT.md](UI_COPY_REVIEW_REPORT.md) · [docs/GJDJK_v4.0_SPEC.md](GJDJK_v4.0_SPEC.md)（不可变历史契约）
 
@@ -119,6 +119,22 @@ V5.0.0 在严格遵循「**核心量化算法与 5 个冻结前瞻模块零改�
 
 ---
 
+### 1.7 V5.0.1 披露后核算、通知可靠性与跨端一致性加固（Tag `v5.0.1`，2026-12-21）
+
+针对外部对 GitHub `v5.0.0`（`dccc874`）的独立边界复核（6 个复现用例全部在本机精准复现，且冻结日频 5 模块 6,587 条输出 0 差异、官方便携包 972 项清单 0 偏差），在不触碰任何冻结算法文件（`analyzer.py`、`analysis_primitives.py`、`direction_engine.py`、`analysis_inputs.py`、`trading_calendar.py`、`sidecar_evidence.py` 全部零改动）的前提下，落地 **6 项边界修复 + 3 项工程加固**并新增回归套件 `tests/test_v501_review_fixes.py`：
+
+1. **沪市北向首次即冲突持久化（`src/northbound_sync.py` + `src/fetchers/northbound.py`）**：空库首次抓取即出现 SSE/HKEX 冲突时持久化 `source_agreement=False, conflict_invalidated=True` 占位记录（不以 0 代替缺失），重启后单源无法误解除冲突，必须等双源重归一致才可恢复。
+2. **未核定披露日季度跨日补齐双源保资格（`src/northbound_sync.py`）**：针对 `2026Q4+` 尚未收录官方披露日的未来季度，补齐第二源/更正份额/冲突恢复时保留首次有效观察日 `published_at`（防止把 `published_at` 推迟至 `first_seen_at` 之后导致 `report_ready` 判废），第二源到达时刻继续由 `last_revised_at` 严格门控、绝不倒填至首日。
+3. **联接导入与运行时占比严格 Fail-Closed（`scripts/parse_quarterly_reports_pdf.py` + `src/disclosure_checks.py`）**：`build_feeder_events_from_rows` 严禁将缺失 `parse_method` 默认为 `pdfplumber` 或缺失 `report_end_shares` 放行；`direct_shares()` 强制要求 `ratio_check_ok is True`、同季 `report_end_shares` 与 `closing_ratio_pct` 均存在且重算误差 `<= 0.01%`。
+4. **公告入库与 Outbox 任务同事务原子化（`src/db_schema.py`、`src/db_runtime.py`、`src/db.py`、`src/sync_service.py`）**：`notification_outbox` 幂等增补 `meta_json`；`_sync_announcements` 在同一 `BEGIN IMMEDIATE` 事务内完成 `upsert_announcements`、`mark_announcements_notified` 与预写入 `pending` 态 Outbox 任务，杜绝入库后发送前崩溃导致的永久漏发。
+5. **公告合并摘要按批次单任务重试（`src/sync_service.py`）**：多条新鲜公告合并为 1 份摘要时按批次生成唯一 `ann_batch:{hash}` Outbox 任务（在 `meta_json` 记录关联 `ann_ids`），通道临时失败后重试仅发 1 份原始摘要且仅重试失败通道，根治多条公告重试刷屏 N 遍问题。
+6. **并发标尺修改按已提交快照判差异（`src/server.py`）**：`save_settings` 改为经 `db.read_snapshot()` 读取已提交配置判定 `scale_mutated`，防止并发标尺写入把另一请求未提交的 `pending.patch["scale_bs_pct"]` 误判为现值而提前返回 `200`（并发冲突严格返回 `409`，不阻塞无关通知偏好）。
+7. **北向纯说明字段改名零伪修订（`src/northbound_sync.py`）**：`merge_batch` 仅比对北向核算语义字段（`quarter_end`/`shares`/`nominee`/`sources`/`source_agreement`/`conflict*`），避免 `published_at_rule` 等纯标签调整触发 `input_revision_log` 伪修订。
+8. **便携版换目录升级计划任务检测与自动重绑（`src/autostart.py`、`src/server.py`、`web/settings.js`）**：`get_autostart_info()` 同步核对已注册任务的程序/参数/工作目录是否匹配当前目录（`matches_current_dir` / `registered_workdir`）；设置页显式提示旧目录，保存启用时自动重绑至当前目录（已通过隔离 Windows 任务实机验证）。
+9. **`.gitattributes` 统一三端 `code_hash`**：新增 `.gitattributes` 强制全仓代码/配置/文档统一 LF（`*.bat` 保持 CRLF、`web/vendor/echarts.min.js` 及二进制锁 binary），消除本机源码、GitHub 源码与 Windows CI 便携版 ZIP 之间的换行差异，统一指纹为 **`code_hash = 3e8894eda2bac6ea`**（历史 `v5.0.0` 三端指纹：`fc5fb944cce90bc7` / LF `b91ec9cb4734e8ee` / ZIP CRLF `e164038331f9ec2a`）。
+
+---
+
 ## 2. 用户授权生产库操作记录：65 条 `FEEDER_QUARTERLY`（`2021Q1–2024Q1`）官方原件精确回填
 
 - **执行日期**：`2026-12-20`（经用户明确授权范围 B 后执行）
@@ -195,7 +211,7 @@ V5.0.0 在严格遵循「**核心量化算法与 5 个冻结前瞻模块零改�
 ### 5.1 云端 GitHub 与本地状态分界
 
 - **GitHub 远端仓库**：`TRAAACER/ashare-national-team-radar`
-  - 截至 `2026-12-21`，`origin/main` 与 Tag **`v5.0.0`** 已同步推送至 GitHub（触发 `.github/workflows/release.yml` 自动测试、构建并发布 Win64 便携版 Release），云端永久保留全部 **12 个历史 Tag**（`v3.1.0`..`v5.0.0`）及对应 GitHub Releases Win64 便携版 ZIP。
+  - 截至 `2026-12-21`，`origin/main` 与 Tag **`v5.0.1`** 已同步推送至 GitHub（触发 `.github/workflows/release.yml` 自动测试、构建并发布 Win64 便携版 Release），云端永久保留全部 **13 个历史 Tag**（`v3.1.0`..`v5.0.1`）及对应 GitHub Releases Win64 便携版 ZIP。
 - **仅存于本机的 Git 忽略资产（换机迁移必带清单）**：
   - `data/gjdjk.db`（5 年生产主库、不可变台账与 `user_notes`）
   - `data/backups/gjdjk_pre_65row_backfill_20261220.db`（65 条回填前完整生产库备份）
